@@ -5,23 +5,22 @@
 //! # io-imap
 //!
 //! I/O-free IMAP client coroutines and server session built on
-//! [imap-codec](https://docs.rs/imap-codec): every command exchange is
-//! a resumable state machine emitting tag, read and write requests
-//! instead of performing I/O itself, so the caller owns the socket and pumps
-//! the coroutine (see the `std` feature for a ready-made
-//! std-blocking pump). imap-codec is re-exported as [`codec`], with
-//! imap-types as [`types`], so consumers encode and decode with the
-//! exact same codec version.
+//! [imap-codec](https://docs.rs/imap-codec): every command exchange is an
+//! `async fn` asking its host for tags, reads and writes instead of
+//! performing I/O itself, on the [io-free](io_free) core, so the host owns
+//! the sockets and runs the coroutine (see the `std` feature for a
+//! ready-made blocking host). imap-codec is re-exported as [`codec`], with
+//! imap-types as [`types`], so consumers encode and decode with the exact
+//! same codec version.
 //!
-//! The crate ships the three standard Pimalaya layers: the I/O-free
-//! client coroutines (no_std, `client` feature, on by default), a light
-//! std client (`std` feature) wrapping a caller-provided stream, and a
-//! full std client (`rustls-ring` default, `rustls-aws`, `native-tls`)
-//! that also opens TCP, negotiates TLS and authenticates. The `server`
-//! feature adds the I/O-free server side: the `server` module holds a
-//! session framing, checking and answering what a client sends, the
-//! mailbox store left to the caller. The types and the codec
-//! re-exports are always compiled.
+//! The crate ships the standard Pimalaya layers: the I/O-free client
+//! coroutines (no_std, `client` feature, on by default) and a std client
+//! (`std` feature, on by default) that opens TCP, negotiates TLS and
+//! authenticates through pimalaya-stream; the TLS provider is the
+//! application's to enable on pimalaya-stream. The `server` feature adds
+//! the I/O-free server side: the `server` module holds a session framing,
+//! checking and answering what a client sends, the mailbox store left to
+//! the caller. The types and the codec re-exports are always compiled.
 //!
 //! ## Layout: one module per RFC
 //!
@@ -116,35 +115,35 @@
 //!
 //! ## Watching a mailbox
 //!
-//! [`watch`] provides `ImapMailboxWatch`, a composite coroutine
-//! chaining ENABLE QRESYNC, SELECT (CONDSTORE), a FETCH baseline seed,
-//! then an IDLE wake-loop with SELECT (QRESYNC) delta pulls, emitting
-//! UID-keyed added/changed/removed events. Against a server without
-//! QRESYNC, or whose ENABLED does not list it, it re-reads the whole
-//! mailbox on each wake and diffs the same baseline locally, so the
-//! events are the same and only the cost differs. The connection is
-//! dedicated; a shared `AtomicBool` winds it down cleanly. A watch that
-//! lost its connection hands out what it knew of the mailbox, and a new
-//! one resumed from it emits what changed during the outage.
+//! [`watch::imap_mailbox_watch`] chains ENABLE QRESYNC, EXAMINE
+//! (CONDSTORE), a FETCH baseline, then an IDLE wake loop with EXAMINE
+//! (QRESYNC) delta pulls, handing UID-keyed added, changed and removed
+//! events to its host. Against a server without QRESYNC, or whose
+//! ENABLED does not list it, it re-reads the whole mailbox on each wake
+//! and diffs the same baseline locally, so the events are the same and
+//! only the cost differs. The connection is dedicated; the host ends the
+//! watch by interrupting its pending read or sleep. A watch keeps what it
+//! knows of the mailbox in a state its caller lends it, and a new watch
+//! lent that state emits what changed during an outage.
 //!
 //! ## The clients
 //!
 //! The command surface is two traits, [`client::ImapClient`] for
 //! blocking callers and [`client::ImapClientAsync`] for async ones.
-//! Implement the single `run` method over your own transport and the
-//! forty-odd commands come with it. The `Yield = ImapYield` bound on
-//! `run` is what keeps the surface honest: the five coroutines with a
-//! yield vocabulary of their own cannot be defaulted, which is exactly
+//! Implement the single `run` method over your own transport, answering
+//! the [`coroutine::Imap`] vocabulary, and the forty-odd commands come
+//! with it. The coroutines asking more than that vocabulary (the mailbox
+//! watch, the streamed APPEND and FETCHes) are not defaulted: they are
 //! where implementations are expected to differ.
 //!
 //! [`client::ImapClientStd`] (`std` feature) is the in-tree
-//! implementation, wrapping any blocking `Read + Write` stream plus a
-//! per-connection `Fragmentizer` and the imap-types `TagGenerator`
-//! answering every tag request. Its connect constructor (TLS features)
-//! is a pump over [`session::ImapSessionOpen`] answering the transport
-//! yields with pimalaya-stream, and the four opinionated methods
-//! (mailbox watch, streamed APPEND, the two streamed FETCHes) stay
-//! inherent to it because each encodes a runtime-specific choice.
+//! implementation: pimalaya-stream's `NetHost` answering the network
+//! requests, a read buffer living as long as the connection and the
+//! imap-types `TagGenerator` answering every tag request. Its `connect`
+//! runs [`session::imap_session_open`] through that host, and the four
+//! opinionated methods (mailbox watch, streamed APPEND, the two streamed
+//! FETCHes) stay inherent to it because each encodes a runtime-specific
+//! choice.
 //!
 //! ## Conventions
 //!

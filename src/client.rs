@@ -1,21 +1,39 @@
-#![cfg(any())]
-//! Blocking IMAP client wrapping a `Read + Write` stream with a
-//! per-connection [`Fragmentizer`] and tag generator, and one method
-//! per coroutine.
+//! # IMAP client surfaces
 //!
-//! Session state is intentionally not cached: callers retain what
-//! they need (capability list, selected mailbox, ...).
+//! Two traits and one implementation of them. [`ImapClient`] and
+//! [`ImapClientAsync`] carry the command surface: implement one `run`
+//! method that pumps a coroutine against your transport, and inherit
+//! every command. [`ImapClientStd`] is the opinionated blocking
+//! implementation, answering every request with pimalaya-stream's
+//! [`NetHost`] on the stream its session opened.
+//!
+//! Session state is intentionally not cached: callers retain what they
+//! need (capability list, selected mailbox, ...).
+//!
+//! [`connect`] produces a ready-to-use authenticated client end-to-end,
+//! its host opening the stream itself. It owns no protocol logic of its
+//! own: the ordering, the scheme table and the SASL dispatch all live in
+//! [`imap_session_open`], and the client only answers its transport,
+//! tag, read and write requests with the host.
+//!
+//! The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
+//! feature unification hands it to the host. Without one, a TLS connect
+//! or upgrade fails.
+//!
+//! [`NetHost`]: pimalaya_stream::net::NetHost
+//! [`connect`]: ImapClientStd::connect
 
 use core::{
-    any::Any,
     fmt,
     future::Future,
     num::{NonZeroU32, NonZeroU64},
+    pin::{Pin, pin},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 use std::{
     io::{self, Read, Write},
@@ -24,29 +42,35 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
-use imap_codec::{
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::SelectParameter,
-        core::{IString, NString, TagGenerator, Vec1},
-        extensions::{
-            enable::CapabilityEnable,
-            sort::SortCriterion,
-            thread::{Thread, ThreadingAlgorithm},
-        },
-        fetch::{MacroOrMessageDataItemNames, MessageDataItem},
-        flag::{Flag, StoreType},
-        mailbox::{ListMailbox, Mailbox},
-        response::Capability,
-        search::SearchKey,
-        sequence::SequenceSet,
-        status::{StatusDataItem, StatusDataItemName},
+use imap_codec::imap_types::{
+    command::SelectParameter,
+    core::{TagGenerator, Vec1},
+    extensions::{
+        enable::CapabilityEnable,
+        sort::SortCriterion,
+        thread::{Thread, ThreadingAlgorithm},
     },
+    fetch::{MacroOrMessageDataItemNames, MessageDataItem},
+    flag::{Flag, StoreType},
+    mailbox::{ListMailbox, Mailbox},
+    response::Capability,
+    search::SearchKey,
+    sequence::SequenceSet,
+    status::{StatusDataItem, StatusDataItemName},
+};
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::{Handle, NetConnect, NetError, NetRead, NetTlsUpgrade},
+    pump::{Pump, PumpState},
+    time::TimeInterrupted,
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;
+use pimalaya_stream::net::NetHost;
 use thiserror::Error;
 
 #[cfg(feature = "scram")]
@@ -68,23 +92,13 @@ use crate::{
     rfc6851::r#move::*,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    send::{ImapOutput, ImapSendError, ImapStatusError},
+    send::{IMAP_MAX_MESSAGE_LEN, ImapCommandOutput, ImapSendError, ImapStatusError},
     session::*,
     watch::*,
 };
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 mod connect;
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 #[doc(inline)]
 pub use connect::ImapClientStdConnectOptions;
 
@@ -218,23 +232,13 @@ pub enum ImapClientError {
     /// The THREAD coroutine failed.
     #[error(transparent)]
     MessageThread(#[from] ImapMessageThreadError),
-    /// Reading from or writing to the stream failed.
+    /// The caller's sink or source failed while a message body streamed,
+    /// leaving the stream mid-response.
     #[error(transparent)]
     Io(#[from] io::Error),
     /// The STARTTLS coroutine failed.
     #[error(transparent)]
     StartTls(#[from] ImapStartTlsError),
-    /// Opening the TCP/TLS connection failed.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    #[error(transparent)]
-    Tls(#[from] anyhow::Error),
-    /// The LOGIN user or password failed imap-types validation.
-    #[error("Invalid IMAP LOGIN credentials")]
-    InvalidLoginCredentials(#[from] imap_codec::imap_types::error::ValidationError),
     /// QRESYNC was requested but the capability list lacks it.
     #[error("IMAP server does not advertise QRESYNC capability")]
     QresyncNotSupported,
@@ -245,11 +249,22 @@ pub enum ImapClientError {
     /// announce.
     #[error("IMAP APPEND failed: message of {0} octets does not fit a literal")]
     MessageTooLong(usize),
+    /// The ALPN protocols were set both in the TLS options and in the
+    /// session options of `ImapClientStd::connect`, and differ: which to
+    /// offer is ambiguous, so the connect fails before opening a socket.
+    #[error("ALPN set in the TLS options as {tls:?} and in the session options as {session:?}")]
+    AlpnConflict {
+        /// The protocols of `tls.rustls.alpn`.
+        tls: Vec<String>,
+        /// The protocols of `session.alpn`.
+        session: Vec<String>,
+    },
     /// The implementor's own transport failed.
     ///
-    /// [`ImapClientStd`] reports I/O through [`Self::Io`]; this variant
-    /// exists for implementors whose failures are something else, such
-    /// as a JNI upcall or a runtime-specific socket error.
+    /// [`ImapClientStd`] answers its network failures to the coroutine,
+    /// so they come back in its error; this variant is for failures
+    /// outside any coroutine, such as a JNI upcall or a runtime-specific
+    /// socket error.
     #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
 }
@@ -435,6 +450,10 @@ impl ImapClientError {
                 return true;
             }
 
+            if err.downcast_ref::<NetError>().is_some() {
+                return true;
+            }
+
             source = err.source();
         }
 
@@ -519,11 +538,16 @@ impl ImapClientError {
 ///
 /// Both traits carry the same forty-odd one-line bodies, differing only
 /// in whether they hand back a value or a future. Writing them twice is
-/// how two implementations of one thing drift apart, which is the defect
-/// this crate is otherwise busy removing, so the list is written once
-/// and expanded twice.
+/// how two implementations of one thing drift apart, so the list is
+/// written once and expanded twice.
+///
+/// The invocation opens with `|handle|`, the name its command expressions
+/// give the stream they run on: each generated body binds it to
+/// `self.handle()` first, hygiene keeping the expressions from naming
+/// `self` themselves.
 macro_rules! imap_client_commands {
     (
+        |$h:ident|
         $(
             $(#[$meta:meta])*
             fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty {
@@ -534,78 +558,43 @@ macro_rules! imap_client_commands {
         /// Blocking IMAP command surface: implement [`run`] and inherit
         /// every command.
         ///
-        /// [`ImapClientStd`] implements it over a `Read + Write` stream;
-        /// a caller whose transport is its own (a JNI upcall bridge, a
-        /// pre-authenticated proxy socket, an in-memory test double)
-        /// implements the same one method and gets the rest.
+        /// [`ImapClientStd`] implements it over pimalaya-stream's
+        /// `NetHost`; a caller whose transport is its own (a JNI upcall
+        /// bridge, a pre-authenticated proxy socket, an in-memory test
+        /// double) implements the same one method and gets the rest.
         ///
-        /// The `Yield = ImapYield` bound on [`run`] is deliberate: it
-        /// admits exactly the coroutines every client wraps identically.
-        /// The five that declare their own yield vocabulary (watch,
-        /// idle, streamed APPEND and the two streamed FETCHes) are the
-        /// ones implementations are expected to wire differently, so
-        /// they cannot be defaulted here and are not meant to be. See
-        /// the examples folder for one wiring of each.
+        /// The commands are coroutines over the [`Imap`] vocabulary on the
+        /// stream [`handle`] names, [`HANDLE`] by default. The coroutines
+        /// asking more than it holds (the mailbox watch, the streamed
+        /// APPEND and FETCHes) are the ones implementations are expected
+        /// to wire differently, so they are not defaulted here:
+        /// [`ImapClientStd`] has them as methods of its own.
         ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
-        /// The dynamism this crate needs lives one layer down, at
-        /// [`ImapStream`], which already spans TCP, TLS, unix sockets
-        /// and foreign bridges behind a single concrete client type.
         ///
         /// [`run`]: Self::run
+        /// [`handle`]: Self::handle
         pub trait ImapClient {
-            /// Runs a standard-shape coroutine to completion, fulfilling
-            /// its tag, read and write requests against the transport.
-            fn run<C, T, E>(&mut self, coroutine: C) -> Result<T, ImapClientError>
+            /// Runs a coroutine to completion, answering its tag, read and
+            /// write requests against the transport.
+            fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ImapClientError>
             where
-                C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>>,
+                F: Future<Output = Result<T, E>>,
                 ImapClientError: From<E>;
+
+            /// The handle the commands run on: [`HANDLE`] unless the
+            /// implementation tracks the one its session opened.
+            fn handle(&self) -> Handle {
+                HANDLE
+            }
 
             $(
                 $(#[$meta])*
                 fn $name(&mut self, $($arg: $ty),*) -> Result<$out, ImapClientError> {
+                    let $h = self.handle();
                     self.run($coroutine)
                 }
             )*
-
-            /// `LOGIN`. Channel must be TLS-protected.
-            fn login(
-                &mut self,
-                user: &str,
-                password: &str,
-                opts: ImapLoginOptions,
-            ) -> Result<Vec<Capability<'static>>, ImapClientError> {
-                self.run(ImapLogin::new(user, password, opts)?)
-            }
-
-            /// SASL `AUTHENTICATE SCRAM-SHA-256`.
-            ///
-            /// The credentials carry the client nonce, at least 18 bytes
-            /// of printable ASCII without commas drawn from a
-            /// cryptographic source, and the channel binding deciding
-            /// whether the exchange announces `SCRAM-SHA-256` or
-            /// `SCRAM-SHA-256-PLUS`.
-            #[cfg(feature = "scram")]
-            fn auth_scram_sha256(
-                &mut self,
-                creds: SaslScramCreds,
-                opts: ImapAuthScramSha256Options,
-            ) -> Result<Vec<Capability<'static>>, ImapClientError> {
-                self.run(ImapAuthScramSha256::new(creds, opts)?)
-            }
-
-            /// Sends one or more caller-tagged command lines
-            /// byte-for-byte and returns the server's responses, exact.
-            ///
-            /// The bytes are written exactly as given (no tag is
-            /// injected, no CRLF is trimmed or appended), so callers must
-            /// tag every command and separate them with CRLF. The
-            /// responses, one entry each with its CRLF and literals, run
-            /// up to and including the tagged completion of every
-            /// command, which may arrive out of order.
-            fn raw(&mut self, command: &[u8]) -> Result<Vec<Vec<u8>>, ImapClientError> {
-                self.run(ImapRaw::new(command)?)
-            }
 
             /// `SELECT <mailbox> (QRESYNC ...)`.
             ///
@@ -614,11 +603,11 @@ macro_rules! imap_client_commands {
             /// Needs QRESYNC enabled first, listed in what `enable` returned.
             fn select_qresync(
                 &mut self,
-                mailbox: Mailbox<'static>,
+                mailbox: Mailbox<'_>,
                 uid_validity: NonZeroU32,
                 highest_mod_seq: u64,
-                capability: &[Capability<'static>],
-            ) -> Result<ImapOutput<ImapMailboxSelectData>, ImapClientError> {
+                capability: &[Capability<'_>],
+            ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapClientError> {
                 let parameters = qresync_parameters(uid_validity, highest_mod_seq, capability)?;
                 self.select(mailbox, ImapMailboxSelectOptions { parameters })
             }
@@ -627,32 +616,35 @@ macro_rules! imap_client_commands {
         /// Async IMAP command surface, the [`ImapClient`] twin for
         /// callers whose transport is a future.
         ///
-        /// Everything [`ImapClient`] documents applies here, plus the
-        /// `Send` bounds. They are load-bearing rather than defensive: a
-        /// plain `async fn` in a trait cannot promise that the future it
-        /// returns is `Send`, so anything built from the default bodies
-        /// would fail to compile under `tokio::spawn`, which is the first
-        /// thing a worker-spawning consumer reaches for. Declaring the
-        /// return type explicitly as `impl Future<..> + Send`, with
-        /// `Send` as a supertrait so `&mut Self` carries through, keeps
-        /// the defaults spawnable.
+        /// The coroutines know nothing of the runtime: [`run`] answers
+        /// their requests with the transport's own futures between two
+        /// resumes. The `Send` bounds keep every command spawnable: a plain
+        /// `async fn` in a trait cannot promise that the future it returns
+        /// is `Send`, so the return types are spelled out as
+        /// `impl Future<..> + Send`, with `Send` as a supertrait so
+        /// `&mut Self` carries through. [`ImapClient`] carries no such
+        /// bound: a blocking call returns a value, and requiring `Send`
+        /// there would exclude a client built on a thread-affine handle.
         ///
-        /// [`ImapClient`] deliberately carries no such bound. A blocking
-        /// call returns a value, so there is no future whose auto-traits
-        /// need pinning down, and requiring `Send` there would exclude a
-        /// perfectly good client built on a thread-affine handle.
+        /// [`run`]: Self::run
         pub trait ImapClientAsync: Send {
-            /// Runs a standard-shape coroutine to completion, fulfilling
-            /// its tag, read and write requests against the transport.
-            fn run<C, T, E>(
+            /// Runs a coroutine to completion, answering its tag, read and
+            /// write requests against the transport.
+            fn run<F, T, E>(
                 &mut self,
-                coroutine: C,
+                coroutine: F,
             ) -> impl Future<Output = Result<T, ImapClientError>> + Send
             where
-                C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>> + Send,
+                F: Future<Output = Result<T, E>> + Send,
                 T: Send,
                 E: Send,
                 ImapClientError: From<E>;
+
+            /// The handle the commands run on: [`HANDLE`] unless the
+            /// implementation tracks the one its session opened.
+            fn handle(&self) -> Handle {
+                HANDLE
+            }
 
             $(
                 $(#[$meta])*
@@ -660,66 +652,10 @@ macro_rules! imap_client_commands {
                     &mut self,
                     $($arg: $ty),*
                 ) -> impl Future<Output = Result<$out, ImapClientError>> + Send {
-                    self.run($coroutine)
+                    let $h = self.handle();
+                    async move { self.run($coroutine).await }
                 }
             )*
-
-            /// `LOGIN`. Channel must be TLS-protected.
-            fn login(
-                &mut self,
-                user: &str,
-                password: &str,
-                opts: ImapLoginOptions,
-            ) -> impl Future<Output = Result<Vec<Capability<'static>>, ImapClientError>> + Send
-            {
-                // Boxed rather than an async block, which rustc before 1.92
-                // rejects with E0308 (one type is more general than the other).
-                let fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = _> + Send + '_>> =
-                    match ImapLogin::new(user, password, opts) {
-                        Ok(login) => alloc::boxed::Box::pin(self.run(login)),
-                        Err(err) => alloc::boxed::Box::pin(core::future::ready(Err(err.into()))),
-                    };
-                fut
-            }
-
-            /// SASL `AUTHENTICATE SCRAM-SHA-256`.
-            ///
-            /// The credentials carry the client nonce, at least 18 bytes
-            /// of printable ASCII without commas drawn from a
-            /// cryptographic source, and the channel binding deciding
-            /// whether the exchange announces `SCRAM-SHA-256` or
-            /// `SCRAM-SHA-256-PLUS`.
-            #[cfg(feature = "scram")]
-            fn auth_scram_sha256(
-                &mut self,
-                creds: SaslScramCreds,
-                opts: ImapAuthScramSha256Options,
-            ) -> impl Future<Output = Result<Vec<Capability<'static>>, ImapClientError>> + Send
-            {
-                // Boxed for the same reason as `login`.
-                let fut: core::pin::Pin<alloc::boxed::Box<dyn Future<Output = _> + Send + '_>> =
-                    match ImapAuthScramSha256::new(creds, opts) {
-                        Ok(auth) => alloc::boxed::Box::pin(self.run(auth)),
-                        Err(err) => alloc::boxed::Box::pin(core::future::ready(Err(err.into()))),
-                    };
-                fut
-            }
-
-            /// Sends one or more caller-tagged command lines
-            /// byte-for-byte and returns the server's responses, exact.
-            ///
-            /// The bytes are written exactly as given (no tag is
-            /// injected, no CRLF is trimmed or appended), so callers must
-            /// tag every command and separate them with CRLF. The
-            /// responses, one entry each with its CRLF and literals, run
-            /// up to and including the tagged completion of every
-            /// command, which may arrive out of order.
-            fn raw(
-                &mut self,
-                command: &[u8],
-            ) -> impl Future<Output = Result<Vec<Vec<u8>>, ImapClientError>> + Send {
-                async move { self.run(ImapRaw::new(command)?).await }
-            }
 
             /// `SELECT <mailbox> (QRESYNC ...)`.
             ///
@@ -728,15 +664,17 @@ macro_rules! imap_client_commands {
             /// Needs QRESYNC enabled first, listed in what `enable` returned.
             fn select_qresync(
                 &mut self,
-                mailbox: Mailbox<'static>,
+                mailbox: Mailbox<'_>,
                 uid_validity: NonZeroU32,
                 highest_mod_seq: u64,
-                capability: &[Capability<'static>],
-            ) -> impl Future<Output = Result<ImapOutput<ImapMailboxSelectData>, ImapClientError>> + Send
-            {
+                capability: &[Capability<'_>],
+            ) -> impl Future<
+                Output = Result<ImapCommandOutput<ImapMailboxSelectData>, ImapClientError>,
+            > + Send {
+                let parameters = qresync_parameters(uid_validity, highest_mod_seq, capability);
+
                 async move {
-                    let parameters =
-                        qresync_parameters(uid_validity, highest_mod_seq, capability)?;
+                    let parameters = parameters?;
                     self.select(mailbox, ImapMailboxSelectOptions { parameters })
                         .await
                 }
@@ -745,23 +683,40 @@ macro_rules! imap_client_commands {
     };
 }
 
+/// The vocabulary token every client command runs with.
+pub const IO: Io<Imap> = Io::new();
+
+/// The handle a client runs its commands on by default, the first one a
+/// host gives.
+pub const HANDLE: Handle = Handle(0);
+
 imap_client_commands! {
+    |handle|
+
     /// Consumes the greeting and reports the advertised capabilities
     /// along with whether the session opened already authenticated.
     ///
     /// Forces a CAPABILITY round-trip when the greeting carried none.
     fn greeting() -> ImapGreetingOk {
-        ImapGreetingGet::new(ImapGreetingGetOptions { ensure_capabilities: true })
+        imap_greeting_get(IO, handle, ImapGreetingGetOptions { ensure_capabilities: true })
     }
 
-    /// `STARTTLS`. Caller still has to upgrade the socket and refresh
-    /// capabilities.
+    /// `STARTTLS`. The caller still has to upgrade the stream and
+    /// refresh the capabilities; [`imap_session_open`] does both.
     ///
-    /// Returns any bytes pre-read past the tagged response; a non-empty
-    /// return is a STARTTLS-injection signal, refuse the upgrade.
-    /// [`ImapSessionOpen`] does that refusal for you.
-    fn starttls() -> Vec<u8> {
-        ImapStartTls::new()
+    /// Bytes the server sent past its tagged OK fail it with
+    /// [`ImapStartTlsError::Injection`]: the upgrade must not happen.
+    fn starttls() -> () {
+        imap_start_tls(IO, handle)
+    }
+
+    /// `LOGIN`. Channel must be TLS-protected.
+    fn login(
+        user: &str,
+        password: &str,
+        opts: ImapLoginOptions,
+    ) -> Vec<Capability<'static>> {
+        imap_login(IO, handle, user, password, opts)
     }
 
     /// SASL `AUTHENTICATE ANONYMOUS`.
@@ -769,7 +724,7 @@ imap_client_commands! {
         message: Option<&str>,
         opts: ImapAuthAnonymousOptions,
     ) -> Vec<Capability<'static>> {
-        ImapAuthAnonymous::new(message, opts)
+        imap_auth_anonymous(IO, handle, message, opts)
     }
 
     /// SASL `AUTHENTICATE LOGIN` (legacy). Prefer auth_plain or
@@ -779,7 +734,7 @@ imap_client_commands! {
         password: &str,
         opts: ImapAuthLoginOptions,
     ) -> Vec<Capability<'static>> {
-        ImapAuthLogin::new(user, password, opts)
+        imap_auth_login(IO, handle, user, password, opts)
     }
 
     /// SASL `AUTHENTICATE PLAIN`.
@@ -789,7 +744,7 @@ imap_client_commands! {
         password: &str,
         opts: ImapAuthPlainOptions,
     ) -> Vec<Capability<'static>> {
-        ImapAuthPlain::new(authzid, authcid, password, opts)
+        imap_auth_plain(IO, handle, authzid, authcid, password, opts)
     }
 
     /// SASL `AUTHENTICATE OAUTHBEARER`. Channel must be TLS-protected.
@@ -800,7 +755,7 @@ imap_client_commands! {
         token: &str,
         opts: ImapAuthOauthbearerOptions,
     ) -> Vec<Capability<'static>> {
-        ImapAuthOauthbearer::new(user, host, port, token, opts)
+        imap_auth_oauthbearer(IO, handle, user, host, port, token, opts)
     }
 
     /// SASL `AUTHENTICATE XOAUTH2` (Google's pre-standard mechanism).
@@ -810,124 +765,136 @@ imap_client_commands! {
         token: &str,
         opts: ImapAuthXoauth2Options,
     ) -> Vec<Capability<'static>> {
-        ImapAuthXoauth2::new(user, token, opts)
+        imap_auth_xoauth2(IO, handle, user, token, opts)
+    }
+
+    /// SASL `AUTHENTICATE SCRAM-SHA-256`.
+    ///
+    /// The credentials carry the client nonce, at least 18 bytes of
+    /// printable ASCII without commas drawn from a cryptographic source,
+    /// and the channel binding deciding whether the exchange announces
+    /// `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS`.
+    #[cfg(feature = "scram")]
+    fn auth_scram_sha256(
+        creds: SaslScramCreds,
+        opts: ImapAuthScramSha256Options,
+    ) -> Vec<Capability<'static>> {
+        imap_auth_scram_sha256(IO, handle, creds, opts)
     }
 
     /// `LOGOUT`; ends the session.
     fn logout() -> () {
-        ImapLogout::new()
+        imap_logout(IO, handle)
     }
 
     /// `CAPABILITY`; returns the advertised capabilities.
     fn capability() -> Vec<Capability<'static>> {
-        ImapCapabilityGet::new()
+        imap_capability_get(IO, handle)
     }
 
     /// `NOOP`; round-trips to keep the connection alive or poll for
     /// updates, which it returns.
-    fn noop() -> ImapOutput<ImapMailboxUpdates> {
-        ImapNoop::new()
+    fn noop() -> ImapCommandOutput<ImapMailboxUpdates> {
+        imap_noop(IO, handle)
     }
 
     /// `ID`. An `opts.parameters` of `None` sends `ID NIL`.
-    fn id(
-        opts: ImapServerIdOptions,
-    ) -> Option<Vec<(IString<'static>, NString<'static>)>> {
-        ImapServerId::new(opts)
+    fn id(opts: ImapServerIdOptions) -> ImapServerIdParameters {
+        imap_server_id(IO, handle, opts)
     }
 
     /// `ENABLE`; returns the capabilities the server confirmed enabling.
     fn enable(
-        capabilities: Vec1<CapabilityEnable<'static>>,
+        capabilities: Vec1<CapabilityEnable<'_>>,
     ) -> Option<Vec<CapabilityEnable<'static>>> {
-        ImapExtensionEnable::new(capabilities)
+        imap_extension_enable(IO, handle, capabilities)
     }
 
     /// `LIST`; returns the mailboxes matching `reference` and `pattern`.
     fn list(
-        reference: Mailbox<'static>,
-        pattern: ListMailbox<'static>,
-    ) -> ImapOutput<ImapMailboxListing> {
-        ImapMailboxList::new(reference, pattern)
+        reference: Mailbox<'_>,
+        pattern: ListMailbox<'_>,
+    ) -> ImapCommandOutput<ImapMailboxListing> {
+        imap_mailbox_list(IO, handle, reference, pattern)
     }
 
     /// `LSUB`; returns the subscribed mailboxes matching `reference` and
     /// `pattern`.
     fn lsub(
-        reference: Mailbox<'static>,
-        pattern: ListMailbox<'static>,
-    ) -> ImapOutput<ImapMailboxListing> {
-        ImapMailboxLsub::new(reference, pattern)
+        reference: Mailbox<'_>,
+        pattern: ListMailbox<'_>,
+    ) -> ImapCommandOutput<ImapMailboxListing> {
+        imap_mailbox_lsub(IO, handle, reference, pattern)
     }
 
     /// `STATUS`; returns the requested status items for `mailbox`.
     fn status(
-        mailbox: Mailbox<'static>,
-        item_names: Cow<'static, [StatusDataItemName]>,
-    ) -> ImapOutput<Vec<StatusDataItem>> {
-        ImapMailboxStatus::new(mailbox, item_names)
+        mailbox: Mailbox<'_>,
+        item_names: Cow<'_, [StatusDataItemName]>,
+    ) -> ImapCommandOutput<Vec<StatusDataItem>> {
+        imap_mailbox_status(IO, handle, mailbox, item_names)
     }
 
     /// `CREATE`; creates `mailbox`.
-    fn create(mailbox: Mailbox<'static>) -> () {
-        ImapMailboxCreate::new(mailbox)
+    fn create(mailbox: Mailbox<'_>) -> () {
+        imap_mailbox_create(IO, handle, mailbox)
     }
 
     /// `DELETE`; deletes `mailbox`.
-    fn delete(mailbox: Mailbox<'static>) -> () {
-        ImapMailboxDelete::new(mailbox)
+    fn delete(mailbox: Mailbox<'_>) -> () {
+        imap_mailbox_delete(IO, handle, mailbox)
     }
 
     /// `RENAME`; renames mailbox `from` to `to`.
-    fn rename(from: Mailbox<'static>, to: Mailbox<'static>) -> () {
-        ImapMailboxRename::new(from, to)
+    fn rename(from: Mailbox<'_>, to: Mailbox<'_>) -> () {
+        imap_mailbox_rename(IO, handle, from, to)
     }
 
     /// `SUBSCRIBE`; subscribes to `mailbox`.
-    fn subscribe(mailbox: Mailbox<'static>) -> () {
-        ImapMailboxSubscribe::new(mailbox)
+    fn subscribe(mailbox: Mailbox<'_>) -> () {
+        imap_mailbox_subscribe(IO, handle, mailbox)
     }
 
     /// `UNSUBSCRIBE`; unsubscribes from `mailbox`.
-    fn unsubscribe(mailbox: Mailbox<'static>) -> () {
-        ImapMailboxUnsubscribe::new(mailbox)
+    fn unsubscribe(mailbox: Mailbox<'_>) -> () {
+        imap_mailbox_unsubscribe(IO, handle, mailbox)
     }
 
     /// `SELECT`; opens `mailbox` for read-write and returns its state.
     fn select(
-        mailbox: Mailbox<'static>,
+        mailbox: Mailbox<'_>,
         opts: ImapMailboxSelectOptions,
-    ) -> ImapOutput<ImapMailboxSelectData> {
-        ImapMailboxSelect::new(mailbox, opts)
+    ) -> ImapCommandOutput<ImapMailboxSelectData> {
+        imap_mailbox_select(IO, handle, mailbox, opts)
     }
 
     /// `EXAMINE`; opens `mailbox` read-only and returns its state.
     fn examine(
-        mailbox: Mailbox<'static>,
+        mailbox: Mailbox<'_>,
         opts: ImapMailboxExamineOptions,
-    ) -> ImapOutput<ImapMailboxSelectData> {
-        ImapMailboxExamine::new(mailbox, opts)
+    ) -> ImapCommandOutput<ImapMailboxSelectData> {
+        imap_mailbox_examine(IO, handle, mailbox, opts)
     }
 
     /// `CLOSE`; expunges deleted messages and unselects the mailbox.
     fn close() -> () {
-        ImapMailboxClose::new()
+        imap_mailbox_close(IO, handle)
     }
 
     /// `UNSELECT`; unselects the mailbox without expunging.
     fn unselect() -> () {
-        ImapMailboxUnselect::new()
+        imap_mailbox_unselect(IO, handle)
     }
 
     /// `CHECK`; requests a mailbox checkpoint and returns the updates
     /// the server reports with it.
-    fn check() -> ImapOutput<ImapMailboxUpdates> {
-        ImapMailboxCheck::new()
+    fn check() -> ImapCommandOutput<ImapMailboxUpdates> {
+        imap_mailbox_check(IO, handle)
     }
 
     /// `EXPUNGE`; returns the expunged sequence numbers.
-    fn expunge() -> ImapOutput<Vec<NonZeroU32>> {
-        ImapMailboxExpunge::new()
+    fn expunge() -> ImapCommandOutput<Vec<NonZeroU32>> {
+        imap_mailbox_expunge(IO, handle)
     }
 
     /// `UID EXPUNGE <sequence_set>` (RFC 4315); permanently removes only
@@ -936,67 +903,67 @@ imap_client_commands! {
     ///
     /// Requires the server to advertise `UIDPLUS`; returns the expunged
     /// sequence numbers.
-    fn uid_expunge(sequence_set: SequenceSet) -> ImapOutput<Vec<NonZeroU32>> {
-        ImapMessageExpungeUid::new(sequence_set)
+    fn uid_expunge(sequence_set: SequenceSet) -> ImapCommandOutput<Vec<NonZeroU32>> {
+        imap_message_expunge_uid(IO, handle, sequence_set)
     }
 
     /// `FETCH`; returns the requested items keyed by message id.
     fn fetch(
         sequence_set: SequenceSet,
-        items: MacroOrMessageDataItemNames<'static>,
+        items: MacroOrMessageDataItemNames<'_>,
         opts: ImapMessageFetchOptions,
-    ) -> ImapOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
-        ImapMessageFetch::new(sequence_set, items, opts)
+    ) -> ImapCommandOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
+        imap_message_fetch(IO, handle, sequence_set, items, opts)
     }
 
     /// `SEARCH`; returns the ids matching `criteria`.
     fn search(
-        criteria: Vec1<SearchKey<'static>>,
+        criteria: Vec1<SearchKey<'_>>,
         opts: ImapMessageSearchOptions,
-    ) -> ImapOutput<Vec<NonZeroU32>> {
-        ImapMessageSearch::new(criteria, opts)
+    ) -> ImapCommandOutput<Vec<NonZeroU32>> {
+        imap_message_search(IO, handle, criteria, opts)
     }
 
     /// `STORE` (echo variant); returns the server-reported FETCH echoes.
     fn store(
         sequence_set: SequenceSet,
         kind: StoreType,
-        flags: Vec<Flag<'static>>,
+        flags: Vec<Flag<'_>>,
         opts: ImapMessageStoreOptions,
-    ) -> ImapOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
-        ImapMessageStore::new(sequence_set, kind, flags, opts)
+    ) -> ImapCommandOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
+        imap_message_store(IO, handle, sequence_set, kind, flags, opts)
     }
 
     /// `COPY`; copies messages to `mailbox` and returns the optional
     /// COPYUID code.
     fn copy(
         sequence_set: SequenceSet,
-        mailbox: Mailbox<'static>,
+        mailbox: Mailbox<'_>,
         opts: ImapMessageCopyOptions,
     ) -> Option<ImapCopyUid> {
-        ImapMessageCopy::new(sequence_set, mailbox, opts)
+        imap_message_copy(IO, handle, sequence_set, mailbox, opts)
     }
 
     /// `MOVE`; moves messages to `mailbox` and returns the optional
     /// COPYUID code.
     fn r#move(
         sequence_set: SequenceSet,
-        mailbox: Mailbox<'static>,
+        mailbox: Mailbox<'_>,
         opts: ImapMessageMoveOptions,
     ) -> Option<ImapCopyUid> {
-        ImapMessageMove::new(sequence_set, mailbox, opts)
+        imap_message_move(IO, handle, sequence_set, mailbox, opts)
     }
 
     /// `APPEND`; returns the optional EXISTS count and APPENDUID pair.
     ///
     /// Buffered: the whole `message` is held in memory. For large
-    /// messages prefer the streaming APPEND coroutine.
+    /// messages prefer [`ImapClientStd::append_stream`].
     fn append(
-        mailbox: Mailbox<'static>,
+        mailbox: Mailbox<'_>,
         message: &[u8],
         opts: ImapMessageAppendOptions,
     ) -> ImapMessageAppendOutput {
-        ImapMessageAppend::new(mailbox, message.to_vec(), opts)
+        imap_message_append(IO, handle, mailbox, message.to_vec(), opts)
     }
 
     /// `SORT` with a client-side fallback.
@@ -1007,19 +974,31 @@ imap_client_commands! {
     /// server SORT requires the extension).
     fn sort(
         sort_criteria: Vec1<SortCriterion>,
-        search_criteria: Vec1<SearchKey<'static>>,
+        search_criteria: Vec1<SearchKey<'_>>,
         opts: ImapMessageSortOptions,
-    ) -> ImapOutput<Vec<NonZeroU32>> {
-        ImapMessageSort::new(sort_criteria, search_criteria, opts)
+    ) -> ImapCommandOutput<Vec<NonZeroU32>> {
+        imap_message_sort(IO, handle, sort_criteria, search_criteria, opts)
     }
 
     /// `THREAD`; returns the message threads matching `search_criteria`.
     fn thread(
-        algorithm: ThreadingAlgorithm<'static>,
-        search_criteria: Vec1<SearchKey<'static>>,
+        algorithm: ThreadingAlgorithm<'_>,
+        search_criteria: Vec1<SearchKey<'_>>,
         opts: ImapMessageThreadOptions,
-    ) -> ImapOutput<Vec<Thread>> {
-        ImapMessageThread::new(algorithm, search_criteria, opts)
+    ) -> ImapCommandOutput<Vec<Thread>> {
+        imap_message_thread(IO, handle, algorithm, search_criteria, opts)
+    }
+
+    /// Sends one or more caller-tagged command lines byte-for-byte and
+    /// returns the server's responses, exact.
+    ///
+    /// The bytes are written exactly as given (no tag is injected, no
+    /// CRLF is trimmed or appended), so callers must tag every command
+    /// and separate them with CRLF. The responses, one entry each with
+    /// its CRLF and literals, run up to and including the tagged
+    /// completion of every command, which may arrive out of order.
+    fn raw(command: &[u8]) -> Vec<Vec<u8>> {
+        imap_raw(IO, handle, command.to_vec(), ImapRawOptions::default())
     }
 }
 
@@ -1028,7 +1007,7 @@ imap_client_commands! {
 fn qresync_parameters(
     uid_validity: NonZeroU32,
     highest_mod_seq: u64,
-    capability: &[Capability<'static>],
+    capability: &[Capability<'_>],
 ) -> Result<Vec<SelectParameter>, ImapClientError> {
     if !capability.contains(&Capability::QResync) {
         return Err(ImapClientError::QresyncNotSupported);
@@ -1046,253 +1025,387 @@ fn qresync_parameters(
     }])
 }
 
+/// The capacity the read buffer of [`ImapClientStd`] starts with.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
-/// Buffer for streaming a message body from the socket into the caller's sink.
-/// Larger than [`READ_BUFFER_SIZE`] because a body transfer is bulk data, not
-/// line-oriented parsing: 128 KB cuts the `read`/`write` syscall count (and TLS
-/// record crossings) on a large body versus the 8 KB `io::copy` default, for a
-/// small `sys`-time win. Heap-allocated once per fetch and reused.
-const BODY_COPY_BUFFER_SIZE: usize = 128 * 1024;
-const FRAGMENTIZER_MAX_MESSAGE_SIZE: u32 = 100 * 1024 * 1024;
 
-// NOTE: both are protocol constants rather than client state, so they
-// live next to the scheme table in the session module and stay reachable
-// without the std feature. Re-exported here because config layers
-// already reach for them through this path.
+/// The most the read buffer of [`ImapClientStd`] grows to: past the
+/// largest response a command reads, so that a response too long fails
+/// in its coroutine, with [`ImapSendError::MessageTooLong`], before the
+/// buffer is full.
+const READ_BUFFER_LIMIT: usize = 2 * IMAP_MAX_MESSAGE_LEN;
+
+/// The buffer a message body crosses between the stream and the
+/// caller's sink or source.
+///
+/// Larger than [`READ_BUFFER_SIZE`] because a body transfer is bulk data,
+/// not line-oriented parsing: 128 KiB cuts the read and write calls (and
+/// TLS record crossings) on a large body. Allocated once per streamed
+/// command.
+const BODY_COPY_BUFFER_SIZE: usize = 128 * 1024;
+
+/// Protocol constants rather than client state, they live next to the
+/// scheme table in the session module and stay reachable without the std
+/// feature; re-exported here for the config layers reaching them through
+/// this path.
 pub use crate::session::{default_alpn, default_port};
 
-/// Blocking IMAP client: a stream, the connection-wide `Fragmentizer`
-/// and one method per coroutine.
+mod host {
+    //! The vocabularies of the std client's own methods: the streamed
+    //! bodies', and the mailbox watch's.
+
+    use io_free::{
+        net::{NetRead, NetWrite},
+        time::{TimeNow, TimeSleep},
+        vocab,
+    };
+
+    use crate::{
+        coroutine::ImapTagNext,
+        rfc3501::{
+            append_stream::ImapMessageBodyWrite,
+            fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
+            fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
+        },
+        watch::{ImapMailboxWatchEmit, ImapMailboxWatchOpen},
+    };
+
+    vocab! {
+        ImapStd, ImapStdYield, ImapStdOutput {
+            Read(NetRead),
+            Write(NetWrite),
+            Tag(ImapTagNext),
+            BodyChunk(ImapMessageBodyChunk),
+            BodyStream(ImapMessageBodyStream),
+            BodyStart(ImapMessageBodyStart),
+            BodyEnd(ImapMessageBodyEnd),
+            BodyWrite(ImapMessageBodyWrite),
+        }
+    }
+
+    vocab! {
+        ImapStdWatch, ImapStdWatchYield, ImapStdWatchOutput {
+            Read(NetRead),
+            Write(NetWrite),
+            Tag(ImapTagNext),
+            Now(TimeNow),
+            Sleep(TimeSleep),
+            Emit(ImapMailboxWatchEmit),
+            Open(ImapMailboxWatchOpen),
+        }
+    }
+}
+
+use host::{
+    ImapStd, ImapStdOutput, ImapStdWatch, ImapStdWatchOutput, ImapStdWatchYield, ImapStdYield,
+};
+
+/// Std-blocking IMAP client: pimalaya-stream's [`NetHost`], the handle of
+/// the stream its commands run on, the buffer the coroutines read its
+/// responses in, and the generator of its command tags.
+///
+/// The buffer outlives every command, so bytes a response left unread
+/// reach the next command, and a TLS upgrade asked while any is unread is
+/// refused before the host sees it: plaintext never passes for bytes read
+/// over TLS.
 pub struct ImapClientStd {
-    /// The stream carrying the connection to the IMAP server.
-    pub stream: Box<dyn ImapStream>,
-    /// The connection-wide parser buffer shared by every coroutine run
-    /// on this connection.
-    pub fragmentizer: Fragmentizer,
-    /// The generator answering the `WantsTag` of every coroutine run
-    /// on this connection.
-    pub tags: TagGenerator,
-    /// ID parameters consumed by every auth_*/login call; required by
-    /// a few providers (mail.qq.com, fastmail).
-    ///
-    /// `None` skips, `Some(empty)` sends `ID NIL`, `Some(params)`
-    /// sends `ID (k v ...)`.
-    pub auto_id: Option<Vec<(IString<'static>, NString<'static>)>>,
+    host: NetHost,
+    handle: Handle,
+    buffer: ReadBuffer,
+    tags: TagGenerator,
     /// Whether the server greeting was `PREAUTH`: the session opened
     /// already authenticated (a socket proxy such as sirup), so
-    /// [`connect`](Self::connect) skipped the SASL step. Stays `false`
-    /// on a freshly-opened connection.
+    /// [`connect`](Self::connect) skipped the SASL step.
     pub pre_authenticated: bool,
 }
 
 impl ImapClient for ImapClientStd {
-    fn run<C, T, E>(&mut self, mut coroutine: C) -> Result<T, ImapClientError>
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ImapClientError>
     where
-        C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>>,
+        F: Future<Output = Result<T, E>>,
         ImapClientError: From<E>,
     {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-        let mut tag;
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
 
-        loop {
-            match coroutine.resume(&mut self.fragmentizer, arg.take()) {
-                ImapCoroutineState::Complete(Ok(out)) => return Ok(out),
-                ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                    tag = self.tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                    let n = self.read_response(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    self.stream.flush()?;
-                    arg = None;
-                }
-            }
-        }
+    fn handle(&self) -> Handle {
+        self.handle
     }
 }
 
 impl ImapClientStd {
-    /// Caller is responsible for opening the connection (TCP, TLS,
-    /// STARTTLS).
-    pub fn new<S: ImapStream + 'static>(stream: S) -> Self {
+    /// Builds a client running its commands on `handle` of `host`.
+    fn with_host(host: NetHost, handle: Handle) -> Self {
         Self {
-            stream: Box::new(stream),
-            fragmentizer: Fragmentizer::new(FRAGMENTIZER_MAX_MESSAGE_SIZE),
+            host,
+            handle,
+            buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
             tags: TagGenerator::new(),
-            auto_id: None,
             pre_authenticated: false,
         }
     }
 
-    /// Reads the next bytes of a server response, a closed connection
-    /// being an `UnexpectedEof` failure rather than an empty read.
+    /// Default ALPN protocol identifier offered during the TLS handshake
+    /// for IMAP connections (RFC 7595 registers the `imap` token).
     ///
-    /// Mid-response is the wrong place for the peer to hang up, so it
-    /// fails here as an I/O error, whatever the coroutine waiting on
-    /// those bytes makes of an empty read. Not-ready failures never
-    /// reach here, the stream retrying them under its own strategy.
-    fn read_response(&mut self, buf: &mut [u8]) -> Result<usize, ImapClientError> {
-        match self.stream.read(buf)? {
-            0 => {
-                let kind = io::ErrorKind::UnexpectedEof;
-                let err = io::Error::new(kind, "IMAP server closed the connection");
-                Err(err.into())
+    /// Delegates to [`session::default_alpn`], where the protocol
+    /// constants live.
+    ///
+    /// [`session::default_alpn`]: crate::session::default_alpn
+    pub fn default_alpn() -> Vec<String> {
+        default_alpn()
+    }
+
+    /// Default IMAP port for `scheme`: 993 for `imaps`, 143 otherwise.
+    ///
+    /// Delegates to [`session::default_port`], where the scheme table
+    /// lives.
+    ///
+    /// [`session::default_port`]: crate::session::default_port
+    pub fn default_port(scheme: &str) -> u16 {
+        default_port(scheme)
+    }
+
+    /// Runs a coroutine over [`Imap`] to completion, each request
+    /// answered by the host or the tag generator.
+    ///
+    /// The coroutine comes behind a trait object, so this loop compiles
+    /// once per output type, not once per command.
+    fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
+        let Self {
+            host, buffer, tags, ..
+        } = self;
+        let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request,
+                    mut answer,
+                } => match request {
+                    ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+                    ImapYield::Connect(endpoint) => match host.connect(endpoint) {
+                        Ok(handle) => answer.reply(ImapOutput::Connect(Ok(handle))),
+                        Err(err) => answer.fail::<NetConnect>(err),
+                    },
+                    ImapYield::TlsUpgrade((handle, name, alpn)) => {
+                        match host.tls_upgrade(handle, &name, alpn) {
+                            Ok(()) => answer.reply(ImapOutput::TlsUpgrade(Ok(()))),
+                            Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                        }
+                    }
+                    ImapYield::Read((handle, timeout)) => {
+                        let read = match answer.spare(handle) {
+                            Ok(spare) => host.read(handle, spare, timeout),
+                            Err(err) => Err(err.into()),
+                        };
+
+                        match read {
+                            Ok(n) => answer.filled(handle, n),
+                            Err(err) => answer.fail::<NetRead>(err),
+                        }
+                    }
+                    ImapYield::Write((handle, bytes)) => {
+                        let written = host.write(handle, &bytes);
+                        answer.reply(ImapOutput::Write(written));
+                    }
+                },
+                PumpState::Complete(output) => break output,
             }
-            n => Ok(n),
         }
     }
 
-    /// Useful after a STARTTLS upgrade or on reconnection.
+    /// Runs a coroutine moving message bodies to completion, the bodies
+    /// crossing `body` between the stream and the caller's storage.
     ///
-    /// The fragmentizer starts over, its size limit kept: bytes read from
-    /// the previous stream say nothing about this one.
-    pub fn set_stream<S: ImapStream + 'static>(&mut self, stream: S) {
-        self.stream = Box::new(stream);
+    /// The first failure of the caller's storage is kept and returned in
+    /// place of the coroutine's, which only saw its request fail.
+    fn pump_bodies<T, E>(
+        &mut self,
+        coroutine: Pin<&mut dyn Future<Output = Result<T, E>>>,
+        body: &mut dyn BodyHost,
+    ) -> Result<T, ImapClientError>
+    where
+        ImapClientError: From<E>,
+    {
+        let Self {
+            host, buffer, tags, ..
+        } = self;
+        let mut pump = Pump::<ImapStd, _, _>::new(coroutine, buffer);
+        let mut copy = vec![0u8; BODY_COPY_BUFFER_SIZE];
+        let mut failed: Option<io::Error> = None;
 
-        // NOTE: emptied in place, the fragmentizer not exposing its limit.
-        while self.fragmentizer.progress().is_some() {}
-        self.fragmentizer.skip_message();
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            let mut kept = |done: Result<(), BodyError>| match done {
+                Ok(()) => Ok(()),
+                Err(BodyError::Net(err)) => Err(err),
+                Err(BodyError::Io(err)) => {
+                    let net = NetError::failed(io::Error::new(err.kind(), "body storage failed"));
+                    failed.get_or_insert(err);
+                    Err(net)
+                }
+            };
+
+            match request {
+                ImapStdYield::Tag(()) => answer.reply(ImapStdOutput::Tag(tags.generate())),
+                ImapStdYield::Read((handle, timeout)) => {
+                    let read = match answer.spare(handle) {
+                        Ok(spare) => host.read(handle, spare, timeout),
+                        Err(err) => Err(err.into()),
+                    };
+
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                ImapStdYield::Write((handle, bytes)) => {
+                    let written = host.write(handle, &bytes);
+                    answer.reply(ImapStdOutput::Write(written));
+                }
+                ImapStdYield::BodyChunk(bytes) => {
+                    let done = kept(body.write(&bytes).map_err(BodyError::Io));
+                    answer.reply(ImapStdOutput::BodyChunk(done));
+                }
+                ImapStdYield::BodyStart(uid) => {
+                    let done = kept(body.start(uid).map_err(BodyError::Io));
+                    answer.reply(ImapStdOutput::BodyStart(done));
+                }
+                ImapStdYield::BodyEnd(()) => {
+                    let done = kept(body.end().map_err(BodyError::Io));
+                    answer.reply(ImapStdOutput::BodyEnd(done));
+                }
+                ImapStdYield::BodyStream((handle, len)) => {
+                    let done = kept(body_from_stream(host, handle, len, &mut copy, body));
+                    answer.reply(ImapStdOutput::BodyStream(done));
+                }
+                ImapStdYield::BodyWrite((handle, len)) => {
+                    let done = kept(body_to_stream(host, handle, len, &mut copy, body));
+                    answer.reply(ImapStdOutput::BodyWrite(done));
+                }
+            }
+        };
+
+        match failed {
+            Some(err) => Err(err.into()),
+            None => Ok(output?),
+        }
     }
 
     /// Consumes the client into a background watcher.
     ///
-    /// Drop the returned stream (or call its `close`) to wind down.
-    /// `capability` selects the QRESYNC path or the whole-mailbox
-    /// fallback, and `opts.shutdown_poll` how long winding down may
-    /// take. [`ImapMailboxWatchStream::wait_opened`] tells when the
-    /// mailbox is open.
+    /// Drop the returned stream (or call its `close`) to wind down: the
+    /// worker interrupts its pending read or sleep, which ends the watch,
+    /// then drops the connection. `capability` selects the QRESYNC path
+    /// or the whole-mailbox fallback, and `opts.shutdown_poll` how long
+    /// winding down may take. [`ImapMailboxWatchStream::wait_opened`]
+    /// tells when the mailbox is open.
     pub fn watch_mailbox(
         self,
         mailbox: Mailbox<'static>,
         capability: &[Capability<'static>],
         opts: ImapMailboxWatchStreamOptions,
     ) -> Result<ImapMailboxWatchStream, ImapClientError> {
+        let Self {
+            mut host,
+            handle,
+            mut buffer,
+            mut tags,
+            ..
+        } = self;
+
+        let capability = capability.to_vec();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let watch_opts = ImapMailboxWatchOptions {
-            resume_from: opts.resume_from,
-            idle_timeout: opts.idle_timeout,
-            poll: opts.poll.is_some(),
-        };
-        let mut watcher = ImapMailboxWatch::new(capability, mailbox, shutdown.clone(), watch_opts);
-        let mut fragmentizer = self.fragmentizer;
-        let mut tags = self.tags;
-        let mut stream = self.stream;
-
-        stream.set_read_timeout(Some(opts.shutdown_poll))?;
-        stream.stop_retrying();
-
+        let worker_shutdown = shutdown.clone();
         let (tx, rx) = mpsc::sync_channel::<Result<ImapMailboxWatchEvent, ImapClientError>>(256);
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let shutdown_handle = shutdown.clone();
-        let handle = thread::spawn(move || {
-            let mut buf = [0u8; READ_BUFFER_SIZE];
-            let mut arg: Option<Vec<u8>> = None;
+
+        let worker = thread::spawn(move || {
+            let shutdown = worker_shutdown;
+            let poll = opts.shutdown_poll;
+            let start = Instant::now();
             let mut opened_tx = Some(opened_tx);
+            let mut state = opts.resume_from;
 
-            let mut pump = || loop {
-                let state = watcher.resume(&mut fragmentizer, arg.as_deref());
+            let watch_opts = ImapMailboxWatchOptions {
+                idle_timeout: opts.idle_timeout,
+                poll: opts.poll,
+            };
+            let io = Io::<ImapStdWatch>::new();
+            let output = {
+                let watch =
+                    imap_mailbox_watch(io, handle, &capability, mailbox, &mut state, watch_opts);
+                let watch = pin!(watch);
+                let mut pump = Pump::<ImapStdWatch, _, _>::new(watch, &mut buffer);
 
-                // NOTE: told before what the resume yielded, so the
-                // opening comes before the first event; a worker that
-                // ends unopened drops the sender instead.
-                if watcher.opened()
-                    && let Some(opened_tx) = opened_tx.take()
-                {
-                    opened_tx.send(()).ok();
-                }
+                loop {
+                    let (request, mut answer) = match pump.resume() {
+                        PumpState::Yielded { request, answer } => (request, answer),
+                        PumpState::Complete(output) => break Some(output),
+                    };
 
-                match state {
-                    ImapCoroutineState::Yielded(ImapMailboxWatchYield::Event(e)) => {
-                        arg = None;
-                        if tx.send(Ok(e)).is_err() {
-                            return;
+                    match request {
+                        ImapStdWatchYield::Tag(()) => {
+                            answer.reply(ImapStdWatchOutput::Tag(tags.generate()));
                         }
-                    }
-                    ImapCoroutineState::Complete(Ok(())) => return,
-                    ImapCoroutineState::Yielded(ImapMailboxWatchYield::WantsTag) => {
-                        let tag = tags.generate();
-                        arg = Some(tag.as_ref().as_bytes().to_vec());
-                    }
-                    ImapCoroutineState::Yielded(ImapMailboxWatchYield::WantsRead) => {
-                        match stream.read(&mut buf) {
-                            Ok(0) => {
-                                let eof = io::ErrorKind::UnexpectedEof;
-                                let err = "IMAP server closed the connection during watch";
-                                tx.send(Err(io::Error::new(eof, err).into())).ok();
-                                return;
-                            }
-                            Ok(n) => arg = Some(buf[..n].to_vec()),
-                            // NOTE: the SO_RCVTIMEO wakeup this loop arms
-                            // on purpose, which is why retries were turned
-                            // off above: here a not-ready stream is not a
-                            // failure but the periodic chance to re-check
-                            // shutdown and otherwise resume, so the
-                            // coroutine can observe the flag and issue
-                            // IDLE DONE.
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                if shutdown.load(Ordering::SeqCst) {
-                                    return;
+                        ImapStdWatchYield::Read((handle, timeout)) => {
+                            let read = match answer.spare(handle) {
+                                Ok(spare) => {
+                                    watch_read(&mut host, handle, spare, timeout, poll, &shutdown)
                                 }
-                                arg = None;
-                            }
-                            Err(err) => {
-                                tx.send(Err(err.into())).ok();
-                                return;
+                                Err(err) => Err(err.into()),
+                            };
+
+                            match read {
+                                Ok(n) => answer.filled(handle, n),
+                                Err(err) => answer.fail::<NetRead>(err),
                             }
                         }
-                    }
-                    ImapCoroutineState::Yielded(ImapMailboxWatchYield::WantsWrite(bytes)) => {
-                        if let Err(err) = stream.write_all(&bytes).and_then(|()| stream.flush()) {
-                            tx.send(Err(err.into())).ok();
-                            return;
+                        ImapStdWatchYield::Write((handle, bytes)) => {
+                            let written = host.write(handle, &bytes);
+                            answer.reply(ImapStdWatchOutput::Write(written));
                         }
-                        arg = None;
-                    }
-                    // NOTE: only a polling watch asks to wait, and it
-                    // is slept here in shutdown-poll steps so closing
-                    // the stream does not have to outwait the whole
-                    // interval.
-                    ImapCoroutineState::Yielded(ImapMailboxWatchYield::WantsWait) => {
-                        let mut left = opts.poll.unwrap_or_default();
-
-                        while left > Duration::ZERO {
-                            if shutdown.load(Ordering::SeqCst) {
-                                return;
+                        ImapStdWatchYield::Now(()) => {
+                            answer.reply(ImapStdWatchOutput::Now(start.elapsed()));
+                        }
+                        ImapStdWatchYield::Sleep(duration) => {
+                            let slept = watch_sleep(duration, poll, &shutdown);
+                            answer.reply(ImapStdWatchOutput::Sleep(slept));
+                        }
+                        ImapStdWatchYield::Emit(event) => {
+                            if tx.send(Ok(event)).is_err() {
+                                break None;
                             }
 
-                            let step = left.min(opts.shutdown_poll);
-                            thread::sleep(step);
-                            left -= step;
+                            answer.reply(ImapStdWatchOutput::Emit(()));
                         }
+                        ImapStdWatchYield::Open(()) => {
+                            if let Some(opened_tx) = opened_tx.take() {
+                                opened_tx.send(()).ok();
+                            }
 
-                        arg = None;
-                    }
-                    ImapCoroutineState::Complete(Err(err)) => {
-                        tx.send(Err(err.into())).ok();
-                        return;
+                            answer.reply(ImapStdWatchOutput::Open(()));
+                        }
                     }
                 }
             };
 
-            pump();
-            watcher.state()
+            if let Some(Err(err)) = output {
+                tx.send(Err(err.into())).ok();
+            }
+
+            state
         });
 
         Ok(ImapMailboxWatchStream {
             rx: Some(rx),
-            handle: Some(handle),
-            shutdown: shutdown_handle,
+            handle: Some(worker),
+            shutdown,
             opened_rx,
             opened: AtomicBool::new(false),
         })
@@ -1307,154 +1420,61 @@ impl ImapClientStd {
         &mut self,
         id: NonZeroU32,
         uid: bool,
-        mut sink: impl Write,
+        sink: impl Write,
     ) -> Result<(), ImapClientError> {
         let opts = ImapMessageFetchStreamOptions {
             uid,
             ..Default::default()
         };
-        let mut coroutine = ImapMessageFetchStream::new(id, opts);
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut body_buf = vec![0u8; BODY_COPY_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-        let mut tag;
-
-        loop {
-            match coroutine.resume(&mut self.fragmentizer, arg.take()) {
-                ImapCoroutineState::Complete(Ok(())) => return Ok(()),
-                ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsTag) => {
-                    tag = self.tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsRead) => {
-                    let n = self.read_response(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    self.stream.flush()?;
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::BodyChunk(bytes)) => {
-                    sink.write_all(&bytes)?;
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsStream { len }) => {
-                    let mut remaining = len as u64;
-                    let mut short = false;
-
-                    while remaining > 0 {
-                        let want = remaining.min(body_buf.len() as u64) as usize;
-                        let n = self.stream.read(&mut body_buf[..want])?;
-                        if n == 0 {
-                            short = true;
-                            break;
-                        }
-                        sink.write_all(&body_buf[..n])?;
-                        remaining -= n as u64;
-                    }
-
-                    arg = short.then_some(&[]);
-                }
-            }
-        }
+        let io = Io::<ImapStd>::new();
+        let fetch = pin!(imap_message_fetch_stream(io, self.handle, id, opts));
+        let mut body = BodySink(sink);
+        self.pump_bodies(fetch, &mut body)
     }
 
-    /// `UID FETCH <set> (UID BODY.PEEK[])` streaming every message body in one
-    /// command: N bodies for one round trip. Each message is routed to its own
-    /// sink: `open(uid)` returns a fresh sink when a message begins, its body is
-    /// streamed into it, and `done(uid, sink)` commits it when the message ends.
-    /// No body is held in memory whole. A requested UID absent on the server
-    /// simply never calls `open`/`done`.
+    /// `UID FETCH <set> (UID BODY.PEEK[])` streaming every message body
+    /// in one command: N bodies for one round trip.
+    ///
+    /// Each message is routed to its own sink: `open(uid)` returns a
+    /// fresh sink when a message begins, its body is streamed into it,
+    /// and `done(uid, sink)` commits it when the message ends. No body is
+    /// held in memory whole. A requested UID absent on the server simply
+    /// never calls `open` nor `done`.
     pub fn fetch_bodies_stream<S: Write>(
         &mut self,
         sequence_set: SequenceSet,
         uid: bool,
-        mut open: impl FnMut(u32) -> io::Result<S>,
-        mut done: impl FnMut(u32, S) -> io::Result<()>,
+        open: impl FnMut(u32) -> io::Result<S>,
+        done: impl FnMut(u32, S) -> io::Result<()>,
     ) -> Result<(), ImapClientError> {
         let opts = ImapMessageFetchStreamBatchOptions {
             uid,
             ..Default::default()
         };
-        let mut coroutine = ImapMessageFetchStreamBatch::new(sequence_set, opts);
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut body_buf = vec![0u8; BODY_COPY_BUFFER_SIZE];
-        // The sink of the message currently streaming, opened at MessageStart and
-        // committed at MessageEnd.
-        let mut current: Option<(u32, S)> = None;
-        let mut arg: Option<&[u8]> = None;
-        let mut tag;
-
-        loop {
-            match coroutine.resume(&mut self.fragmentizer, arg.take()) {
-                ImapCoroutineState::Complete(Ok(())) => return Ok(()),
-                ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::WantsTag) => {
-                    tag = self.tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::WantsRead) => {
-                    let n = self.read_response(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::WantsWrite(
-                    bytes,
-                )) => {
-                    self.stream.write_all(&bytes)?;
-                    self.stream.flush()?;
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::MessageStart {
-                    uid,
-                }) => {
-                    current = Some((uid, open(uid)?));
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::BodyChunk(bytes)) => {
-                    let (_, sink) = current.as_mut().expect("body chunk within a message");
-                    sink.write_all(&bytes)?;
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::WantsStream {
-                    len,
-                }) => {
-                    let (_, sink) = current.as_mut().expect("stream within a message");
-                    let mut remaining = len as u64;
-                    let mut short = false;
-                    while remaining > 0 {
-                        let want = remaining.min(body_buf.len() as u64) as usize;
-                        let n = self.stream.read(&mut body_buf[..want])?;
-                        if n == 0 {
-                            short = true;
-                            break;
-                        }
-                        sink.write_all(&body_buf[..n])?;
-                        remaining -= n as u64;
-                    }
-                    arg = short.then_some(&[]);
-                }
-                ImapCoroutineState::Yielded(ImapMessageFetchStreamBatchYield::MessageEnd) => {
-                    let (uid, sink) = current.take().expect("message end within a message");
-                    done(uid, sink)?;
-                    arg = None;
-                }
-            }
-        }
+        let io = Io::<ImapStd>::new();
+        let fetch = imap_message_fetch_stream_batch(io, self.handle, sequence_set, opts);
+        let fetch = pin!(fetch);
+        let mut body = BodySinks {
+            open,
+            done,
+            current: None,
+        };
+        self.pump_bodies(fetch, &mut body)
     }
 
     /// `APPEND` streaming `len` octets from `source` straight to the
-    /// socket; the body never lands in memory whole.
+    /// stream; the body never lands in memory whole.
     ///
     /// `len` must match the source exactly: IMAP declares the octet
     /// count up front, so a shorter source poisons the connection.
-    /// Synchronising by default so the server can reject before the
-    /// body is sent; set `opts.non_sync` to skip the wait.
+    /// Synchronising by default so the server can reject before the body
+    /// is sent; set `opts.non_sync` to skip the wait. A `len` past what a
+    /// literal can announce fails with [`ImapClientError::MessageTooLong`]
+    /// before anything is written.
     pub fn append_stream(
         &mut self,
-        mailbox: Mailbox<'static>,
-        mut source: impl Read,
+        mailbox: Mailbox<'_>,
+        source: impl Read,
         len: usize,
         opts: ImapMessageAppendOptions,
     ) -> Result<ImapMessageAppendOutput, ImapClientError> {
@@ -1462,45 +1482,79 @@ impl ImapClientStd {
             return Err(ImapClientError::MessageTooLong(len));
         };
 
-        let mut coroutine = ImapMessageAppendStream::new(mailbox, literal_len, opts);
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-        let mut tag;
-
-        loop {
-            match coroutine.resume(&mut self.fragmentizer, arg.take()) {
-                ImapCoroutineState::Complete(Ok(out)) => return Ok(out),
-                ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ImapCoroutineState::Yielded(ImapMessageAppendStreamYield::WantsTag) => {
-                    tag = self.tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapMessageAppendStreamYield::WantsRead) => {
-                    let n = self.read_response(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Yielded(ImapMessageAppendStreamYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    self.stream.flush()?;
-                    arg = None;
-                }
-                ImapCoroutineState::Yielded(ImapMessageAppendStreamYield::WantsStream) => {
-                    let len = u64::from(literal_len);
-                    let mut sink = source.by_ref().take(len);
-                    let n = io::copy(&mut sink, &mut self.stream)?;
-                    arg = (n != len).then_some(&[]);
-                }
-            }
-        }
+        let io = Io::<ImapStd>::new();
+        let append = imap_message_append_stream(io, self.handle, mailbox, literal_len, opts);
+        let append = pin!(append);
+        let mut body = BodySource(source);
+        self.pump_bodies(append, &mut body)
     }
 }
 
 impl fmt::Debug for ImapClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImapClientStd")
-            .field("fragmentizer", &self.fragmentizer)
+            .field("handle", &self.handle)
+            .field("pre_authenticated", &self.pre_authenticated)
             .finish_non_exhaustive()
     }
+}
+
+/// Reads `handle` for the mailbox watch, `timeout` at most, waking up
+/// every `poll` to look at the `shutdown` flag.
+///
+/// A raised flag interrupts the read, which ends the watch; only the
+/// timeout the coroutine asked for times it out, so that an IDLE is not
+/// refreshed at every wakeup.
+fn watch_read(
+    host: &mut NetHost,
+    handle: Handle,
+    spare: &mut [u8],
+    timeout: Option<Duration>,
+    poll: Duration,
+    shutdown: &AtomicBool,
+) -> Result<usize, NetError> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(NetError::Interrupted);
+        }
+
+        let step = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => left.min(poll),
+                _ => return Err(NetError::TimedOut),
+            },
+            None => poll,
+        };
+
+        match host.read(handle, spare, Some(step)) {
+            Err(NetError::TimedOut) => continue,
+            read => return read,
+        }
+    }
+}
+
+/// Sleeps `duration` for a polling mailbox watch, in `poll` steps; a
+/// raised `shutdown` flag interrupts it.
+fn watch_sleep(
+    duration: Duration,
+    poll: Duration,
+    shutdown: &AtomicBool,
+) -> Result<(), TimeInterrupted> {
+    let mut left = duration;
+
+    while !left.is_zero() {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(TimeInterrupted);
+        }
+
+        let step = left.min(poll);
+        thread::sleep(step);
+        left -= step;
+    }
+
+    Ok(())
 }
 
 /// Options of [`ImapClientStd::watch_mailbox`].
@@ -1510,15 +1564,13 @@ pub struct ImapMailboxWatchStreamOptions {
     /// [`ImapMailboxWatchStream::into_state`], to resume from instead
     /// of taking a new baseline.
     pub resume_from: Option<ImapMailboxWatchState>,
-    /// How long the worker may sit in a read before it looks at the
-    /// shutdown flag again.
+    /// How long the worker may sit in a read or a sleep before it looks
+    /// at the shutdown flag again.
     ///
-    /// It is the read deadline armed on the stream, so it is also the
-    /// worst case for [`ImapMailboxWatchStream::close`] against a
-    /// silent server: the worker is blocked in a read until then. A
-    /// caller that wants a prompt Ctrl+C picks a second or less and
-    /// pays a wakeup per interval; the default of five seconds suits a
-    /// long-running watch nobody is waiting on.
+    /// It is also the worst case for [`ImapMailboxWatchStream::close`]
+    /// against a silent server. A caller that wants a prompt Ctrl+C picks
+    /// a second or less and pays a wakeup per interval; the default of
+    /// five seconds suits a long-running watch nobody is waiting on.
     pub shutdown_poll: Duration,
     /// How long an IDLE is held before it is re-issued, `None` taking
     /// io-imap's own default. Ignored when `poll` selects the polling
@@ -1526,10 +1578,10 @@ pub struct ImapMailboxWatchStreamOptions {
     pub idle_timeout: Option<Duration>,
     /// Re-read the mailbox on this interval instead of holding IDLE.
     ///
-    /// `None`, the default, holds IDLE and lets the server speak
-    /// first, which is what a server offering it deserves. A value
-    /// picks the polling watch and sets how long it waits between two
-    /// re-reads, for a server whose IDLE cannot be trusted.
+    /// `None`, the default, holds IDLE and lets the server speak first,
+    /// which is what a server offering it deserves. A value picks the
+    /// polling watch and sets how long it waits between two re-reads,
+    /// for a server whose IDLE cannot be trusted.
     pub poll: Option<Duration>,
 }
 
@@ -1601,8 +1653,8 @@ impl ImapMailboxWatchStream {
     /// Signals shutdown, joins the worker and returns what the watch
     /// knew of its mailbox, `None` when it ended before its baseline.
     ///
-    /// Called once the stream has yielded its error, it gives the
-    /// state to resume from on a new connection, through
+    /// Called once the stream has yielded its error, it gives the state
+    /// to resume from on a new connection, through
     /// [`ImapMailboxWatchStreamOptions::resume_from`].
     pub fn into_state(mut self) -> Result<Option<ImapMailboxWatchState>, ImapClientError> {
         match self.stop() {
@@ -1613,13 +1665,12 @@ impl ImapMailboxWatchStream {
     }
 
     /// Winds the worker down and joins it, once.
+    ///
+    /// The receiver is dropped before the join, so a worker blocked on a
+    /// full channel fails its send and returns.
     fn stop(&mut self) -> Option<thread::Result<Option<ImapMailboxWatchState>>> {
         self.shutdown.store(true, Ordering::SeqCst);
-
-        // NOTE: dropped before the join, so a worker blocked on a full
-        // channel fails its send and returns.
         self.rx.take();
-
         self.handle.take().map(JoinHandle::join)
     }
 }
@@ -1638,55 +1689,180 @@ impl Drop for ImapMailboxWatchStream {
     }
 }
 
-/// Blocking stream the client runs over.
+/// Why moving a message body failed: the stream, or the caller's
+/// storage.
+enum BodyError {
+    Net(NetError),
+    Io(io::Error),
+}
+
+/// The caller's storage a streamed command moves message bodies to or
+/// from.
 ///
-/// Implemented for the standard pimalaya-stream transport; a custom one (such
-/// as a JNI upcall bridge) implements it directly. `as_any_mut`
-/// supports downcasting back to the concrete stream when a caller needs
-/// a type-specific handle (e.g. sirup's socket proxy).
-pub trait ImapStream: Read + Write + Send + Any {
-    /// The stream as a mutable `Any`, ready for downcasting.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
+/// Each method answers one request of the streaming coroutines; what a
+/// storage has no use for fails as unsupported.
+trait BodyHost {
+    /// A message body begins, for the message `uid`.
+    fn start(&mut self, uid: u32) -> io::Result<()> {
+        let _ = uid;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
-    /// Bounds each blocking read, used by the mailbox watch worker for a
-    /// periodic shutdown-poll wakeup. A transport that cannot honor it
-    /// returns `Ok(())` and manages its own read semantics.
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    /// Octets of the current message body.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let _ = bytes;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
-    /// Hands the failures that only mean "not ready yet" back to the
-    /// caller instead of retrying them, for good.
-    ///
-    /// The mailbox watch worker is what needs it: it arms a read
-    /// timeout precisely to be woken up, and a stream retrying the
-    /// wakeup away would leave the shutdown flag unchecked until the
-    /// server speaks. A transport that never retries has nothing to
-    /// turn off.
-    fn stop_retrying(&mut self) {}
+    /// The current message body ended.
+    fn end(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Reads the next octets of the message to append into `buf`.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = buf;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// One body, into one sink.
+struct BodySink<W>(W);
+
+impl<W: Write> BodyHost for BodySink<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes)
+    }
+}
+
+/// Several bodies, each into the sink `open` gives and `done` commits.
+struct BodySinks<S, O, D> {
+    open: O,
+    done: D,
+    current: Option<(u32, S)>,
+}
+
+impl<S, O, D> BodyHost for BodySinks<S, O, D>
+where
+    S: Write,
+    O: FnMut(u32) -> io::Result<S>,
+    D: FnMut(u32, S) -> io::Result<()>,
+{
+    fn start(&mut self, uid: u32) -> io::Result<()> {
+        self.current = Some((uid, (self.open)(uid)?));
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.current {
+            Some((_, sink)) => sink.write_all(bytes),
+            None => Err(io::Error::other("message body outside a message")),
+        }
+    }
+
+    fn end(&mut self) -> io::Result<()> {
+        match self.current.take() {
+            Some((uid, sink)) => (self.done)(uid, sink),
+            None => Err(io::Error::other("message end outside a message")),
+        }
+    }
+}
+
+/// One message to append, read from a source.
+struct BodySource<R>(R);
+
+impl<R: Read> BodyHost for BodySource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+/// Moves exactly `len` octets of `handle` into the current body, through
+/// `copy`; the stream ending first is [`NetError::Eof`].
+fn body_from_stream(
+    host: &mut NetHost,
+    handle: Handle,
+    len: u32,
+    copy: &mut [u8],
+    body: &mut dyn BodyHost,
+) -> Result<(), BodyError> {
+    let mut left = len as usize;
+
+    while left > 0 {
+        let want = left.min(copy.len());
+        let n = host
+            .read(handle, &mut copy[..want], None)
+            .map_err(BodyError::Net)?;
+
+        if n == 0 {
+            return Err(BodyError::Net(NetError::Eof));
+        }
+
+        body.write(&copy[..n]).map_err(BodyError::Io)?;
+        left -= n;
+    }
+
+    Ok(())
+}
+
+/// Moves exactly `len` octets of the message to append to `handle`,
+/// through `copy`; the source ending first is [`NetError::Eof`].
+fn body_to_stream(
+    host: &mut NetHost,
+    handle: Handle,
+    len: u32,
+    copy: &mut [u8],
+    body: &mut dyn BodyHost,
+) -> Result<(), BodyError> {
+    let mut left = len as usize;
+
+    while left > 0 {
+        let want = left.min(copy.len());
+
+        let n = match body.read(&mut copy[..want]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BodyError::Io(err)),
+        };
+
+        if n == 0 {
+            return Err(BodyError::Net(NetError::Eof));
+        }
+
+        host.write(handle, &copy[..n]).map_err(BodyError::Net)?;
+        left -= n;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use core::mem;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+    };
 
-    use alloc::string::String;
+    use alloc::format;
 
     use imap_codec::imap_types::response::{Code, StatusKind};
+    use pimalaya_stream::{proxy::Proxy, tls::Tls};
+    use url::Url;
 
     use crate::client::*;
 
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn append_stream_over_u32_fails_before_writing() {
-        let mut client = ImapClientStd::new(OkStream::default());
-        let mailbox = "INBOX".try_into().expect("valid mailbox");
+        let host = NetHost::new(Tls::default(), Proxy::None);
+        let mut client = ImapClientStd::with_host(host, HANDLE);
         let len = u32::MAX as usize + 101;
 
-        let res = client.append_stream(mailbox, io::empty(), len, Default::default());
-        assert!(matches!(res, Err(ImapClientError::MessageTooLong(n)) if n == len));
+        let err = client
+            .append_stream(Mailbox::Inbox, io::empty(), len, Default::default())
+            .unwrap_err();
 
-        let stream = client.stream.as_any_mut().downcast_mut::<OkStream>();
-        let written = &stream.expect("the stream given").written;
-        assert_eq!("", String::from_utf8_lossy(written));
+        assert!(matches!(err, ImapClientError::MessageTooLong(n) if n == len));
     }
 
     #[test]
@@ -1719,11 +1895,14 @@ mod tests {
         assert_eq!(Some(&status), err.status());
     }
 
+    /// A failure of the host, whichever command it reached, loses the
+    /// connection as the end of the stream does.
     #[test]
     fn connection_is_lost_on_eof_bye_and_io_error() {
         let eof = ImapAuthPlainError::Send(ImapSendError::Eof);
         let bye = ImapIdleError::Bye("going down".into());
         let io = io::Error::from(io::ErrorKind::BrokenPipe);
+        let net = ImapSendError::Net(NetError::failed(io::Error::from(io::ErrorKind::BrokenPipe)));
 
         for err in [
             ImapClientError::from(ImapNoopError::Send(ImapSendError::Eof)),
@@ -1733,6 +1912,8 @@ mod tests {
             ImapClientError::from(ImapMailboxWatchError::from(bye)),
             ImapClientError::from(ImapMailboxWatchError::from(ImapIdleError::Eof)),
             ImapClientError::from(ImapMessageFetchStreamError::ShortBody),
+            ImapClientError::from(ImapNoopError::Send(net)),
+            ImapClientError::from(ImapSessionOpenError::Net(NetError::Interrupted)),
             ImapClientError::from(io),
         ] {
             assert!(err.is_connection_lost(), "{err:?}");
@@ -1750,43 +1931,14 @@ mod tests {
         let err = ImapClientError::from(ImapMessageCopyError::No(status));
         assert!(!err.is_connection_lost());
 
-        let err = ImapClientError::from(ImapNoopError::Send(ImapSendError::MissingTag));
+        let err = ImapClientError::QresyncNotSupported;
         assert!(!err.is_connection_lost());
-    }
-
-    #[test]
-    fn commands_are_flushed_before_reading() {
-        let mut client = ImapClientStd::new(OkStream::default());
-        let id = NonZeroU32::MIN;
-
-        client.noop().expect("NOOP flushed");
-        client
-            .fetch_body_stream(id, true, io::sink())
-            .expect("FETCH flushed");
-        client
-            .fetch_bodies_stream(id.into(), true, |_| Ok(io::sink()), |_, _| Ok(()))
-            .expect("batched FETCH flushed");
-    }
-
-    #[test]
-    fn set_stream_forgets_bytes_of_the_previous_stream() {
-        let mut client = ImapClientStd::new(OkStream::default());
-        let stale = b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ";
-        client.fragmentizer.enqueue_bytes(stale);
-        client.fragmentizer.progress();
-
-        client.set_stream(OkStream::default());
-        client.fragmentizer.enqueue_bytes(b"* 1 EXISTS\r\n");
-        client.fragmentizer.progress();
-        assert_eq!(b"* 1 EXISTS\r\n", client.fragmentizer.message_bytes());
     }
 
     #[test]
     fn closing_a_watch_stream_nobody_drains_returns() {
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = thread::spawn(move || {
-            // NOTE: more events than the channel holds, as a burst of
-            // flag changes gives a worker.
             for _ in 0..3 {
                 let uid = NonZeroU32::MIN;
                 let event = ImapMailboxWatchEvent::EnvelopeRemoved { uid };
@@ -1855,137 +2007,79 @@ mod tests {
         assert_eq!(StatusKind::No, status.kind);
     }
 
-    /// The fallback watch of INBOX over a [`ScriptStream`] answering
-    /// with `answer`.
+    /// The fallback watch of INBOX over a loopback server greeting with
+    /// PREAUTH, then answering each command line with `answer`, `{tag}`
+    /// standing for its tag.
     fn watch_stream(answer: fn(&str) -> &'static str) -> ImapMailboxWatchStream {
-        let stream = ScriptStream {
-            answer,
-            unflushed: Vec::new(),
-            replies: Vec::new(),
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer
+                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+                .ok();
+
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let tag = line.split(' ').next().unwrap_or_default();
+                let reply = answer(&line).replace("{tag}", tag);
+
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
+        let opts = ImapClientStdConnectOptions {
+            proxy: Proxy::None,
+            ..Default::default()
         };
+        let (client, _) = ImapClientStd::connect(&url, opts).expect("connected");
+
         let opts = ImapMailboxWatchStreamOptions {
             shutdown_poll: Duration::from_millis(10),
             ..Default::default()
         };
 
-        ImapClientStd::new(stream)
-            .watch_mailbox("INBOX".try_into().expect("valid mailbox"), &[], opts)
+        client
+            .watch_mailbox(Mailbox::Inbox, &[], opts)
             .expect("watch started")
     }
 
     #[test]
-    fn set_stream_keeps_the_configured_message_size() {
-        let mut client = ImapClientStd::new(OkStream::default());
-        client.fragmentizer = Fragmentizer::new(8);
-        client
-            .fragmentizer
-            .enqueue_bytes(b"* 2 EXISTS\r\n* 3 FETCH (BODY[] {9}\r\nstale");
+    fn a_connected_client_runs_its_commands_on_the_opened_handle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
 
-        client.set_stream(OkStream::default());
-        client.fragmentizer.enqueue_bytes(b"* 1 EXISTS\r\n");
-        client.fragmentizer.progress();
-        assert!(client.fragmentizer.is_max_message_size_exceeded());
-        assert_eq!(b"* 1 EXIS", client.fragmentizer.message_bytes());
-    }
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer
+                .write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
+                .unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let line = lines.next().unwrap().unwrap();
+            writer.write_all(b"* 3 EXISTS\r\n").unwrap();
+            let tag = line.split(' ').next().unwrap();
+            let reply = format!("{tag} OK done\r\n");
+            writer.write_all(reply.as_bytes()).unwrap();
+            line
+        });
 
-    /// A stream answering each flushed command with its `OK`, and reading
-    /// nothing while the command sits unflushed.
-    #[derive(Default)]
-    struct OkStream {
-        written: Vec<u8>,
-        unflushed: Vec<u8>,
-        flushed: Vec<u8>,
-    }
+        let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
+        let opts = ImapClientStdConnectOptions {
+            proxy: Proxy::None,
+            ..Default::default()
+        };
+        let (mut client, capability) = ImapClientStd::connect(&url, opts).unwrap();
+        assert_eq!([Capability::Imap4Rev1], *capability);
+        assert!(!client.pre_authenticated);
 
-    impl Read for OkStream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let command = mem::take(&mut self.flushed);
-            let Some(tag) = command.split(|b| *b == b' ').next() else {
-                return Ok(0);
-            };
-
-            if tag.is_empty() {
-                return Ok(0);
-            }
-
-            let reply = [tag, b" OK done\r\n"].concat();
-            buf[..reply.len()].copy_from_slice(&reply);
-            Ok(reply.len())
-        }
-    }
-
-    impl Write for OkStream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.written.extend_from_slice(buf);
-            self.unflushed.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.flushed.append(&mut self.unflushed);
-            Ok(())
-        }
-    }
-
-    impl ImapStream for OkStream {
-        fn as_any_mut(&mut self) -> &mut dyn Any {
-            self
-        }
-
-        fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A stream answering each flushed command with `answer`, `{tag}`
-    /// standing for its tag, and timing out once the answers are read.
-    struct ScriptStream {
-        answer: fn(&str) -> &'static str,
-        unflushed: Vec<u8>,
-        replies: Vec<u8>,
-    }
-
-    impl Read for ScriptStream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.replies.is_empty() {
-                thread::sleep(Duration::from_millis(1));
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-
-            let n = buf.len().min(self.replies.len());
-            buf[..n].copy_from_slice(&self.replies[..n]);
-            self.replies.drain(..n);
-            Ok(n)
-        }
-    }
-
-    impl Write for ScriptStream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.unflushed.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            let command = String::from_utf8(mem::take(&mut self.unflushed));
-            let command = command.expect("utf8 command");
-            if command.is_empty() {
-                return Ok(());
-            }
-
-            let tag = command.split(' ').next().unwrap_or_default();
-            let reply = (self.answer)(&command).replace("{tag}", tag);
-            self.replies.extend_from_slice(reply.as_bytes());
-            Ok(())
-        }
-    }
-
-    impl ImapStream for ScriptStream {
-        fn as_any_mut(&mut self) -> &mut dyn Any {
-            self
-        }
-
-        fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
-            Ok(())
-        }
+        let updates = client.noop().unwrap();
+        assert_eq!(Some(3), updates.data.exists);
+        assert!(server.join().unwrap().ends_with(" NOOP"));
     }
 }
