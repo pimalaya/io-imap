@@ -1,80 +1,137 @@
-//! Light std client: build the TLS stream yourself, wrap it in an
-//! [`ImapStream`], hand it off to [`ImapClientStd::new`], let the client
-//! read the greeting. Requires the `std` feature.
+//! Light std client: build the TLS stream yourself, implement the one
+//! [`ImapClient::run`] method over it, and every command of the trait
+//! comes with it; here the greeting. Requires the `std` feature.
+//!
+//! [`ImapClientStd`](io_imap::client::ImapClientStd) does the same over
+//! pimalaya-stream's `NetHost`, opening the stream itself; this is the
+//! shape for a stream opened elsewhere (a socket handed over by a proxy,
+//! a TLS stack of the application's choosing).
 //!
 //! Run with: `HOST=imap.example.org cargo run --example std_client_light`
 
 use std::{
-    any::Any,
     env,
     error::Error,
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::TcpStream,
+    pin::pin,
     sync::Arc,
-    time::Duration,
 };
 
-use io_imap::client::{ImapClient, ImapClientStd, ImapStream};
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use io_free::{buffer::*, net::*, pump::*};
+use io_imap::{
+    client::{ImapClient, ImapClientError},
+    coroutine::*,
+    types::core::TagGenerator,
+};
+use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 
-/// A caller-owned TLS stream taught to be an [`ImapStream`]. Read and
-/// write forward to the rustls stream; the read timeout forwards to the
-/// underlying socket, so the mailbox watch worker can wake to poll its
-/// shutdown flag during a silent IDLE.
-struct TlsStream(StreamOwned<ClientConnection, TcpStream>);
-
-impl Read for TlsStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl Write for TlsStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl ImapStream for TlsStream {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.0.get_ref().set_read_timeout(timeout)
-    }
-}
+/// Read buffer, sized for line-oriented protocol traffic; it grows when
+/// a response does not fit.
+const READ_BUFFER_SIZE: usize = 16 * 1024;
+const READ_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
 
-    let host = env::var("HOST").unwrap();
+    let host = env::var("HOST")?;
     let port: u16 = env::var("PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(993);
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    ring::default_provider().install_default().ok();
 
     let config = Arc::new(ClientConfig::with_platform_verifier()?);
-    let server_name = rustls::pki_types::ServerName::try_from(host.as_str())?.to_owned();
+    let server_name = ServerName::try_from(host.as_str())?.to_owned();
     let tls = ClientConnection::new(config, server_name)?;
     let sock = TcpStream::connect((host.as_str(), port))?;
-    let stream = TlsStream(StreamOwned::new(tls, sock));
 
-    let mut client = ImapClientStd::new(stream);
-    let capabilities = client.greeting()?.capability;
+    let mut client = ImapClientLight {
+        stream: StreamOwned::new(tls, sock),
+        buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
+        tags: TagGenerator::new(),
+    };
 
-    for capability in capabilities {
+    for capability in client.greeting()?.capability {
         println!("{capability:?}");
     }
 
     Ok(())
+}
+
+/// A caller-owned TLS stream, the read buffer living as long as it, and
+/// the tags of its commands. Every command comes from [`ImapClient`].
+struct ImapClientLight {
+    stream: StreamOwned<ClientConnection, TcpStream>,
+    buffer: ReadBuffer,
+    tags: TagGenerator,
+}
+
+impl ImapClient for ImapClientLight {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ImapClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        ImapClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Imap, _, _>::new(coroutine, &mut self.buffer);
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request,
+                    mut answer,
+                } => match request {
+                    ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(self.tags.generate())),
+                    ImapYield::Read((handle, timeout)) => {
+                        let read = match answer.spare(handle) {
+                            Ok(spare) => {
+                                let sock = self.stream.get_ref();
+
+                                match sock.set_read_timeout(timeout) {
+                                    Ok(()) => self.stream.read(spare).map_err(net_error),
+                                    Err(err) => Err(NetError::failed(err)),
+                                }
+                            }
+                            Err(err) => Err(err.into()),
+                        };
+
+                        match read {
+                            Ok(n) => answer.filled(handle, n),
+                            Err(err) => answer.fail::<NetRead>(err),
+                        }
+                    }
+                    ImapYield::Write((_, bytes)) => {
+                        let written = self
+                            .stream
+                            .write_all(&bytes)
+                            .and_then(|()| self.stream.flush());
+
+                        answer.reply(ImapOutput::Write(written.map_err(NetError::failed)));
+                    }
+                    ImapYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
+                    ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                },
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        Ok(output?)
+    }
+}
+
+/// The network error of a failed read, a timeout being the one the
+/// coroutine asked for.
+fn net_error(err: io::Error) -> NetError {
+    match err.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => NetError::TimedOut,
+        _ => NetError::failed(err),
+    }
+}
+
+/// A connected client answering a request for another transport.
+fn other_transport() -> NetError {
+    NetError::failed(io::Error::other("IMAP command asked for another transport"))
 }

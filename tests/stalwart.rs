@@ -1,11 +1,7 @@
 //! End-to-end test against a local Stalwart IMAP server; ignored by
 //! default, spawned via tests/stalwart.sh.
 
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 mod common;
 

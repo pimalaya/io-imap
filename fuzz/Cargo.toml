@@ -8,12 +8,9 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+io-free = { version = "0.1", default-features = false }
 io-imap = { path = "..", default-features = false, features = ["client", "server"] }
 libfuzzer-sys = "0.4"
-
-# imap-codec 2.0.0-alpha.9 needs the alloc feature of nom without asking
-# for it, which abnf-core 0.6.1 no longer pulls in.
-nom = { version = "7", default-features = false, features = ["alloc"] }
 
 [[bin]]
 name = "response"
@@ -47,4 +44,4 @@ bench = false
 [workspace]
 
 [patch.crates-io]
-io-sasl = { path = "../../io-sasl" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }

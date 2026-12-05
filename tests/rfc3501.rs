@@ -1,222 +1,94 @@
 //! Tests for RFC 3501: Internet Message Access Protocol (IMAP4rev1).
 //!
-//! All tests run IMAP coroutines against pre-crafted in-memory
-//! response buffers fed directly as `&[u8]`. No network connection is
-//! made.
+//! All tests run IMAP coroutines against a scripted host, its reads
+//! answered with pre-crafted responses, then with the end of the stream.
+//! No network connection is made.
 
 #![cfg(feature = "client")]
 
+mod scripted;
+
+use io_free::io::Io;
 use io_imap::{
-    codec::fragmentizer::Fragmentizer,
-    coroutine::*,
-    rfc3501::{capability::*, create::*, greeting::*, list::*, noop::*},
+    coroutine::Imap,
+    rfc3501::{capability::*, create::*, greeting::*, list::*, noop::*, select::*},
     types::mailbox::Mailbox,
 };
 
-const FRAGMENTIZER_MAX_MESSAGE_SIZE: u32 = 100 * 1024 * 1024;
+use crate::scripted::{HANDLE, run};
 
-fn new_fragmentizer() -> Fragmentizer {
-    Fragmentizer::new(FRAGMENTIZER_MAX_MESSAGE_SIZE)
-}
-
-fn run_greeting(
-    response: &'static [u8],
-) -> ImapCoroutineState<ImapYield, Result<ImapGreetingOk, ImapGreetingGetError>> {
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => return any,
-        }
-    }
-}
-
-fn run_capability(
-    response: &'static [u8],
-) -> ImapCoroutineState<
-    ImapYield,
-    Result<Vec<io_imap::types::response::Capability<'static>>, ImapCapabilityGetError>,
-> {
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapCapabilityGet::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(_)) => arg = None,
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => return any,
-        }
-    }
-}
-
-fn run_greeting_with_capability(
-    response: &'static [u8],
-) -> ImapCoroutineState<ImapYield, Result<ImapGreetingOk, ImapGreetingGetError>> {
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapGreetingGet::new(ImapGreetingGetOptions {
-        ensure_capabilities: true,
-    });
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(_)) => arg = None,
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => return any,
-        }
-    }
-}
+const IO: Io<Imap> = Io::new();
 
 #[test]
 fn greeting_ok() {
-    let response = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n";
+    let response: &[u8] = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n";
+    let opts = ImapGreetingGetOptions::default();
+    let run = run(imap_greeting_get(IO, HANDLE, opts), [response]);
 
-    match run_greeting(response) {
-        ImapCoroutineState::Complete(Ok(_)) => {}
-        _ => panic!("unexpected result"),
-    }
+    run.output.expect("greeting accepted");
+    assert!(run.written.is_empty());
 }
 
+/// No CRLF: not a complete greeting; the coroutine reaches the end of the
+/// stream on its second read and fails.
 #[test]
 fn greeting_incomplete_rejected() {
-    // NOTE: no CRLF: not a complete greeting; coroutine should reach EOF
-    // on the second read attempt and surface an error.
-    let response = b"* OK Dovecot ready.";
+    let response: &[u8] = b"* OK Dovecot ready.";
+    let opts = ImapGreetingGetOptions::default();
+    let run = run(imap_greeting_get(IO, HANDLE, opts), [response]);
 
-    match run_greeting(response) {
-        ImapCoroutineState::Complete(Err(_)) => {}
-        _ => panic!("expected error for incomplete greeting"),
-    }
+    assert!(
+        run.output.is_err(),
+        "expected error for incomplete greeting"
+    );
 }
 
 #[test]
 fn capability_ok() {
-    let response =
+    let response: &[u8] =
         b"* CAPABILITY IMAP4rev1 LITERAL+ SASL-IR LOGIN-REFERRALS ID ENABLE IDLE AUTH=PLAIN\r\n\
-                     A001 OK Capability completed.\r\n";
+          A1 OK Capability completed.\r\n";
+    let run = run(imap_capability_get(IO, HANDLE), [response]);
 
-    match run_capability(response) {
-        ImapCoroutineState::Complete(Ok(capability)) => {
-            assert!(!capability.is_empty());
-        }
-        _ => panic!("unexpected result"),
-    }
+    let capability = run.output.expect("capability accepted");
+    assert!(!capability.is_empty());
+    assert_eq!(b"A1 CAPABILITY\r\n".as_slice(), run.written);
 }
 
 #[test]
 fn greeting_with_capability_ok() {
-    let response = b"* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR LOGIN-REFERRALS ID ENABLE IDLE AUTH=PLAIN] Dovecot ready.\r\n";
+    let response: &[u8] = b"* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR LOGIN-REFERRALS ID ENABLE IDLE AUTH=PLAIN] Dovecot ready.\r\n";
+    let opts = ImapGreetingGetOptions {
+        ensure_capabilities: true,
+    };
+    let run = run(imap_greeting_get(IO, HANDLE, opts), [response]);
 
-    match run_greeting_with_capability(response) {
-        ImapCoroutineState::Complete(Ok(ImapGreetingOk { capability, .. })) => {
-            assert!(!capability.is_empty());
-        }
-        _ => panic!("unexpected result"),
-    }
+    let ImapGreetingOk { capability, .. } = run.output.expect("greeting accepted");
+    assert!(!capability.is_empty());
+    assert!(run.written.is_empty(), "the greeting carried capabilities");
 }
 
 #[test]
 fn noop_ok() {
-    let response: &[u8] = b"A001 OK NOOP completed.\r\n";
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapNoop::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
+    let response: &[u8] = b"A1 OK NOOP completed.\r\n";
+    let run = run(imap_noop(IO, HANDLE), [response]);
 
-    let result = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(_)) => arg = None,
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => break any,
-        }
-    };
-
-    assert!(matches!(result, ImapCoroutineState::Complete(Ok(_))));
+    run.output.expect("NOOP accepted");
+    assert_eq!(b"A1 NOOP\r\n".as_slice(), run.written);
 }
 
+/// Runs CREATE with a unicode mailbox name and confirms the bytes that hit
+/// the wire carry the RFC 3501 §5.1.3 modified UTF-7 form, not the raw
+/// unicode.
 #[test]
 fn create_encodes_mailbox_to_modified_utf7() {
-    // NOTE: run CREATE with a unicode mailbox name and confirm the bytes
-    // that hit the wire carry the RFC 3501 §5.1.3 modified UTF-7
-    // form, not the raw unicode.
     let mailbox: Mailbox<'static> = "Notes/Брошены".to_string().try_into().unwrap();
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapMailboxCreate::new(mailbox);
+    let response: &[u8] = b"A1 OK CREATE completed.\r\n";
+    let run = run(imap_mailbox_create(IO, HANDLE, mailbox), [response]);
 
-    let mut written = Vec::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
-    let response: &[u8] = b"A001 OK CREATE completed.\r\n";
+    run.output.expect("CREATE accepted");
 
-    let result = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                written.extend_from_slice(&bytes);
-                arg = None;
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => break any,
-        }
-    };
-
-    let wire = std::str::from_utf8(&written).expect("command bytes are ASCII");
+    let wire = std::str::from_utf8(&run.written).expect("command bytes are ASCII");
     assert!(
         wire.contains("Notes/&BBEEQAQ+BEgENQQ9BEs-"),
         "expected encoded mailbox on the wire, got {wire:?}"
@@ -225,49 +97,23 @@ fn create_encodes_mailbox_to_modified_utf7() {
         !wire.contains("Брошены"),
         "raw unicode leaked onto the wire: {wire:?}"
     );
-    assert!(matches!(result, ImapCoroutineState::Complete(Ok(()))));
+    assert_eq!("A1 CREATE Notes/&BBEEQAQ+BEgENQQ9BEs-\r\n", wire);
 }
 
+/// Feeds a LIST response containing modified-UTF-7 mailbox names and
+/// confirms the returned Mailbox values carry the decoded unicode form.
 #[test]
 fn list_decodes_mailbox_from_modified_utf7() {
-    // NOTE: feed a LIST response containing modified-UTF-7 mailbox names
-    // and confirm the returned Mailbox values carry the decoded
-    // unicode form.
     let reference: Mailbox<'static> = "".to_string().try_into().unwrap();
     let pattern = "*".try_into().unwrap();
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapMailboxList::new(reference, pattern);
-
     let response: &[u8] = b"* LIST () \"/\" \"Notes/&BBEEQAQ+BEgENQQ9BEs-\"\r\n\
-                            A001 OK LIST completed.\r\n";
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
+                            A1 OK LIST completed.\r\n";
+    let run = run(
+        imap_mailbox_list(IO, HANDLE, reference, pattern),
+        [response],
+    );
 
-    let result = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(_)) => arg = None,
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => break any,
-        }
-    };
-
-    let mailboxes = match result {
-        ImapCoroutineState::Complete(Ok(out)) => out.data,
-        other => panic!(
-            "expected Ok, got {other:?}",
-            other = std::any::type_name_of_val(&other)
-        ),
-    };
+    let mailboxes = run.output.expect("LIST accepted").data;
 
     assert_eq!(mailboxes.len(), 1);
     let (mailbox, _delim, _attrs) = &mailboxes[0];
@@ -281,64 +127,34 @@ fn list_decodes_mailbox_from_modified_utf7() {
 }
 
 /// SELECT should skip undecodable untagged lines instead of failing
-/// (pimalaya/himalaya#641).
+/// (pimalaya/himalaya#641); the response was captured from
+/// imap.gmail.com in that issue. The undecodable FLAGS line is skipped and
+/// handed back, the rest is still parsed.
 #[test]
 fn select_skips_undecodable_untagged_lines() {
-    use io_imap::rfc3501::select::*;
-
-    // NOTE: SELECT response captured from imap.gmail.com in
-    // pimalaya/himalaya#641.
     let response: &[u8] = b"* FLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen $Forwarded $Junk $NotJunk JunkRecorded OIB-Seen-INBOX OIB-Seen-OIB/Real Estate OIB-Seen-OIB/Social Networking OIB-Seen-[Gmail]/All Mail OIB-Seen-[Gmail]/Trash)\r\n\
 * OK [PERMANENTFLAGS ()] Flags permitted.\r\n\
 * 4 EXISTS\r\n\
 * 0 RECENT\r\n\
 * OK [UIDVALIDITY 654409861] UIDs valid.\r\n\
 * OK [UIDNEXT 5] Predicted next UID.\r\n\
-A001 OK [READ-WRITE] INBOX selected. (Success)\r\n";
+A1 OK [READ-WRITE] INBOX selected. (Success)\r\n";
 
-    let mut fragmentizer = new_fragmentizer();
-    let mut coroutine = ImapMailboxSelect::new(
-        "INBOX".try_into().unwrap(),
-        ImapMailboxSelectOptions::default(),
-    );
-    let mut arg: Option<&[u8]> = None;
-    let mut fed = false;
+    let mailbox = "INBOX".try_into().unwrap();
+    let opts = ImapMailboxSelectOptions::default();
+    let run = run(imap_mailbox_select(IO, HANDLE, mailbox, opts), [response]);
 
-    let result = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(_)) => arg = None,
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                arg = Some(b"A001");
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                if fed {
-                    arg = Some(b"");
-                } else {
-                    arg = Some(response);
-                    fed = true;
-                }
-            }
-            any => break any,
-        }
-    };
+    let out = run
+        .output
+        .expect("SELECT must survive undecodable untagged lines");
+    assert_eq!(b"A1 SELECT INBOX\r\n".as_slice(), run.written);
+    assert_eq!(out.skipped.len(), 1);
+    assert!(out.skipped[0].declassify().starts_with(b"* FLAGS ("));
 
-    match result {
-        ImapCoroutineState::Complete(Ok(out)) => {
-            // NOTE: the undecodable FLAGS line is skipped and handed
-            // back, the rest is still parsed.
-            assert_eq!(out.skipped.len(), 1);
-            assert!(out.skipped[0].declassify().starts_with(b"* FLAGS ("));
-
-            let data = out.data;
-            assert_eq!(data.flags, None);
-            assert_eq!(data.exists, Some(4));
-            assert_eq!(data.recent, Some(0));
-            assert_eq!(data.uid_validity.map(|n| n.get()), Some(654409861));
-            assert_eq!(data.uid_next.map(|n| n.get()), Some(5));
-        }
-        other => panic!(
-            "SELECT must survive undecodable untagged lines, got {:?}",
-            std::any::type_name_of_val(&other)
-        ),
-    }
+    let data = out.data;
+    assert_eq!(data.flags, None);
+    assert_eq!(data.exists, Some(4));
+    assert_eq!(data.recent, Some(0));
+    assert_eq!(data.uid_validity.map(|n| n.get()), Some(654409861));
+    assert_eq!(data.uid_next.map(|n| n.get()), Some(5));
 }

@@ -22,26 +22,20 @@
 //! (`microsoft@pimalaya.onmicrosoft.com` by default, the Pimalaya test
 //! mailbox).
 
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 mod common;
 
 use std::{
     borrow::Cow,
     env,
-    io::{Read, Write},
     panic::{self, AssertUnwindSafe},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use io_imap::{
-    client::{ImapClient, ImapClientStd, ImapClientStdConnectOptions},
-    coroutine::*,
-    rfc4315::appenduid::ImapAppendUid,
+    client::{IO, ImapClient, ImapClientStd, ImapClientStdConnectOptions},
+    rfc4315::appenduid::imap_append_uid,
     types::{core::Literal, extensions::binary::LiteralOrLiteral8, mailbox::Mailbox},
 };
 use io_oauth::{client::Oauth20ClientStd, rfc6749::client_credentials::*};
@@ -99,8 +93,9 @@ fn oauth_xoauth2_rejected() {
     }
 }
 
-/// The lightweight UIDPLUS append, driven by hand over the client's
-/// stream as a consumer would, into a throwaway mailbox.
+/// The lightweight UIDPLUS append, a coroutine the client has no method
+/// for, run on the client's stream through [`ImapClient::run`] as a
+/// consumer would, into a throwaway mailbox.
 #[test]
 #[ignore = "requires IMAP_MICROSOFT_ACCESS_TOKEN or app credentials, and --ignored"]
 fn oauth_appenduid() {
@@ -129,28 +124,9 @@ fn oauth_appenduid() {
         let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(
             b"From: io-imap@pimalaya.org\r\nSubject: io-imap appenduid\r\n\r\nhello\r\n".to_vec(),
         ));
-        let mut coroutine = ImapAppendUid::new(mailbox(), message, Default::default());
-        let mut buf = [0u8; 4096];
-        let mut arg = None;
-        let mut tag;
-
-        let appenduid = loop {
-            match coroutine.resume(&mut client.fragmentizer, arg.take()) {
-                ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                    client.stream.write_all(&bytes).expect("write");
-                }
-                ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                    tag = client.tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                    let n = client.stream.read(&mut buf).expect("read");
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Complete(Ok(pair)) => break pair,
-                ImapCoroutineState::Complete(Err(err)) => panic!("APPEND (UIDPLUS): {err}"),
-            }
-        };
+        let handle = client.handle();
+        let append = imap_append_uid(IO, handle, mailbox(), message, Default::default());
+        let appenduid = client.run(append).expect("APPEND (UIDPLUS)");
         assert!(appenduid.is_some(), "UIDPLUS advertised, no APPENDUID");
     }));
 

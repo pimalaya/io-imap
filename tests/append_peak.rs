@@ -8,13 +8,20 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::VecDeque,
+    pin::pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_imap::{
-    codec::fragmentizer::Fragmentizer,
-    coroutine::*,
-    rfc3501::append::{ImapMessageAppend, ImapMessageAppendOptions},
+    coroutine::{Imap, ImapOutput, ImapYield},
+    rfc3501::append::{ImapMessageAppendOptions, imap_message_append},
+    types::core::Tag,
 };
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -23,6 +30,10 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Counts the live and peak heap bytes of the process.
+///
+/// A reallocation is counted as a move, both blocks alive at once, which
+/// is the worst a reallocation costs.
 struct Counting;
 
 impl Counting {
@@ -35,6 +46,7 @@ impl Counting {
 // SAFETY: every call is forwarded to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, forwarded as is.
         let ptr = unsafe { System.alloc(layout) };
 
         if !ptr.is_null() {
@@ -45,15 +57,15 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's block and layout, forwarded as is.
         unsafe { System.dealloc(ptr, layout) };
         CURRENT.fetch_sub(layout.size(), Ordering::SeqCst);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's block, layout and size, forwarded as is.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
 
-        // NOTE: counted as a move, both blocks alive at once, which is
-        // the worst a reallocation costs.
         if !new_ptr.is_null() {
             Self::grow(new_size);
             CURRENT.fetch_sub(layout.size(), Ordering::SeqCst);
@@ -63,32 +75,55 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+/// A buffered APPEND of 8 MiB peaks under 12 MiB: the message, allocated
+/// before the count starts as a caller owning its message hands it over,
+/// is written uncopied, and the host counts the bytes it is given then
+/// drops them.
 #[test]
 fn buffered_append_adds_one_copy_of_the_message() {
     const LEN: usize = 8 * 1024 * 1024;
 
-    // NOTE: allocated before the count starts, as a caller owning its
-    // message hands it over.
     let message = vec![b'x'; LEN];
     let mailbox = "INBOX".try_into().expect("valid mailbox");
-    let mut fragmentizer = Fragmentizer::new(1024);
+    let tag = Tag::try_from("A1").unwrap();
+    let mut buffer = ReadBuffer::new(1024, 1024);
     let mut replies: VecDeque<&[u8]> = VecDeque::from([b"+ go\r\n".as_slice(), b"A1 OK done\r\n"]);
 
     let before = CURRENT.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
 
+    let io = Io::<Imap>::new();
     let opts = ImapMessageAppendOptions::default();
-    let mut append = ImapMessageAppend::new(mailbox, message, opts);
-    let mut arg: Option<&[u8]> = None;
+    let append = pin!(imap_message_append(io, Handle(0), mailbox, message, opts));
+    let mut pump = Pump::<Imap, _, _>::new(append, &mut buffer);
+    let mut tag = Some(tag);
     let mut written = 0;
 
     loop {
-        match append.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => arg = Some(b"A1"),
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => written += bytes.len(),
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => arg = replies.pop_front(),
-            ImapCoroutineState::Complete(Ok(_)) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+        match pump.resume() {
+            PumpState::Yielded {
+                request,
+                mut answer,
+            } => match request {
+                ImapYield::Tag(()) => {
+                    let tag = tag.take().expect("one command, one tag");
+                    answer.reply(ImapOutput::Tag(tag));
+                }
+                ImapYield::Write((_, bytes)) => {
+                    written += bytes.len();
+                    drop(bytes);
+                    answer.reply(ImapOutput::Write(Ok(())));
+                }
+                ImapYield::Read((handle, _)) => {
+                    let reply = replies.pop_front().unwrap_or_default();
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    spare[..reply.len()].copy_from_slice(reply);
+                    answer.filled(handle, reply.len());
+                }
+                _ => unreachable!("APPEND only tags, reads and writes"),
+            },
+            PumpState::Complete(Ok(_)) => break,
+            PumpState::Complete(Err(err)) => panic!("{err}"),
         }
     }
 

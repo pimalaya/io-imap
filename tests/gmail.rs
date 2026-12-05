@@ -30,11 +30,7 @@
 //! [`oauth_xoauth2_rejected`] needs no credentials: it sends a bogus
 //! token on purpose.
 
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 mod common;
 
@@ -210,7 +206,9 @@ fn default_token_uri() -> String {
 ///
 /// The scopes ride in the claims, which is Google's deviation from the
 /// RFC, and io-oauth models it: the token endpoint reads them from there
-/// rather than from the request body.
+/// rather than from the request body. `iat` and `exp` come from the clock
+/// here, in the std client; the coroutine layer underneath stays
+/// clock-free.
 fn mint_token(key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
@@ -231,8 +229,6 @@ fn mint_token(key: &str) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client;
-    // the coroutine layer underneath stays clock-free.
     let assertion = client
         .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");

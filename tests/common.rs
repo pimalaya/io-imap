@@ -1,36 +1,40 @@
 //! Shared helpers for provider integration tests.
 //!
 //! Two flows run against a live IMAP server. [`run_imaps`] and
-//! [`run_imap`] drive the raw coroutine loop over blocking
-//! [`Read`]/[`Write`]; [`run_client`] drives [`ImapClientStd`], from
-//! [`ImapClientStd::connect`] through every command the server
-//! advertises, and tears down what it created.
+//! [`run_imap`] pump each coroutine by hand over pimalaya-stream's
+//! [`NetHost`], as a host of its own would; [`run_client`] drives
+//! [`ImapClientStd`], from [`ImapClientStd::connect`] through every
+//! command the server advertises, and tears down what it created.
 //!
 //! Each integration test compiles this module on its own and only
 //! exercises some of these helpers, so the rest end up flagged as dead
 //! code; suppress the noise at the module level.
 
-#![cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 #![allow(dead_code)]
 
 use std::{
-    io::{Read, Write},
+    fmt,
+    future::Future,
     num::NonZeroU32,
     panic::{self, AssertUnwindSafe},
+    pin::pin,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::{Handle, NetEndpoint, NetError, NetRead, NetWrite},
+    pump::{Pump, PumpState},
+    vocab,
+};
 use io_imap::{
     client::{
         ImapClient, ImapClientStd, ImapClientStdConnectOptions, ImapMailboxWatchStreamOptions,
     },
-    codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-    coroutine::*,
+    coroutine::ImapTagNext,
     rfc2971::id::*,
     rfc3501::{
         append::*, copy::*, expunge::*, fetch::*, fetch_stream::*, greeting::*, login::*,
@@ -38,8 +42,9 @@ use io_imap::{
     },
     rfc5256::{sort::*, thread::*},
     rfc6851::r#move::*,
+    send::IMAP_MAX_MESSAGE_LEN,
     types::{
-        core::{AString, Vec1},
+        core::{AString, TagGenerator, Vec1},
         extensions::{
             enable::CapabilityEnable,
             sort::{SortCriterion, SortKey},
@@ -56,142 +61,208 @@ use io_imap::{
     watch::*,
 };
 use io_sasl::mechanism::Sasl;
-use pimalaya_stream::{
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions},
-    tls::Tls,
-};
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use url::Url;
-
-const FRAGMENTIZER_MAX_MESSAGE_SIZE: u32 = 100 * 1024 * 1024;
 
 /// Unique subject of the message appended mid-flow, used to recognise it
 /// again on FETCH.
 const SUBJECT: &[u8] = b"io-imap integration test";
+
+/// The most octets the streamed FETCH step reads at once: a deliberately
+/// tiny read fragments even a small body into many reads, exercising the
+/// streaming reassembly as if the content were heavy.
+const SMALL_READ: usize = 64;
+
+vocab! {
+    Raw, RawYield, RawOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        Tag(ImapTagNext),
+        BodyChunk(ImapMessageBodyChunk),
+        BodyStream(ImapMessageBodyStream),
+    }
+}
+
+const IO: Io<Raw> = Io::new();
+
+/// One connection driven by hand: pimalaya-stream's host, the handle of
+/// the stream it opened, the read buffer every command reads in, and the
+/// generator of the command tags.
+struct RawSession {
+    host: NetHost,
+    handle: Handle,
+    buffer: ReadBuffer,
+    tags: TagGenerator,
+    /// The most octets one read takes.
+    read_max: usize,
+    /// The body octets a streamed FETCH handed over.
+    body: Vec<u8>,
+}
+
+impl RawSession {
+    /// Connects to `endpoint` through the proxy the environment names.
+    fn connect(endpoint: NetEndpoint) -> Self {
+        let mut host = NetHost::new(Tls::default(), Proxy::default());
+        let handle = host.connect(endpoint).expect("connect");
+
+        Self {
+            host,
+            handle,
+            buffer: ReadBuffer::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN),
+            tags: TagGenerator::new(),
+            read_max: usize::MAX,
+            body: Vec::new(),
+        }
+    }
+
+    /// Runs `coroutine` to completion, panicking with `step` on failure.
+    ///
+    /// Every request is answered by the host, the tag generator, or the
+    /// body this session collects. A body streamed from the socket is read
+    /// [`SMALL_READ`] octets at a time.
+    fn run<F, T, E>(&mut self, step: &str, coroutine: F) -> T
+    where
+        F: Future<Output = Result<T, E>>,
+        E: fmt::Display,
+    {
+        let Self {
+            host,
+            buffer,
+            tags,
+            read_max,
+            body,
+            ..
+        } = self;
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Raw, F, _>::new(coroutine, buffer);
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                RawYield::Tag(()) => answer.reply(RawOutput::Tag(tags.generate())),
+                RawYield::Read((handle, timeout)) => {
+                    let read = match answer.spare(handle) {
+                        Ok(spare) => {
+                            let len = spare.len().min(*read_max);
+                            host.read(handle, &mut spare[..len], timeout)
+                        }
+                        Err(err) => Err(err.into()),
+                    };
+
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                RawYield::Write((handle, bytes)) => {
+                    let written = host.write(handle, &bytes);
+                    answer.reply(RawOutput::Write(written));
+                }
+                RawYield::BodyChunk(bytes) => {
+                    body.extend_from_slice(&bytes);
+                    answer.reply(RawOutput::BodyChunk(Ok(())));
+                }
+                RawYield::BodyStream((handle, len)) => {
+                    let streamed = stream_body(host, handle, len as usize, body);
+                    answer.reply(RawOutput::BodyStream(streamed));
+                }
+            }
+        };
+
+        match output {
+            Ok(output) => output,
+            Err(err) => panic!("{step}: {err}"),
+        }
+    }
+}
+
+/// Moves `len` octets of `handle` into `body`, [`SMALL_READ`] at a time,
+/// failing with the end of the stream when it comes first.
+fn stream_body(
+    host: &mut NetHost,
+    handle: Handle,
+    mut len: usize,
+    body: &mut Vec<u8>,
+) -> Result<(), NetError> {
+    let mut chunk = [0u8; SMALL_READ];
+
+    while len > 0 {
+        let want = len.min(chunk.len());
+        let n = host.read(handle, &mut chunk[..want], None)?;
+
+        if n == 0 {
+            return Err(NetError::Eof);
+        }
+
+        body.extend_from_slice(&chunk[..n]);
+        len -= n;
+    }
+
+    Ok(())
+}
 
 /// A shared end-to-end IMAP test flow.
 ///
 /// Connects via IMAPS (direct TLS) and exercises the following sequence:
 ///
 /// ```text
-/// GREETING → LOGIN → SELECT INBOX → APPEND → FETCH → FETCH (stream) → SORT → LOGOUT
+/// GREETING → LOGIN → SELECT INBOX → APPEND → FETCH → FETCH (stream)
+///   → SORT → UID SEARCH → UID STORE → EXPUNGE → LOGOUT
 /// ```
 pub fn run_imaps(host: &str, port: u16, username: &str, password: &str) {
     let _ = env_logger::try_init();
-    let opts = TlsConnectOptions {
-        tls: Tls::default(),
-        ..Default::default()
+    let endpoint = NetEndpoint::Tls {
+        host: host.to_owned(),
+        port,
+        alpn: Vec::new(),
     };
-    let stream = Stream::connect_tls(host, port, opts).expect("TLS connect");
-    run(stream, username, password)
+    run(RawSession::connect(endpoint), username, password)
 }
 
 /// Plain-TCP variant of [`run_imaps`]. Same coroutine flow, no TLS.
 pub fn run_imap(host: &str, port: u16, username: &str, password: &str) {
     let _ = env_logger::try_init();
-    let opts = TcpConnectOptions::default();
-    let stream = Stream::connect_tcp(host, port, opts).expect("TCP connect");
-    run(stream, username, password)
+    let endpoint = NetEndpoint::Tcp {
+        host: host.to_owned(),
+        port,
+    };
+    run(RawSession::connect(endpoint), username, password)
 }
 
-fn run(mut stream: impl Read + Write, username: &str, password: &str) {
-    let mut buf = [0u8; 16 * 1024];
-    let mut fragmentizer = Fragmentizer::new(FRAGMENTIZER_MAX_MESSAGE_SIZE);
-    let mut tags = TagGenerator::new();
+/// The flow of [`run_imaps`] and [`run_imap`] over an opened session.
+///
+/// Servers without the SORT extension take the SEARCH + FETCH fallback.
+/// A unique Message-ID keeps runs apart: Fastmail refuses APPEND once a
+/// mailbox holds too many identical messages. The appended message is
+/// found by its APPENDUID (UIDPLUS) when there is one, otherwise as the
+/// new highest sequence number, the EXISTS count. The cleanup sweeps every
+/// copy by subject, so leftovers of aborted runs go too.
+fn run(mut session: RawSession, username: &str, password: &str) {
+    let h = session.handle;
 
-    // NOTE: greeting + capability step.
-
-    let mut coroutine = ImapGreetingGet::new(ImapGreetingGetOptions {
+    let opts = ImapGreetingGetOptions {
         ensure_capabilities: true,
-    });
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(_)) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("GREETING: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("greeting read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("greeting write");
-                arg = None;
-            }
-        }
-    }
-
-    // NOTE: login step.
+    };
+    session.run("GREETING", imap_greeting_get(IO, h, opts));
 
     let opts = ImapLoginOptions {
         ensure_capabilities: true,
         auto_id: None,
     };
-    let mut coroutine = ImapLogin::new(username, password, opts).expect("valid credentials");
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
+    let capabilities = session.run("LOGIN", imap_login(IO, h, username, password, opts));
 
-    let capabilities = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(capabilities)) => break capabilities,
-            ImapCoroutineState::Complete(Err(err)) => panic!("LOGIN: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("login read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("login write");
-                arg = None;
-            }
-        }
-    };
-
-    // NOTE: servers without the SORT extension take the SEARCH +
-    // FETCH fallback.
     let has_sort = capabilities
         .iter()
         .any(|capability| matches!(capability, Capability::Sort(_)));
 
-    // NOTE: select inbox step.
+    let inbox = || Mailbox::try_from("INBOX").unwrap();
+    let opts = ImapMailboxSelectOptions::default();
+    session.run("SELECT", imap_mailbox_select(IO, h, inbox(), opts));
 
-    let mut coroutine = ImapMailboxSelect::new(
-        "INBOX".try_into().unwrap(),
-        ImapMailboxSelectOptions::default(),
-    );
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(_)) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("SELECT: {err:?}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("select read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("select write");
-                arg = None;
-            }
-        }
-    }
-
-    // NOTE: append step.
-
-    // NOTE: a unique Message-ID keeps runs apart: Fastmail refuses
-    // APPEND once a mailbox holds too many identical messages.
     let message = format!(
         "Date: Mon, 1 Jan 2024 00:00:00 +0000\r\n\
          Message-ID: <io-imap-{}@pimalaya.org>\r\n\
@@ -207,33 +278,9 @@ fn run(mut stream: impl Read + Write, username: &str, password: &str) {
         flags: vec![Flag::Seen],
         ..Default::default()
     };
-    let mut coroutine =
-        ImapMessageAppend::new("INBOX".try_into().unwrap(), message.into_bytes(), opts);
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
+    let append = imap_message_append(IO, h, inbox(), message.into_bytes(), opts);
+    let (exists, appenduid) = session.run("APPEND", append);
 
-    let (exists, appenduid) = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(out)) => break out,
-            ImapCoroutineState::Complete(Err(err)) => panic!("APPEND: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("append read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("append write");
-                arg = None;
-            }
-        }
-    };
-
-    // NOTE: prefer the APPENDUID (UIDPLUS); otherwise the appended
-    // message is the new highest sequence number, i.e. the EXISTS
-    // count.
     let (id, uid) = match appenduid {
         Some((_uid_validity, uid)) => (NonZeroU32::new(uid).expect("non-zero APPENDUID"), true),
         None => {
@@ -242,248 +289,59 @@ fn run(mut stream: impl Read + Write, username: &str, password: &str) {
         }
     };
 
-    // NOTE: fetch (buffered) step.
-
     let items =
         MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
-    let mut coroutine = ImapMessageFetch::new(
-        SequenceSet::from(SeqOrUid::from(id)),
-        items,
-        ImapMessageFetchOptions {
-            uid,
-            ..Default::default()
-        },
-    );
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    let fetched = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(map)) => break map,
-            ImapCoroutineState::Complete(Err(err)) => panic!("FETCH: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("fetch read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("fetch write");
-                arg = None;
-            }
-        }
+    let set = SequenceSet::from(SeqOrUid::from(id));
+    let opts = ImapMessageFetchOptions {
+        uid,
+        ..Default::default()
     };
+    let fetched = session.run("FETCH", imap_message_fetch(IO, h, set, items, opts));
     assert!(
         !fetched.data.is_empty(),
         "buffered FETCH returned no message"
     );
 
-    // NOTE: fetch (streamed, small chunks) step.
-
-    // NOTE: a deliberately tiny buffer fragments even a small body
-    // into many reads, exercising the streaming reassembly as if the
-    // content were heavy.
     let opts = ImapMessageFetchStreamOptions {
         uid,
         ..Default::default()
     };
-    let mut coroutine = ImapMessageFetchStream::new(id, opts);
-    let mut chunk = [0u8; 64];
-    let mut body: Vec<u8> = Vec::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(())) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("FETCH stream: {err}"),
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsRead) => {
-                let n = stream.read(&mut chunk).expect("fetch stream read");
-                arg = Some(&chunk[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("fetch stream write");
-                arg = None;
-            }
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::BodyChunk(bytes)) => {
-                body.extend_from_slice(&bytes);
-                arg = None;
-            }
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsStream { len }) => {
-                let mut remaining = len as usize;
-                while remaining > 0 {
-                    let want = remaining.min(chunk.len());
-                    let n = stream
-                        .read(&mut chunk[..want])
-                        .expect("fetch stream body read");
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk[..n]);
-                    remaining -= n;
-                }
-                // NOTE: an empty slice tells the coroutine the
-                // socket ran short.
-                arg = (remaining > 0).then_some(&[]);
-            }
-        }
-    }
+    session.read_max = SMALL_READ;
+    session.run("FETCH stream", imap_message_fetch_stream(IO, h, id, opts));
+    session.read_max = usize::MAX;
+    let body = std::mem::take(&mut session.body);
     assert!(
         body.windows(SUBJECT.len()).any(|window| window == SUBJECT),
         "streamed body missing the appended subject"
     );
 
-    // NOTE: sort step.
-
-    let sort_criteria = Vec1::try_from(vec![SortCriterion {
+    let sort_criteria = Vec1::from(SortCriterion {
         reverse: true,
         key: SortKey::Date,
-    }])
-    .unwrap();
-    let search_criteria = Vec1::try_from(vec![SearchKey::All]).unwrap();
-    let mut coroutine = ImapMessageSort::new(
-        sort_criteria,
-        search_criteria,
-        ImapMessageSortOptions {
-            uid: true,
-            fallback: !has_sort,
-        },
-    );
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    let ids = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(ids)) => break ids,
-            ImapCoroutineState::Complete(Err(err)) => panic!("SORT: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("sort read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("sort write");
-                arg = None;
-            }
-        }
+    });
+    let search_criteria = Vec1::from(SearchKey::All);
+    let opts = ImapMessageSortOptions {
+        uid: true,
+        fallback: !has_sort,
     };
+    let sort = imap_message_sort(IO, h, sort_criteria, search_criteria, opts);
+    let ids = session.run("SORT", sort);
     assert!(!ids.data.is_empty(), "SORT returned no ids after APPEND");
-
-    // NOTE: cleanup step. Sweeps every copy by subject, so leftovers of
-    // aborted runs go too.
 
     let criteria = Vec1::from(SearchKey::Subject(
         AString::try_from("io-imap integration test").unwrap(),
     ));
-    let mut coroutine = ImapMessageSearch::new(criteria, ImapMessageSearchOptions { uid: true });
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    let uids = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(uids)) => break uids,
-            ImapCoroutineState::Complete(Err(err)) => panic!("UID SEARCH: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("search read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("search write");
-                arg = None;
-            }
-        }
-    };
+    let opts = ImapMessageSearchOptions { uid: true };
+    let uids = session.run("UID SEARCH", imap_message_search(IO, h, criteria, opts));
 
     let set =
         SequenceSet::try_from(uids.data.as_slice()).expect("UID SEARCH found the appended message");
-    let mut coroutine = ImapMessageStoreSilent::new(
-        set,
-        StoreType::Add,
-        vec![Flag::Deleted],
-        ImapMessageStoreOptions { uid: true },
-    );
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
+    let opts = ImapMessageStoreOptions { uid: true };
+    let store = imap_message_store_silent(IO, h, set, StoreType::Add, vec![Flag::Deleted], opts);
+    session.run("UID STORE \\Deleted", store);
 
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(())) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("UID STORE \\Deleted: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("store read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("store write");
-                arg = None;
-            }
-        }
-    }
-
-    let mut coroutine = ImapMailboxExpunge::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(_)) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("EXPUNGE: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("expunge read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("expunge write");
-                arg = None;
-            }
-        }
-    }
-
-    // NOTE: logout step.
-
-    let mut coroutine = ImapLogout::new();
-    let mut arg: Option<&[u8]> = None;
-    let mut tag;
-
-    loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Complete(Ok(())) => break,
-            ImapCoroutineState::Complete(Err(err)) => panic!("LOGOUT: {err}"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).expect("logout read");
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).expect("logout write");
-                arg = None;
-            }
-        }
-    }
+    session.run("EXPUNGE", imap_mailbox_expunge(IO, h));
+    session.run("LOGOUT", imap_logout(IO, h));
 }
 
 /// A shared end-to-end flow over [`ImapClientStd`], the client layer
@@ -509,6 +367,11 @@ fn run(mut stream: impl Read + Write, username: &str, password: &str) {
 ///
 /// Extensions the server does not advertise (ENABLE, UNSELECT, SORT,
 /// THREAD, MOVE, UIDPLUS) are skipped rather than failed.
+///
+/// Once the mailboxes are created the account holds real mailboxes, so
+/// every exit path has to remove them (see [`with_cleanup`]); the body may
+/// have failed mid-command, leaving the connection unusable, so the
+/// teardown opens its own.
 pub fn run_client(url: &str, sasl: Sasl) {
     let _ = env_logger::try_init();
     let url = Url::parse(url).expect("parse IMAP URL");
@@ -554,13 +417,9 @@ pub fn run_client(url: &str, sasl: Sasl) {
     let renamed = format!("{name}-renamed");
     let copied = format!("{name}-copied");
 
-    // --- CREATE, RENAME, SUBSCRIBE ---
-
     client.create(mailbox(&created)).expect("CREATE");
     client.create(mailbox(&copied)).expect("CREATE copy target");
 
-    // NOTE: from here on the account holds real mailboxes, so every
-    // exit path has to remove them. See with_cleanup.
     with_cleanup(
         &mut client,
         |client| {
@@ -570,8 +429,6 @@ pub fn run_client(url: &str, sasl: Sasl) {
             client_body(client, &url, &sasl, &capabilities, &renamed, &copied);
         },
         |client| {
-            // NOTE: the body may have failed mid-command, leaving the
-            // connection unusable, so the teardown opens its own.
             let _ = client.logout();
             let (mut client, _) = connect(&url, &sasl);
 
@@ -586,6 +443,11 @@ pub fn run_client(url: &str, sasl: Sasl) {
 
 /// The body of [`run_client`], everything that runs once the test
 /// mailboxes exist. Split out so [`with_cleanup`] can own the teardown.
+///
+/// The watcher is given time to select and enter IDLE, so the APPEND it
+/// waits for arrives as an unsolicited EXISTS. The FETCH echo of a STORE
+/// is only a SHOULD (RFC 3501 section 6.4.6), and Gmail skips it at
+/// times, so the flags are read back.
 fn client_body(
     client: &mut ImapClientStd,
     url: &Url,
@@ -612,8 +474,6 @@ fn client_body(
         .expect("STATUS");
     assert!(!status.data.is_empty(), "STATUS returned no item");
 
-    // --- APPEND, buffered and streamed ---
-
     let opts = ImapMessageAppendOptions {
         flags: vec![Flag::Seen],
         ..Default::default()
@@ -630,8 +490,6 @@ fn client_body(
         .append_stream(mailbox(name), message.as_slice(), message.len(), opts)
         .expect("APPEND (stream)");
 
-    // --- watch (IDLE) on a second connection sees a third APPEND ---
-
     let (watcher, _) = connect(url, sasl);
     let watch_opts = ImapMailboxWatchStreamOptions {
         shutdown_poll: Duration::from_secs(1),
@@ -641,8 +499,6 @@ fn client_body(
         .watch_mailbox(mailbox(name), capabilities, watch_opts)
         .expect("watch mailbox");
 
-    // NOTE: give the watcher time to select and enter IDLE, so the
-    // APPEND below arrives as an unsolicited EXISTS.
     thread::sleep(Duration::from_secs(3));
 
     client
@@ -659,8 +515,6 @@ fn client_body(
     );
     watch.close().expect("close watch");
 
-    // --- EXAMINE, UNSELECT, SELECT, CHECK ---
-
     let examined = client
         .examine(mailbox(name), Default::default())
         .expect("EXAMINE");
@@ -674,8 +528,6 @@ fn client_body(
         .select(mailbox(name), Default::default())
         .expect("SELECT");
     client.check().expect("CHECK");
-
-    // --- SEARCH, FETCH, streamed FETCHes, SORT, THREAD ---
 
     let uid = ImapMessageSearchOptions { uid: true };
     let all = || Vec1::from(SearchKey::All);
@@ -741,8 +593,6 @@ fn client_body(
             .expect("THREAD");
     }
 
-    // --- STORE, COPY, MOVE, EXPUNGE ---
-
     let store_opts = ImapMessageStoreOptions { uid: true };
     client
         .store(
@@ -753,8 +603,6 @@ fn client_body(
         )
         .expect("UID STORE");
 
-    // NOTE: the FETCH echo of a STORE is only a SHOULD (RFC 3501 section
-    // 6.4.6), and Gmail skips it at times, so the flags are read back.
     let flagged = client
         .search(Vec1::from(SearchKey::Flagged), uid.clone())
         .expect("UID SEARCH FLAGGED");

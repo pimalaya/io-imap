@@ -1,16 +1,16 @@
-//! Full tokio session: answer every [`ImapSessionOpen`] transport
-//! request with tokio sockets and tokio-rustls, then implement
+//! Full tokio session: answer every request of [`imap_session_open`]
+//! with tokio sockets and tokio-rustls, then implement
 //! [`ImapClientAsync`] over the same socket so the forty-odd commands
 //! come with it.
 //!
-//! This is the "any other runtime" case. No io-imap TLS feature is
-//! involved: the runtime, the sockets and the TLS stack belong to the
-//! consumer. What stays in io-imap is the protocol thinking, and the
-//! coroutine hands it over as a checklist: which socket the URL scheme
-//! implies, that the greeting precedes STARTTLS, that CAPABILITY is
-//! re-issued after the upgrade, that a PREAUTH greeting skips
-//! authentication, and whether the RFC 4959 initial response may ride
-//! along. The loop below answers requests, it decides nothing.
+//! This is the "any other runtime" case. No pimalaya-stream host is
+//! involved: the runtime, the sockets, the TLS stack, the read buffer and
+//! the tags belong to the consumer. What stays in io-imap is the protocol
+//! thinking, and the coroutine hands it over as a checklist: which socket
+//! the URL scheme implies, that the greeting precedes STARTTLS, that
+//! CAPABILITY is re-issued after the upgrade, that a PREAUTH greeting
+//! skips authentication, and whether the RFC 4959 initial response may
+//! ride along. The loops below answer requests, they decide nothing.
 //!
 //! Run with: `URL=imaps://imap.example.org LOGIN=alice PASSWORD=secret cargo run --example tokio_session`
 //!
@@ -19,14 +19,15 @@
 //! upgrade path. Omitting the credentials stops after the greeting,
 //! which is what a pre-authenticated socket proxy wants.
 
-use std::{env, error::Error, io, sync::Arc};
+use std::{env, error::Error, io, pin::pin, sync::Arc};
 
+use io_free::{buffer::*, net::*, pump::*};
 use io_imap::{
-    client::{ImapClientAsync, ImapClientError},
-    codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
+    client::{HANDLE, IO, ImapClientAsync, ImapClientError},
     coroutine::*,
     session::*,
     types::{
+        core::TagGenerator,
         mailbox::{ListMailbox, Mailbox},
         response::Capability,
     },
@@ -41,11 +42,10 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use url::Url;
 
-/// Biggest server message the parser accepts, as in the std client.
-const FRAGMENTIZER_MAX_MESSAGE_SIZE: u32 = 100 * 1024 * 1024;
-
-/// Read buffer, sized for line-oriented protocol traffic.
+/// Read buffer, sized for line-oriented protocol traffic; it grows when
+/// a response does not fit.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
+const READ_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -59,7 +59,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .ok();
 
     let config = ClientConfig::with_platform_verifier()?;
-    let connector = TlsConnector::from(Arc::new(config));
 
     let sasl = env::var("LOGIN")
         .ok()
@@ -75,7 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
 
-    let (mut client, capability) = ImapClientTokio::connect(&url, &connector, sasl, opts).await?;
+    let (mut client, capability) = ImapClientTokio::connect(&url, &config, sasl, opts).await?;
 
     for capability in &capability {
         println!("{capability:?}");
@@ -84,11 +83,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let reference = Mailbox::try_from(String::new())?;
     let pattern = ListMailbox::try_from("*")?;
 
-    // NOTE: `list` is one of the trait's default bodies, and the future
-    // it returns is Send, so a command can move onto another task. That
-    // is why `run` is declared as `impl Future<..> + Send` rather than
-    // written as an `async fn`: an `async fn` in a trait cannot promise
-    // Send, and this spawn would stop compiling.
     let listing = tokio::spawn(async move { client.list(reference, pattern).await }).await??;
 
     for (mailbox, _delimiter, _attributes) in listing.data {
@@ -98,167 +92,154 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A tokio IMAP client: a socket, the connection-wide parser buffer,
-/// and nothing else. Every command comes from [`ImapClientAsync`].
+/// A tokio IMAP client: a socket, its read buffer and the tags of its
+/// commands, nothing else. Every command comes from [`ImapClientAsync`].
 struct ImapClientTokio {
     stream: TokioStream,
-    fragmentizer: Fragmentizer,
+    buffer: ReadBuffer,
     tags: TagGenerator,
 }
 
 impl ImapClientTokio {
     /// Opens an authenticated session at `url` by answering the
-    /// coroutine's transport requests with tokio sockets.
+    /// coroutine's requests with tokio sockets.
     ///
-    /// The four transport requests are the whole difference between
-    /// this and a command pump: connect a TCP socket, connect a TLS
-    /// one, connect a unix socket, upgrade the open one. Ordering is
-    /// the coroutine's business, so a caller that gets it wrong is
-    /// never asked for the next step.
+    /// The connect and upgrade requests are the whole difference with a
+    /// command pump. Ordering is the coroutine's business, so a caller
+    /// that gets it wrong is never asked for the next step. A connect
+    /// always comes before any read, write or upgrade.
     async fn connect(
         url: &Url,
-        connector: &TlsConnector,
+        config: &ClientConfig,
         sasl: Option<impl Into<Sasl>>,
         opts: ImapSessionOpenOptions,
     ) -> Result<(Self, Vec<Capability<'static>>), Box<dyn Error>> {
         let transport = ImapSessionTransport::from_url(url)?;
-        let mut session = ImapSessionOpen::new(transport, sasl, opts);
-        let mut fragmentizer = Fragmentizer::new(FRAGMENTIZER_MAX_MESSAGE_SIZE);
+        let open = pin!(imap_session_open(IO, &transport, sasl, opts));
+        let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+        let mut pump = Pump::<Imap, _, _>::new(open, &mut buffer);
         let mut tags = TagGenerator::new();
         let mut stream: Option<TokioStream> = None;
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-        let mut tag;
 
-        // NOTE: WantsTlsUpgrade carries no payload, so the host name of
-        // the plaintext connect is kept for the certificate check the
-        // upgrade performs later.
-        let mut tls_host = String::new();
-
-        // NOTE: the state machine always asks for a connect before any
-        // read, write or upgrade, so the socket is open by the time
-        // those arrive.
         let missing = || String::from("IMAP session yielded I/O before connecting");
 
-        loop {
-            match session.resume(&mut fragmentizer, arg.take()) {
-                ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ImapCoroutineState::Complete(Ok(data)) => {
-                    let client = Self {
-                        stream: stream.ok_or_else(missing)?,
-                        fragmentizer,
-                        tags,
-                    };
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request,
+                    mut answer,
+                } => match request {
+                    ImapYield::Connect(NetEndpoint::Tcp { host, port }) => {
+                        let sock = TcpStream::connect((host.as_str(), port)).await?;
+                        stream = Some(TokioStream::Tcp(sock));
+                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                    }
+                    ImapYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
+                        let connector = connector(config, alpn);
+                        let name = ServerName::try_from(host.clone())?;
+                        let sock = TcpStream::connect((host.as_str(), port)).await?;
+                        let tls = connector.connect(name, sock).await?;
+                        stream = Some(TokioStream::Tls(Box::new(tls)));
+                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                    }
+                    ImapYield::Connect(NetEndpoint::Unix(path)) => {
+                        let sock = UnixStream::connect(path).await?;
+                        stream = Some(TokioStream::Unix(sock));
+                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                    }
+                    ImapYield::TlsUpgrade((_, host, alpn)) => {
+                        let connector = connector(config, alpn);
+                        let plain = stream.take().ok_or_else(missing)?;
+                        stream = Some(plain.upgrade_tls(&connector, host).await?);
+                        answer.reply(ImapOutput::TlsUpgrade(Ok(())));
+                    }
+                    ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+                    ImapYield::Read((handle, _)) => {
+                        let stream = stream.as_mut().ok_or_else(missing)?;
+                        let n = stream.read(answer.spare(handle)?).await?;
+                        answer.filled(handle, n);
+                    }
+                    ImapYield::Write((_, bytes)) => {
+                        let stream = stream.as_mut().ok_or_else(missing)?;
 
-                    return Ok((client, data.capability));
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsTcpConnect {
-                    host,
-                    port,
-                }) => {
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
+                        stream.write_all(&bytes).await?;
 
-                    tls_host = host;
-                    stream = Some(TokioStream::Tcp(sock));
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsTlsConnect {
-                    host,
-                    port,
-                }) => {
-                    let name = ServerName::try_from(host.as_str())?.to_owned();
-                    let sock = TcpStream::connect((host.as_str(), port)).await?;
-
-                    stream = Some(TokioStream::Tls(Box::new(
-                        connector.connect(name, sock).await?,
-                    )));
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsUnixConnect(path)) => {
-                    let sock = UnixStream::connect(path).await?;
-
-                    stream = Some(TokioStream::Unix(sock));
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsTlsUpgrade) => {
-                    // NOTE: the STARTTLS exchange already happened and
-                    // came back clean; the coroutine refuses the upgrade
-                    // itself when the server appended bytes to its
-                    // tagged response, so injected commands cannot ride
-                    // into the TLS session.
-                    let plain = stream.take().ok_or_else(missing)?;
-
-                    stream = Some(plain.upgrade_tls(connector, &tls_host).await?);
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsTag) => {
-                    tag = tags.generate();
-                    arg = Some(tag.as_ref().as_bytes());
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsRead) => {
-                    let n = stream.as_mut().ok_or_else(missing)?.read(&mut buf).await?;
-
-                    arg = Some(&buf[..n]);
-                }
-                ImapCoroutineState::Yielded(ImapSessionOpenYield::WantsWrite(bytes)) => {
-                    stream
-                        .as_mut()
-                        .ok_or_else(missing)?
-                        .write_all(&bytes)
-                        .await?;
-                }
+                        answer.reply(ImapOutput::Write(Ok(())));
+                    }
+                },
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
+
+        let (_, data) = output?;
+        let stream = stream.ok_or_else(missing)?;
+        let client = Self {
+            stream,
+            buffer,
+            tags,
+        };
+
+        Ok((client, data.capability))
     }
 }
 
 impl ImapClientAsync for ImapClientTokio {
-    // NOTE: clippy asks to collapse this into an `async fn`. Refuse: an
-    // `async fn` in a trait cannot state that its future is Send, and
-    // that Send bound is what lets any command built on this method
-    // move onto a spawned task.
+    /// Kept as `impl Future + Send` rather than an `async fn`: a trait
+    /// `async fn` cannot state that its future is Send, and that bound is
+    /// what lets any command move onto a spawned task, as `main` does.
     #[allow(clippy::manual_async_fn)]
-    fn run<C, T, E>(
+    fn run<F, T, E>(
         &mut self,
-        mut coroutine: C,
+        coroutine: F,
     ) -> impl Future<Output = Result<T, ImapClientError>> + Send
     where
-        C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>> + Send,
+        F: Future<Output = Result<T, E>> + Send,
         T: Send,
         E: Send,
         ImapClientError: From<E>,
     {
         async move {
-            let mut buf = [0u8; READ_BUFFER_SIZE];
-            let mut arg: Option<&[u8]> = None;
-            let mut tag;
+            let coroutine = pin!(coroutine);
+            let mut pump = Pump::<Imap, F, _>::new(coroutine, &mut self.buffer);
 
-            loop {
-                match coroutine.resume(&mut self.fragmentizer, arg.take()) {
-                    ImapCoroutineState::Complete(Ok(out)) => return Ok(out),
-                    ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                    ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                        tag = self.tags.generate();
-                        arg = Some(tag.as_ref().as_bytes());
-                    }
-                    ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                        let n = self.stream.read(&mut buf).await?;
+            let output = loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request,
+                        mut answer,
+                    } => match request {
+                        ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(self.tags.generate())),
+                        ImapYield::Read((handle, _)) => {
+                            let spare = match answer.spare(handle) {
+                                Ok(spare) => spare,
+                                Err(err) => {
+                                    answer.fail::<NetRead>(err.into());
+                                    continue;
+                                }
+                            };
 
-                        if n == 0 {
-                            let kind = io::ErrorKind::UnexpectedEof;
-                            let err = io::Error::new(kind, "IMAP server closed the connection");
-
-                            return Err(err.into());
+                            match self.stream.read(spare).await {
+                                Ok(n) => answer.filled(handle, n),
+                                Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
+                            }
                         }
-
-                        arg = Some(&buf[..n]);
-                    }
-                    ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                        self.stream.write_all(&bytes).await?;
-                    }
+                        ImapYield::Write((_, bytes)) => {
+                            let written = self.stream.write_all(&bytes).await;
+                            answer.reply(ImapOutput::Write(written.map_err(NetError::failed)));
+                        }
+                        ImapYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
+                        ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                    },
+                    PumpState::Complete(output) => break output,
                 }
-            }
+            };
+
+            Ok(output?)
         }
     }
 }
 
-/// The sockets [`ImapSessionOpen`] can ask for, plus the TLS session a
+/// The sockets [`imap_session_open`] can ask for, plus the TLS session a
 /// STARTTLS upgrade swaps in.
 enum TokioStream {
     /// Plain TCP, from an `imap://` URL.
@@ -273,8 +254,7 @@ enum TokioStream {
 }
 
 impl TokioStream {
-    /// Reads whatever the socket has, as the coroutine feeds partial
-    /// reads back through the fragmentizer.
+    /// Reads whatever the socket has.
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read(buf).await,
@@ -283,31 +263,54 @@ impl TokioStream {
         }
     }
 
-    /// Writes a whole command; a short write would desynchronise the
-    /// exchange.
+    /// Writes a whole piece, then flushes it; a short write would
+    /// desynchronise the exchange, and TLS bytes left in the session
+    /// would keep the response read next from ever coming.
     async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.write_all(bytes).await,
-            Self::Tls(stream) => stream.write_all(bytes).await,
+            Self::Tls(stream) => {
+                stream.write_all(bytes).await?;
+                stream.flush().await
+            }
             Self::Unix(stream) => stream.write_all(bytes).await,
         }
     }
 
     /// Consumes the plaintext socket and hands it to rustls, the
-    /// STARTTLS half the coroutine cannot perform itself.
+    /// STARTTLS half the coroutine cannot perform itself, verifying the
+    /// certificate against `host`, the one the session asked.
+    ///
+    /// The STARTTLS exchange already came back clean: the coroutine
+    /// refuses the upgrade itself when the server appended bytes to its
+    /// tagged response, so injected commands cannot ride into the TLS
+    /// session.
     async fn upgrade_tls(
         self,
         connector: &TlsConnector,
-        host: &str,
+        host: String,
     ) -> Result<Self, Box<dyn Error>> {
         let Self::Tcp(sock) = self else {
             let err = String::from("IMAP STARTTLS upgrade on an already-encrypted transport");
             return Err(err.into());
         };
 
-        let name = ServerName::try_from(host)?.to_owned();
+        let name = ServerName::try_from(host)?;
         let tls = connector.connect(name, sock).await?;
 
         Ok(Self::Tls(Box::new(tls)))
     }
+}
+
+/// A TLS connector offering the ALPN protocols the session asked, none
+/// skipping ALPN.
+fn connector(config: &ClientConfig, alpn: Vec<String>) -> TlsConnector {
+    let mut config = config.clone();
+    config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
+    TlsConnector::from(Arc::new(config))
+}
+
+/// A connected client answering a request for another transport.
+fn other_transport() -> NetError {
+    NetError::failed(io::Error::other("IMAP command asked for another transport"))
 }
