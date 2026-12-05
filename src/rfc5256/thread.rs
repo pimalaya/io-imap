@@ -14,7 +14,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5256::thread::{ImapMessageThreadOptions, imap_message_thread},
@@ -32,24 +37,38 @@
 //! let search_criteria = Vec1::from(SearchKey::All);
 //! let opts = ImapMessageThreadOptions::default();
 //! let io = Io::<Imap>::new();
-//! let thread = imap_message_thread(io, Handle(0), algorithm, search_criteria, opts);
+//! let thread = imap_message_thread(
+//!     io,
+//!     Handle(0),
+//!     algorithm,
+//!     search_criteria,
+//!     opts,
+//! );
 //! let coroutine = pin!(thread);
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("THREAD only asks tags, reads and writes"),
+//!             _ => {
+//!                 unreachable!("THREAD only asks tags, reads and writes")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -94,7 +113,7 @@ pub enum ImapMessageThreadError {
     /// The server returned OK without any THREAD data.
     #[error("IMAP THREAD failed: server did not return any data")]
     MissingData,
-    /// The underlying send sub-coroutine failed.
+    /// The underlying exchange failed.
     #[error("IMAP THREAD failed: {0}")]
     Send(#[from] ImapSendError),
 }

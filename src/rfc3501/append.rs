@@ -12,7 +12,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::append::{ImapMessageAppendOptions, imap_message_append},
@@ -25,24 +30,38 @@
 //! let message = b"From: a@b\r\nSubject: hi\r\n\r\nhello".to_vec();
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMessageAppendOptions::default();
-//! let append = imap_message_append(Io::<Imap>::new(), Handle(0), mailbox, message, opts);
+//! let append = imap_message_append(
+//!     Io::<Imap>::new(),
+//!     Handle(0),
+//!     mailbox,
+//!     message,
+//!     opts,
+//! );
 //! let coroutine = pin!(append);
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("APPEND only asks tags, reads and writes"),
+//!             _ => {
+//!                 unreachable!("APPEND only asks tags, reads and writes")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

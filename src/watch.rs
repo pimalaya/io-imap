@@ -51,8 +51,9 @@
 //!
 //! On a ready stream (connected, TLS-negotiated, authenticated), the host
 //! answers the clock with its own, prints the changes, and interrupts the
-//! pending read or sleep once `STOP` is set (by a signal handler, say): the
-//! IDLE then comes back running, and DONE ends it.
+//! pending read or sleep once `STOP` is set (by a signal handler, say),
+//! once only, so that the IDLE comes back running and DONE reads its
+//! completion.
 //!
 //! ```rust,no_run
 //! use std::{
@@ -76,7 +77,9 @@
 //!     coroutine::ImapTagNext,
 //!     rfc2177::idle::imap_idle_done,
 //!     types::{core::TagGenerator, response::Capability},
-//!     watch::{ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch},
+//!     watch::{
+//!         ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch,
+//!     },
 //! };
 //!
 //! vocab! {
@@ -108,7 +111,9 @@
 //!         let mailbox = "INBOX".try_into().unwrap();
 //!         let opts = Default::default();
 //!         let caps = &capability;
-//!         let watch = imap_mailbox_watch(io, handle, caps, mailbox, &mut state, opts);
+//!         let watch = imap_mailbox_watch(
+//!             io, handle, caps, mailbox, &mut state, opts,
+//!         );
 //!
 //!         if let Some(idling) = watch.await? {
 //!             imap_idle_done(io, handle, idling).await?;
@@ -133,7 +138,7 @@
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(AppOutput::Write(Ok(())));
 //!             }
-//!             AppYield::Read(_) if STOP.load(Ordering::SeqCst) => {
+//!             AppYield::Read(_) if STOP.swap(false, Ordering::SeqCst) => {
 //!                 answer.fail::<NetRead>(NetError::Interrupted);
 //!             }
 //!             AppYield::Read((handle, timeout)) => {
@@ -152,7 +157,9 @@
 //!             AppYield::Now(()) => {
 //!                 answer.reply(AppOutput::Now(start.elapsed()));
 //!             }
-//!             AppYield::Sleep(_) if STOP.load(Ordering::SeqCst) => {
+//!             AppYield::Sleep(_)
+//!                 if STOP.swap(false, Ordering::SeqCst) =>
+//!             {
 //!                 answer.reply(AppOutput::Sleep(Err(TimeInterrupted)));
 //!             }
 //!             AppYield::Sleep(duration) => {
@@ -1180,7 +1187,7 @@ mod tests {
     fn vanished_range_removes_only_shadowed_uids() {
         let known = [2, 5, 9].map(|n| (uid(n), Vec::new())).into();
         let data = ImapMailboxSelectData {
-            vanished_earlier: Vec::from([uid(1)..=NonZeroU32::MAX]),
+            vanished_earlier: core::iter::once(uid(1)..=NonZeroU32::MAX).collect(),
             ..Default::default()
         };
         let deltas = qresync_deltas(&known, data);

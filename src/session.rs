@@ -29,7 +29,9 @@
 //! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapYield},
-//!     session::{ImapSessionOpenOptions, ImapSessionTransport, imap_session_open},
+//!     session::{
+//!         ImapSessionOpenOptions, ImapSessionTransport, imap_session_open,
+//!     },
 //! };
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
@@ -45,17 +47,25 @@
 //! };
 //!
 //! let opts = ImapSessionOpenOptions::default();
-//! let session = imap_session_open(Io::<Imap>::new(), &transport, Some(sasl), opts);
+//! let session =
+//!     imap_session_open(Io::<Imap>::new(), &transport, Some(sasl), opts);
 //! let session = pin!(session);
-//! let mut pump = Pump::<Imap, _, _>::new(session, ReadBuffer::new(4096, 1024 * 1024));
+//! let mut pump = Pump::<Imap, _, _>::new(
+//!     session,
+//!     ReadBuffer::new(4096, 1024 * 1024),
+//! );
 //!
 //! let (handle, data) = loop {
 //!     match pump.resume() {
 //!         PumpState::Yielded { request, answer } => match request {
-//!             ImapYield::Connect(endpoint) => todo!("open {endpoint:?}, reply its handle"),
+//!             ImapYield::Connect(endpoint) => {
+//!                 todo!("open {endpoint:?}, reply its handle")
+//!             }
 //!             ImapYield::TlsUpgrade(_) => todo!("upgrade the stream"),
 //!             ImapYield::Tag(()) => todo!("reply the next tag"),
-//!             ImapYield::Read(_) => todo!("read into the answer's spare bytes"),
+//!             ImapYield::Read(_) => {
+//!                 todo!("read into the answer's spare bytes")
+//!             }
 //!             ImapYield::Write(_) => todo!("write the bytes"),
 //!         },
 //!         PumpState::Complete(output) => break output.unwrap(),

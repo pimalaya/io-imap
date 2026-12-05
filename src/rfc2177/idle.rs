@@ -472,7 +472,7 @@ impl EventReader {
             let data = view.data();
 
             let Some(len) = self.end.find(data) else {
-                if data.len() > self.limit {
+                if data.len() >= self.limit {
                     return Err(ImapIdleError::MessageTooLong(error_bytes(data)));
                 }
 
@@ -651,11 +651,9 @@ mod tests {
         imap_idle(IO, HANDLE, ImapIdleOptions::default())
     }
 
-    fn idle_then_done() -> impl Future<Output = Result<ImapIdleEvent, ImapIdleError>> {
-        async {
-            let idling = idle().await?;
-            imap_idle_done(IO, HANDLE, idling).await
-        }
+    async fn idle_then_done() -> Result<ImapIdleEvent, ImapIdleError> {
+        let idling = idle().await?;
+        imap_idle_done(IO, HANDLE, idling).await
     }
 
     fn exists(event: &ImapIdleEvent) -> Vec<u32> {

@@ -17,7 +17,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch},
@@ -34,20 +39,27 @@
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
 //! let opts = ImapMessageFetchOptions::default();
 //! let io = Io::<Imap>::new();
-//! let coroutine = pin!(imap_message_fetch(io, Handle(0), sequence_set, items, opts));
+//! let coroutine =
+//!     pin!(imap_message_fetch(io, Handle(0), sequence_set, items, opts));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
 //!             _ => unreachable!("FETCH only asks tags, reads and writes"),
@@ -69,10 +81,17 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
-//!     rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch_first},
+//!     rfc3501::fetch::{
+//!         ImapMessageFetchOptions, imap_message_fetch_first,
+//!     },
 //!     types::{
 //!         core::TagGenerator,
 //!         fetch::{Macro, MacroOrMessageDataItemNames},
@@ -86,20 +105,27 @@
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
 //! let opts = ImapMessageFetchOptions::default();
 //! let io = Io::<Imap>::new();
-//! let coroutine = pin!(imap_message_fetch_first(io, Handle(0), id, items, opts));
+//! let coroutine =
+//!     pin!(imap_message_fetch_first(io, Handle(0), id, items, opts));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
 //!             _ => unreachable!("FETCH only asks tags, reads and writes"),

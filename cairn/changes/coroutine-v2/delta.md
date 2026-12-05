@@ -64,6 +64,61 @@ The errors holding a response that did not decode or exceeded its bound, in a se
 - WHEN a send reads a tagged line of 64 KiB that does not decode
 - THEN it fails with `DecodingFailure` holding the first 1024 octets of the line
 
+### Requirement: Bytes read past a completion stay with the connection
+
+Every exchange SHALL consume the responses of its own command only, up to its tagged completion, a BYE (but for a LOGOUT) or a continuation request, leaving the bytes past it in the host's read buffer, where the next exchange on the stream reads them; a LOGOUT takes a BYE already read past its completion. Before writing a tagged command, an exchange SHALL take the whole responses already in the buffer: the untagged ones join it, while a completion or a continuation request, which cannot answer a command not yet sent, is skipped. STARTTLS SHALL discard the whole lines read past the greeting before its command.
+
+#### Scenario: BYE behind the completion
+- WHEN a FETCH body stream reads `A1 OK done` followed by `* BYE bye` in the same read
+- THEN it completes, and the host's buffer holds `* BYE bye`
+
+#### Scenario: A continuation request read early
+- GIVEN a NOOP whose completion came with `+ go` in the same read
+- WHEN an APPEND of a synchronising literal follows
+- THEN it writes its line and waits for a continuation request read after it before writing the literal
+
+#### Scenario: A completion read early
+- GIVEN a NOOP whose completion came with `A2 OK early` in the same read
+- WHEN the next command is tagged `A2`
+- THEN it reads on, and completes on the `A2` completion read after its line
+
+### Requirement: A literal is written uncopied
+
+A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-free's `WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND given a message it owns SHALL add no more than one copy of it to the heap, the one its encoder makes.
+
+#### Scenario: Synchronising literal
+- WHEN an APPEND of `hi` tagged `A1` reads `+ go`
+- THEN it writes `hi`, then the line end in a second write
+
+#### Scenario: Peak of a buffered APPEND
+- WHEN a buffered APPEND of 8 MiB runs to its completion
+- THEN the heap grows by less than 12 MiB at its peak
+
+### Requirement: The bare core is no_std
+
+Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. Only the `std` feature pulls std, with pimalaya-stream, the imap-types tag generator the std client answers tags with, and the rand dependency that draws a SCRAM nonce.
+
+#### Scenario: SCRAM alone
+- WHEN io-imap is built with `--no-default-features --features scram`
+- THEN its dependency tree holds no rand
+
+### Requirement: The client error tells a lost connection
+
+`ImapClientError::is_connection_lost` SHALL be true when the stream ended or failed during an exchange, whatever the depth of the error, when the server closed the session with a BYE, and when an exchange failed inside a response or a literal (`MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing other than with NO or BAD, a streamed APPEND whose source ran short), the next command would read the rest.
+
+#### Scenario: A response past its bound
+- WHEN a NOOP fails with `MessageTooLong`
+- THEN the error tells a lost connection
+
+### Requirement: The std client bounds its reads
+
+The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptions::read_timeout` (60 s by default) passed without a byte, when the command asked no deadline of its own, the connection then lost.
+
+#### Scenario: A silent server
+- GIVEN a server going silent after its greeting, and a read timeout of 200 ms
+- WHEN a NOOP runs
+- THEN it fails within a second, the connection lost
+
 ## REMOVED Requirements
 
 ### Requirement: A client around the caller's stream
@@ -73,3 +128,11 @@ The errors holding a response that did not decode or exceeded its bound, in a se
 ### Requirement: A write shows its length only
 
 The yields this requirement covered are gone: the request sums of an io-free vocabulary have no `Debug`.
+
+### Requirement: A stream swap starts a new fragmentizer
+
+`set_stream` and the client's fragmentizer go: a client is built by `connect`, its read buffer living as long as its stream.
+
+### Requirement: The blocking client flushes what it writes
+
+The client writes through pimalaya-stream's `NetHost`, which flushes each write before answering it; the requirement lives in pimalaya-stream.

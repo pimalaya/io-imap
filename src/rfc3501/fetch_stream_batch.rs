@@ -48,7 +48,8 @@
 //!     rfc3501::{
 //!         fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
 //!         fetch_stream_batch::{
-//!             ImapMessageBodyEnd, ImapMessageBodyStart, ImapMessageFetchStreamBatchOptions,
+//!             ImapMessageBodyEnd, ImapMessageBodyStart,
+//!             ImapMessageFetchStreamBatchOptions,
 //!             imap_message_fetch_stream_batch,
 //!         },
 //!     },
@@ -77,25 +78,39 @@
 //!         uid: true,
 //!         ..Default::default()
 //!     };
-//!     let batch = imap_message_fetch_stream_batch(Io::<App>::new(), Handle(0), set, opts);
+//!     let batch = imap_message_fetch_stream_batch(
+//!         Io::<App>::new(),
+//!         Handle(0),
+//!         set,
+//!         opts,
+//!     );
 //!     let coroutine = pin!(batch);
 //!     let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //!     let mut pump = Pump::<App, _, _>::new(coroutine, buffer);
 //!
 //!     let output = loop {
 //!         match pump.resume() {
-//!             PumpState::Yielded { request, mut answer } => match request {
-//!                 AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
+//!             PumpState::Yielded {
+//!                 request,
+//!                 mut answer,
+//!             } => match request {
+//!                 AppYield::Tag(()) => {
+//!                     answer.reply(AppOutput::Tag(tags.generate()))
+//!                 }
 //!                 AppYield::Write((_, bytes)) => {
 //!                     stream.write_all(&bytes).unwrap();
 //!                     answer.reply(AppOutput::Write(Ok(())));
 //!                 }
 //!                 AppYield::Read((handle, _)) => {
-//!                     let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                     let n = stream
+//!                         .read(answer.spare(handle).unwrap())
+//!                         .unwrap();
 //!                     answer.filled(handle, n);
 //!                 }
 //!                 AppYield::Start(uid) => {
-//!                     sink = Some(File::create(format!("{uid}.eml")).unwrap());
+//!                     sink = Some(
+//!                         File::create(format!("{uid}.eml")).unwrap(),
+//!                     );
 //!                     answer.reply(AppOutput::Start(Ok(())));
 //!                 }
 //!                 AppYield::Chunk(bytes) => {
@@ -105,8 +120,14 @@
 //!                 AppYield::Stream((_, len)) => {
 //!                     let len = u64::from(len);
 //!                     let file = sink.as_mut().unwrap();
-//!                     let n = io::copy(&mut (&mut stream).take(len), file).unwrap();
-//!                     let reply = if n == len { Ok(()) } else { Err(NetError::Eof) };
+//!                     let n =
+//!                         io::copy(&mut (&mut stream).take(len), file)
+//!                             .unwrap();
+//!                     let reply = if n == len {
+//!                         Ok(())
+//!                     } else {
+//!                         Err(NetError::Eof)
+//!                     };
 //!                     answer.reply(AppOutput::Stream(reply));
 //!                 }
 //!                 AppYield::End(()) => {

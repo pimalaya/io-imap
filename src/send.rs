@@ -243,6 +243,7 @@ pub async fn imap_send_with<V: ImapIo>(
     drop(command);
 
     let mut exchange = ImapExchange::new(tag, budget, logout);
+    exchange.drain(io, handle).await?;
     exchange.send(io, handle, fragments).await?;
     Ok(exchange.finish())
 }
@@ -373,6 +374,7 @@ impl ImapExchange {
     ) -> Result<(), ImapSendError> {
         let mut end = ImapMessageEnd::default();
         let mut traced = 0;
+        let mut completed = false;
 
         let read = io.read_until(handle, |mut view| {
             loop {
@@ -385,7 +387,11 @@ impl ImapExchange {
                 traced = data.len();
 
                 let Some(len) = end.find(data) else {
-                    if data.len() > self.budget.message {
+                    if completed {
+                        return Some(Ok(()));
+                    }
+
+                    if data.len() >= self.budget.message {
                         let err = ImapSendError::MessageTooLong(error_bytes(data));
                         return Some(Err(err));
                     }
@@ -399,18 +405,76 @@ impl ImapExchange {
                     return Some(Err(err));
                 }
 
+                if completed && !is_bye(&data[..len]) {
+                    return Some(Ok(()));
+                }
+
                 view.consume(len);
                 traced -= len;
 
                 match self.take(&data[..len]) {
                     Ok(false) => continue,
+                    Ok(true) if self.logout && self.bye.is_none() => {
+                        completed = true;
+                        continue;
+                    }
                     Ok(true) => return Some(Ok(())),
                     Err(err) => return Some(Err(err)),
                 }
             }
         });
 
-        read.await.map_err(ImapSendError::read)?
+        match read.await {
+            Ok(read) => read,
+            Err(err) if self.logout && self.bye.is_some() => {
+                debug!("stream failed after the BYE of a LOGOUT: {err}");
+                Ok(())
+            }
+            Err(err) => Err(ImapSendError::read(err)),
+        }
+    }
+
+    /// Takes the whole responses read before the command was written.
+    ///
+    /// Untagged data and statuses join the exchange, as a read would
+    /// take them. A completion or a continuation request cannot answer a
+    /// command not yet sent: it is skipped, so that a request read early
+    /// never releases a synchronising literal nor ends the command. A BYE
+    /// is left for the read.
+    async fn drain<V: ImapIo>(&mut self, io: Io<V>, handle: Handle) -> Result<(), ImapSendError> {
+        let drain = io.peek(handle, |mut view| {
+            let mut end = ImapMessageEnd::default();
+
+            loop {
+                let data = view.data();
+
+                let Some(len) = end.find(data) else {
+                    return Ok(());
+                };
+
+                let bytes = &data[..len];
+
+                if is_bye(bytes) {
+                    return Ok(());
+                }
+
+                if len > self.budget.message {
+                    return Err(ImapSendError::MessageTooLong(error_bytes(bytes)));
+                }
+
+                view.consume(len);
+
+                if !bytes.starts_with(b"* ") {
+                    debug!("skipping a response read before its command");
+                    trace!("{}", escape_byte_string(bytes));
+                    continue;
+                }
+
+                self.take(bytes)?;
+            }
+        });
+
+        drain.await
     }
 
     /// Takes one whole response; true when it ends the read.
@@ -616,6 +680,13 @@ pub(crate) fn decode_completion(
     }
 
     Some(ImapCompletion::Tagged(tagged))
+}
+
+/// Whether the whole response `bytes` is an untagged BYE.
+fn is_bye(bytes: &[u8]) -> bool {
+    bytes
+        .get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"* BYE "))
 }
 
 /// The tagged completion `bytes` hold when they only fail to decode for
@@ -1317,14 +1388,15 @@ mod tests {
         assert!(script(send, &steps).unwrap().tagged.is_some());
     }
 
-    /// Two completions in one read, across two commands: each command
-    /// gets its own, the second left unread for the next command.
+    /// The untagged data read past a completion joins the next command,
+    /// and the bytes of an unended response stay unread past it.
     #[test]
     fn bytes_past_the_completion_are_left_for_the_next_exchange() {
         let steps = [
             Write(b"A1 NOOP\r\n"),
-            Read(b"A1 OK done\r\n* 4 EXISTS\r\nA2 OK done\r\n* BYE"),
+            Read(b"A1 OK done\r\n* 4 EXISTS\r\n"),
             Write(b"A2 NOOP\r\n"),
+            Read(b"A2 OK done\r\n* BYE"),
         ];
         let sends = async {
             let first = imap_send(IO, HANDLE, CommandBody::Noop).await;
@@ -1354,6 +1426,94 @@ mod tests {
         let steps = [Write(b"A1 LOGOUT\r\n"), Read(b"* BYE bye\r\n"), Read(b"")];
         let out = script(imap_send(IO, HANDLE, CommandBody::Logout), &steps).unwrap();
         assert!(out.bye.is_some() && out.tagged.is_none());
+    }
+
+    /// A continuation request read before a command was written answers
+    /// no line of it: the synchronising literal waits for one read after
+    /// its line.
+    #[test]
+    fn a_stale_continuation_request_releases_no_literal() {
+        let steps = [
+            Write(b"A1 NOOP\r\n"),
+            Read(b"A1 OK done\r\n+ go\r\n"),
+            Write(b"A2 APPEND INBOX {2}\r\n"),
+            Read(b"+ ok\r\n"),
+            Write(b"hi"),
+            Write(b"\r\n"),
+            Read(b"A2 OK APPEND completed\r\n"),
+        ];
+        let sends = async {
+            imap_send(IO, HANDLE, CommandBody::Noop).await.unwrap();
+            imap_send(IO, HANDLE, append_hi(LiteralMode::Sync)).await
+        };
+        let tagged = script(sends, &steps).unwrap().tagged.unwrap();
+
+        assert_eq!("APPEND completed", tagged.body.text.as_ref());
+    }
+
+    /// A completion read before its command was written cannot be its
+    /// answer, whatever its tag.
+    #[test]
+    fn a_stale_completion_ends_no_command() {
+        let steps = [
+            Write(b"A1 NOOP\r\n"),
+            Read(b"A1 OK done\r\nA2 OK early\r\n"),
+            Write(b"A2 NOOP\r\n"),
+            Read(b"A2 OK real\r\n"),
+        ];
+        let sends = async {
+            imap_send(IO, HANDLE, CommandBody::Noop).await.unwrap();
+            imap_send(IO, HANDLE, CommandBody::Noop).await
+        };
+        let tagged = script(sends, &steps).unwrap().tagged.unwrap();
+
+        assert_eq!("real", tagged.body.text.as_ref());
+    }
+
+    /// A LOGOUT completed before its BYE, both in one read, takes the BYE
+    /// it already holds rather than leaving it to no one.
+    #[test]
+    fn logout_takes_a_bye_read_past_its_completion() {
+        let steps = [
+            Write(b"A1 LOGOUT\r\n"),
+            Read(b"A1 OK LOGOUT completed\r\n* BYE bye\r\n"),
+        ];
+        let run = run(imap_send(IO, HANDLE, CommandBody::Logout), &steps);
+        let out = run.output.unwrap();
+
+        assert!(out.bye.is_some() && out.tagged.is_some());
+        assert!(run.unread.is_empty());
+    }
+
+    /// Over TLS, a server closing after its BYE may fail the read rather
+    /// than end the stream: the LOGOUT is done all the same.
+    #[test]
+    fn logout_completes_on_a_failed_read_after_its_bye() {
+        let reset = core::fmt::Error;
+        let steps = [
+            Write(b"A1 LOGOUT\r\n"),
+            Read(b"* BYE bye\r\n"),
+            Fail(NetError::failed(reset)),
+        ];
+        let out = script(imap_send(IO, HANDLE, CommandBody::Logout), &steps).unwrap();
+
+        assert!(out.bye.is_some() && out.tagged.is_none());
+    }
+
+    /// A response reaching the bound unended fails at once: a host whose
+    /// buffer is as large as the bound would refuse the next read.
+    #[test]
+    fn a_response_reaching_its_bound_fails_without_reading_on() {
+        let budget = ImapSendBudget {
+            message: 32,
+            ..Default::default()
+        };
+        let line = [b"* OK ".as_slice(), &[b'x'; 27]].concat();
+        let steps = [Write(b"A1 NOOP\r\n"), Read(&line)];
+        let send = imap_send_with(IO, HANDLE, CommandBody::Noop, budget);
+
+        let err = script(send, &steps).unwrap_err();
+        assert!(matches!(err, ImapSendError::MessageTooLong(_)));
     }
 
     #[test]

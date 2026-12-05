@@ -14,7 +14,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::starttls::imap_start_tls,
@@ -30,17 +35,25 @@
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("STARTTLS only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "STARTTLS only asks tags, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -110,8 +123,10 @@ const MAX_LINE_LEN: usize = 64 * 1024;
 ///
 /// The responses are read line by line without a codec, each line
 /// capped: this runs in plaintext, so anyone on the path controls the
-/// input. Only an OK lets the upgrade begin, and a refusal comes before
-/// an injection, so no caller can upgrade the stream past them.
+/// input. The whole lines read past the greeting before the command is
+/// written answer nothing and are discarded. Only an OK lets the upgrade
+/// begin, and a refusal comes before an injection, so no caller can
+/// upgrade the stream past them.
 pub async fn imap_start_tls<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), ImapStartTlsError> {
     let greeting = line_read(io, handle).await?;
     trace!("discard greeting line: {}", escape_byte_string(&greeting));
@@ -122,6 +137,18 @@ pub async fn imap_start_tls<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), 
 
     let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
     let tag = tag.as_ref().as_bytes();
+
+    let early = io.peek(handle, |mut view| {
+        let data = view.data();
+        let lines = data.iter().rposition(|byte| *byte == b'\n');
+        let n = lines.map_or(0, |nl| nl + 1);
+        view.consume(n);
+        n
+    });
+
+    if early.await > 0 {
+        debug!("discard the lines read before the starttls command");
+    }
 
     let mut command = Vec::with_capacity(tag.len() + 11);
     command.extend_from_slice(tag);
@@ -276,6 +303,18 @@ mod tests {
         let err = starttls(&[ReadForever(&chunk)]).unwrap_err();
 
         assert!(matches!(err, ImapStartTlsError::LineTooLong(MAX_LINE_LEN)));
+    }
+
+    /// A tagged OK read with the greeting, before STARTTLS was written,
+    /// is not its answer: the coroutine reads on for the server's own.
+    #[test]
+    fn an_ok_read_before_its_command_is_not_its_answer() {
+        let steps = [
+            Read(b"* OK ready\r\nA1 OK begin TLS\r\n"),
+            Write(b"A1 STARTTLS\r\n"),
+            Read(b"A1 OK real\r\n"),
+        ];
+        starttls(&steps).unwrap();
     }
 
     #[test]

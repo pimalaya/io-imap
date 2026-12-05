@@ -21,7 +21,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     sasl::auth_plain::{ImapAuthPlainOptions, imap_auth_plain},
@@ -32,24 +37,39 @@
 //! let mut tags = TagGenerator::new();
 //!
 //! let opts = ImapAuthPlainOptions::default();
-//! let auth = imap_auth_plain(Io::<Imap>::new(), Handle(0), None, "alice", "secret", opts);
+//! let auth = imap_auth_plain(
+//!     Io::<Imap>::new(),
+//!     Handle(0),
+//!     None,
+//!     "alice",
+//!     "secret",
+//!     opts,
+//! );
 //! let coroutine = pin!(auth);
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("AUTHENTICATE only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "AUTHENTICATE only asks tags, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

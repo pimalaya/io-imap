@@ -51,6 +51,16 @@ pub(crate) trait ImapAuthFailure<M: SaslCoroutine>:
 
     /// The server accepted before asking for the credentials held back.
     fn unexpected_ok() -> Self;
+
+    /// Whether the mechanism may complete on the first response, once its
+    /// initial response went inline.
+    ///
+    /// LOGIN may not: its initial response is the user name alone, the
+    /// password answering the next prompt, so a server accepting first
+    /// never asked for what it is authenticating.
+    fn completes_inline() -> bool {
+        true
+    }
 }
 
 /// The policy of an AUTHENTICATE exchange.
@@ -139,7 +149,9 @@ where
         };
 
         match tagged.body.kind {
-            StatusKind::Ok if first && !inlined => return Err(E::unexpected_ok()),
+            StatusKind::Ok if first && !(inlined && E::completes_inline()) => {
+                return Err(E::unexpected_ok());
+            }
             StatusKind::Ok => {}
             StatusKind::No => {
                 let status = tagged.body.clone().into();

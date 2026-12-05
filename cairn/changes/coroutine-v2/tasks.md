@@ -20,14 +20,14 @@ Snapshot of master (8e37f78), all features: 457 tests (362 unit in src, 1 append
 
 ## C. The other coroutines
 
-- [ ] rfc3501 folder, then each extension folder
-- [ ] IDLE and the watch, after the prototype
+- [x] rfc3501 folder, then each extension folder
+- [x] IDLE and the watch, after the prototype
 
 ## D. Clients and tests
 
-- [ ] `ImapClient` and `ImapClientAsync` on io-free, `ImapClientStd` on `NetHost`, `new(stream)` dropped
-- [ ] tests/scripted, tests/rfc3501 and the others ported, examples, docs, CHANGELOG
-- [ ] Whole suite, clippy, docs with broken links denied, feature builds
+- [x] `ImapClient` and `ImapClientAsync` on io-free, `ImapClientStd` on `NetHost`, `new(stream)` dropped
+- [x] tests/scripted, tests/rfc3501 and the others ported, examples, fuzz targets, docs, CHANGELOG
+- [x] Whole suite, clippy, docs with broken links denied, feature builds
 
 ## E. io-pim backend
 
@@ -77,3 +77,31 @@ Each test of master is kept under its name unless listed here.
 - `client::tests::commands_are_flushed_before_reading`: the client writes through `NetHost::write`, which flushes before answering; that host is tested in pimalaya-stream (its tests/net.rs), as io-smtp did.
 - `client::tests::set_stream_forgets_bytes_of_the_previous_stream`, `client::tests::set_stream_keeps_the_configured_message_size`: `set_stream` and the client's fragmentizer are gone; a client is built by `connect`, its buffer living as long as its stream.
 - `client::tests::a_watch_stream_opens_once_its_examine_succeeds` and `a_watch_stream_refused_its_examine_never_opens` keep their names, run against a loopback server instead of a scripted stream; `connection_is_kept_on_a_refused_command` checks `QresyncNotSupported` in place of the gone `MissingTag`. Added: `a_connected_client_runs_its_commands_on_the_opened_handle`.
+
+## Fresh review (after C)
+
+- Auth and session: SASL LOGIN with its user name inline accepted a tagged OK before the password was sent, where master refused any tagged response before a continuation (verified by the reviewer and against the old code by `sasl::auth_login::tests::ir_ok_before_password_returns_unexpected_ok_error`, which failed before the fix). Fixed: `ImapAuthFailure::completes_inline`, false for LOGIN.
+- Auth and session: LOGIN now also reads the capabilities announced in an untagged status response code, as master's SASL mechanisms did, so `ensure_capabilities` skips the CAPABILITY round-trip after `* OK [CAPABILITY ...]`. Kept on purpose: one rule for every authentication.
+- Auth and session: error shapes moved, for the CHANGELOG: `ImapSessionOpenError::InvalidLoginCredentials` goes (a NUL in a LOGIN credential is `Login(InvalidCredentials)`), `ImapSessionOpenError` gains `StartTlsOverUnix` and `Net`, its `StartTls` variant is built through `From<ImapStartTlsError>` (an injection becoming `StartTlsInjection`), `ImapLoginError` gains `InvalidCredentials`.
+- Auth and session, not changed: `imap_session_start` is bounded by `ImapSessionIo` though it never connects, as io-smtp's `smtp_session_start` is; narrowing it is a family decision, left for the owner.
+- IDLE and watch: the std watch worker panicked on an `idle_timeout` past what an `Instant` holds (`Duration::MAX`), losing the state to resume from, where master compared elapsed times; the deadline now saturates to none. A polling watch with a zero `shutdown_poll` spun without ever re-reading (master refused that duration when arming its read timeout); its sleep steps are now 1 ms at least. Both verified by the reviewer and by `client::tests::a_watch_with_an_endless_idle_timeout_keeps_its_state` and `a_polling_watch_with_a_zero_shutdown_poll_re_reads`, which failed before the fixes.
+- IDLE and watch, not changed: closing a watch stream drops the events still queued in its channel while the returned state counts them, as in master; `into_state` is meant after the stream's error, once drained.
+- Exchange: a continuation request or a completion read before a command was written answered it (a stale `+` released a synchronising literal, an early `A2 OK` ended the next command), where master absorbed every response of a read into the exchange in progress; STARTTLS took an OK read with the greeting as its answer. Fixed: an exchange takes the responses already buffered before writing, skipping completions and continuation requests; STARTTLS discards the lines read before its command. Tests `send::tests::a_stale_continuation_request_releases_no_literal`, `a_stale_completion_ends_no_command`, `starttls::tests::an_ok_read_before_its_command_is_not_its_answer`, all failing before the fix. tests/replies.rs, written meanwhile against the unguarded rule, was rewritten to it.
+- Exchange and commands: a LOGOUT whose completion came before its BYE in one read failed with `MissingBye`, and one whose stream failed after its BYE (rustls reports an abrupt close as a failure, not an end) failed too; master absorbed the BYE and took the end. Fixed, tests `logout_takes_a_bye_read_past_its_completion`, `logout_completes_on_a_failed_read_after_its_bye`, both failing before.
+- Exchange: a response reaching its bound exactly asked one more read, which a host whose buffer is as large as the bound refuses; the unended bound is now inclusive, in the send, the greeting, IDLE and RAW (`a_response_reaching_its_bound_fails_without_reading_on`, failing before).
+- Commands: the bytes past a completion now go to the next command for every command, not RAW only (`A1 OK done` then `* BYE` in one read completes the command, the BYE failing the next one); declared in delta.md, "Bytes read past a completion stay with the connection".
+- Exchange and commands: a literal past io-free's `WRITE_CHUNK` (64 KiB) goes out as copied chunks, one at a time, not as one moved write; the 8 MiB peak holds (tests/append_peak.rs: 8 MiB and 168 octets). Declared in delta.md.
+- Client: a command against a silent server blocked for ever, where master's pimalaya-stream streams failed it after 60 s. Fixed: `ImapClientStdConnectOptions::read_timeout`, 60 s by default (`client::tests::a_silent_server_fails_the_command_at_its_read_deadline`; the option is new, the reviewer verified the hang before).
+- Client and streams: `MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing mid-response (an EOF there being `MissingTagged`) and a streamed APPEND short of source left the client wedged with `is_connection_lost` false. Fixed (`connection_is_lost_mid_response`, failing before); the last one was already so in master.
+- Client: `connection_is_kept_on_a_refused_command` had swapped master's `Send(MissingTag)` for an error with no source; it now checks `Send(DecodingFailure)`, which walks the chain. The TLS features' removal was undeclared in this change: now in CHANGELOG, README and the CI workflow (which passed `--features rustls-ring`); the live suites are gated on `std`. `run` taking any future is documented.
+- RAW: its bound named the tag request it never asks; now `Yields<NetRead> + Yields<NetWrite>`.
+- Watch doc example: it interrupted every read once stopped, so DONE could not read its completion; it now interrupts once.
+
+### Review findings left as they are, for the owner
+
+- The 100 MiB response bound of the commands is not settable per command (master took it from the caller's `Fragmentizer`): `imap_send_with` takes a budget, the commands use the default one. The doc examples build a 1 MiB read buffer, below it.
+- `literal_len` saturates an announcement past `usize`, so such a greeting is refused and a send ends on `MessageTooLong`, where master's fragmentizer read the line as text; `LiteralTooLong` of a body stream then names `u32::MAX`, not the length sent.
+- A host layered under another must drain its own buffer before answering `ImapMessageBodyStream`; stated on the request, not enforced.
+- Over rustls an abrupt close surfaces as `Net(Failed)`, not `Eof` (pimalaya-stream's `rustls_read`); `is_connection_lost` holds either way.
+- Spurious `WouldBlock` and `Interrupted` reads, which master's pimalaya-stream retried, fail the command through `NetHost::read`.
+- Doc example lines run past 80 columns where they call a coroutine with its arguments on one line (rustfmt does not format them); naming nits: `ImapIdling`, `ImapIdleWake`, `ImapMessageBodyChunk`, the unprefixed private body helpers of the std client.

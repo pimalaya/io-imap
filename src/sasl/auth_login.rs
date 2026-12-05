@@ -21,7 +21,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     sasl::auth_login::{ImapAuthLoginOptions, imap_auth_login},
@@ -32,23 +37,37 @@
 //! let mut tags = TagGenerator::new();
 //!
 //! let io = Io::<Imap>::new();
-//! let coroutine = pin!(imap_auth_login(io, Handle(0), "alice", "secret", ImapAuthLoginOptions::default()));
+//! let coroutine = pin!(imap_auth_login(
+//!     io,
+//!     Handle(0),
+//!     "alice",
+//!     "secret",
+//!     ImapAuthLoginOptions::default()
+//! ));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("the command only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "the command only asks tags, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -128,6 +147,10 @@ imap_command_error!(ImapAuthLoginError);
 impl ImapAuthFailure<SaslLogin> for ImapAuthLoginError {
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest
+    }
+
+    fn completes_inline() -> bool {
+        false
     }
 
     fn unexpected_ok() -> Self {
@@ -280,6 +303,20 @@ mod tests {
             panic!("expected ImapAuthLoginError::No, got {err:?}");
         };
         assert_eq!(text.text, "authentication failed");
+    }
+
+    /// The user name went inline, the password not yet: a server
+    /// accepting now never asked for the password it claims to have
+    /// checked.
+    #[test]
+    fn ir_ok_before_password_returns_unexpected_ok_error() {
+        let steps = [
+            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
+            Read(b"A1 OK AUTHENTICATE completed\r\n"),
+        ];
+        let err = login("secret", true, &steps).unwrap_err();
+
+        assert!(matches!(err, ImapAuthLoginError::UnexpectedOk));
     }
 
     /// A third prompt, which LOGIN has nothing left to answer. The

@@ -9,7 +9,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5161::enable::imap_extension_enable,
@@ -30,17 +35,25 @@
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("ENABLE only asks tags, reads and writes"),
+//!             _ => {
+//!                 unreachable!("ENABLE only asks tags, reads and writes")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -78,7 +91,7 @@ pub enum ImapExtensionEnableError {
     /// The server never answered with a tagged response.
     #[error("IMAP ENABLE failed: server did not return a tagged response")]
     MissingTagged,
-    /// The underlying send sub-coroutine failed.
+    /// The underlying exchange failed.
     #[error("IMAP ENABLE failed: {0}")]
     Send(#[from] ImapSendError),
 }

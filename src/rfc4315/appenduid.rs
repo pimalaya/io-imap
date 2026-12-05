@@ -18,7 +18,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc4315::appenduid::{ImapAppendUidOptions, imap_append_uid},
@@ -32,28 +37,38 @@
 //! let mut tags = TagGenerator::new();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
-//! let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(
-//!     b"From: a@b\r\nSubject: hi\r\n\r\nhello",
-//! ));
+//! let message =
+//!     LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(
+//!         b"From: a@b\r\nSubject: hi\r\n\r\nhello",
+//!     ));
 //! let opts = ImapAppendUidOptions::default();
 //! let io = Io::<Imap>::new();
-//! let coroutine = pin!(imap_append_uid(io, Handle(0), mailbox, message, opts));
+//! let coroutine =
+//!     pin!(imap_append_uid(io, Handle(0), mailbox, message, opts));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("APPEND only asks tags, reads and writes"),
+//!             _ => {
+//!                 unreachable!("APPEND only asks tags, reads and writes")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

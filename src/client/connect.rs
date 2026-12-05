@@ -4,6 +4,8 @@
 //! coroutines cannot make for themselves: drawing a SCRAM client nonce
 //! when the caller supplied none.
 
+use core::time::Duration;
+
 use alloc::vec::Vec;
 
 use imap_codec::imap_types::response::Capability;
@@ -16,7 +18,7 @@ use rand::{RngExt, distr::Alphanumeric, rng};
 use url::Url;
 
 use crate::{
-    client::{HANDLE, IO, ImapClient, ImapClientError, ImapClientStd},
+    client::{HANDLE, IMAP_READ_TIMEOUT, IO, ImapClient, ImapClientError, ImapClientStd},
     session::*,
 };
 
@@ -25,7 +27,7 @@ use crate::{
 /// The default uses the TLS backend default, resolves the proxy from
 /// the environment, skips authentication and follows the session
 /// defaults.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ImapClientStdConnectOptions {
     /// How the TLS transports are secured, implicit or via STARTTLS.
     ///
@@ -53,6 +55,25 @@ pub struct ImapClientStdConnectOptions {
     pub sasl: Option<Sasl>,
     /// The protocol options handed to [`imap_session_open`].
     pub session: ImapSessionOpenOptions,
+    /// How long a read waits for the server when the command asked no
+    /// deadline of its own, `None` waiting for ever.
+    ///
+    /// Defaults to [`IMAP_READ_TIMEOUT`]: a server gone silent, or a
+    /// connection a middle-box dropped, fails the command as lost rather
+    /// than blocking it. An IDLE waits on its own deadline.
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for ImapClientStdConnectOptions {
+    fn default() -> Self {
+        Self {
+            tls: Tls::default(),
+            proxy: Proxy::default(),
+            sasl: None,
+            session: ImapSessionOpenOptions::default(),
+            read_timeout: Some(IMAP_READ_TIMEOUT),
+        }
+    }
 }
 
 impl ImapClientStd {
@@ -80,6 +101,7 @@ impl ImapClientStd {
             proxy,
             sasl,
             mut session,
+            read_timeout,
         } = opts;
 
         if session.alpn.is_empty() {
@@ -94,6 +116,7 @@ impl ImapClientStd {
         let transport = ImapSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
         let mut client = Self::with_host(NetHost::new(tls, proxy), HANDLE);
+        client.read_timeout = read_timeout;
         let open = imap_session_open(IO, &transport, sasl, session);
         let (handle, data) = client.run(open)?;
         client.handle = handle;

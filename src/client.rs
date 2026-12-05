@@ -233,7 +233,7 @@ pub enum ImapClientError {
     #[error(transparent)]
     MessageThread(#[from] ImapMessageThreadError),
     /// The caller's sink or source failed while a message body streamed,
-    /// leaving the stream mid-response.
+    /// leaving the stream mid-response, or the watch worker panicked.
     #[error(transparent)]
     Io(#[from] io::Error),
     /// The STARTTLS coroutine failed.
@@ -446,7 +446,12 @@ impl ImapClientError {
         let mut source: Option<&(dyn core::error::Error + 'static)> = Some(self);
 
         while let Some(err) = source {
-            if let Some(ImapSendError::Eof) = err.downcast_ref() {
+            if let Some(
+                ImapSendError::Eof
+                | ImapSendError::MessageTooLong(_)
+                | ImapSendError::ResponseTooLong(_),
+            ) = err.downcast_ref()
+            {
                 return true;
             }
 
@@ -528,6 +533,15 @@ impl ImapClientError {
             #[cfg(feature = "scram")]
             Self::AuthScramSha256(ImapAuthScramSha256Error::Bye(_))
             | Self::SessionOpen(Session::AuthScramSha256(ImapAuthScramSha256Error::Bye(_))) => true,
+            Self::MessageFetchStream(err) => !matches!(
+                err,
+                ImapMessageFetchStreamError::No(_) | ImapMessageFetchStreamError::Bad(_)
+            ),
+            Self::MessageFetchStreamBatch(err) => !matches!(
+                err,
+                ImapMessageFetchStreamBatchError::No(_) | ImapMessageFetchStreamBatchError::Bad(_)
+            ),
+            Self::MessageAppendStream(ImapMessageAppendStreamError::ShortMessage) => true,
             _ => false,
         }
     }
@@ -569,6 +583,11 @@ macro_rules! imap_client_commands {
         /// APPEND and FETCHes) are the ones implementations are expected
         /// to wire differently, so they are not defaulted here:
         /// [`ImapClientStd`] has them as methods of its own.
+        ///
+        /// [`run`] takes any future, as io-free pumps them: a coroutine of
+        /// another vocabulary, or a future that is no coroutine at all,
+        /// compiles and panics at its first resume. The commands below run
+        /// over [`Imap`] only.
         ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
@@ -1025,6 +1044,11 @@ fn qresync_parameters(
     }])
 }
 
+/// How long a read of [`ImapClientStd`] waits for the server, by default,
+/// when the command asked no deadline of its own: 60 s, what the streams of
+/// pimalaya-stream waited before.
+pub const IMAP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The capacity the read buffer of [`ImapClientStd`] starts with.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -1112,6 +1136,7 @@ pub struct ImapClientStd {
     handle: Handle,
     buffer: ReadBuffer,
     tags: TagGenerator,
+    read_timeout: Option<Duration>,
     /// Whether the server greeting was `PREAUTH`: the session opened
     /// already authenticated (a socket proxy such as sirup), so
     /// [`connect`](Self::connect) skipped the SASL step.
@@ -1141,6 +1166,7 @@ impl ImapClientStd {
             handle,
             buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
             tags: TagGenerator::new(),
+            read_timeout: Some(IMAP_READ_TIMEOUT),
             pre_authenticated: false,
         }
     }
@@ -1173,8 +1199,13 @@ impl ImapClientStd {
     /// once per output type, not once per command.
     fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
         let Self {
-            host, buffer, tags, ..
+            host,
+            buffer,
+            tags,
+            read_timeout,
+            ..
         } = self;
+        let read_timeout = *read_timeout;
         let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 
         loop {
@@ -1196,7 +1227,7 @@ impl ImapClientStd {
                     }
                     ImapYield::Read((handle, timeout)) => {
                         let read = match answer.spare(handle) {
-                            Ok(spare) => host.read(handle, spare, timeout),
+                            Ok(spare) => host.read(handle, spare, timeout.or(read_timeout)),
                             Err(err) => Err(err.into()),
                         };
 
@@ -1229,8 +1260,13 @@ impl ImapClientStd {
         ImapClientError: From<E>,
     {
         let Self {
-            host, buffer, tags, ..
+            host,
+            buffer,
+            tags,
+            read_timeout,
+            ..
         } = self;
+        let read_timeout = *read_timeout;
         let mut pump = Pump::<ImapStd, _, _>::new(coroutine, buffer);
         let mut copy = vec![0u8; BODY_COPY_BUFFER_SIZE];
         let mut failed: Option<io::Error> = None;
@@ -1255,7 +1291,7 @@ impl ImapClientStd {
                 ImapStdYield::Tag(()) => answer.reply(ImapStdOutput::Tag(tags.generate())),
                 ImapStdYield::Read((handle, timeout)) => {
                     let read = match answer.spare(handle) {
-                        Ok(spare) => host.read(handle, spare, timeout),
+                        Ok(spare) => host.read(handle, spare, timeout.or(read_timeout)),
                         Err(err) => Err(err.into()),
                     };
 
@@ -1281,7 +1317,8 @@ impl ImapClientStd {
                     answer.reply(ImapStdOutput::BodyEnd(done));
                 }
                 ImapStdYield::BodyStream((handle, len)) => {
-                    let done = kept(body_from_stream(host, handle, len, &mut copy, body));
+                    let stream = body_from_stream(host, handle, len, read_timeout, &mut copy, body);
+                    let done = kept(stream);
                     answer.reply(ImapStdOutput::BodyStream(done));
                 }
                 ImapStdYield::BodyWrite((handle, len)) => {
@@ -1513,7 +1550,7 @@ fn watch_read(
     poll: Duration,
     shutdown: &AtomicBool,
 ) -> Result<usize, NetError> {
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -1535,6 +1572,10 @@ fn watch_read(
     }
 }
 
+/// The shortest step of a polling watch's sleep between two looks at its
+/// shutdown flag: a zero `shutdown_poll` would never sleep.
+const WATCH_MIN_POLL: Duration = Duration::from_millis(1);
+
 /// Sleeps `duration` for a polling mailbox watch, in `poll` steps; a
 /// raised `shutdown` flag interrupts it.
 fn watch_sleep(
@@ -1549,7 +1590,7 @@ fn watch_sleep(
             return Err(TimeInterrupted);
         }
 
-        let step = left.min(poll);
+        let step = left.min(poll.max(WATCH_MIN_POLL));
         thread::sleep(step);
         left -= step;
     }
@@ -1783,6 +1824,7 @@ fn body_from_stream(
     host: &mut NetHost,
     handle: Handle,
     len: u32,
+    read_timeout: Option<Duration>,
     copy: &mut [u8],
     body: &mut dyn BodyHost,
 ) -> Result<(), BodyError> {
@@ -1791,7 +1833,7 @@ fn body_from_stream(
     while left > 0 {
         let want = left.min(copy.len());
         let n = host
-            .read(handle, &mut copy[..want], None)
+            .read(handle, &mut copy[..want], read_timeout)
             .map_err(BodyError::Net)?;
 
         if n == 0 {
@@ -1845,7 +1887,10 @@ mod tests {
 
     use alloc::format;
 
-    use imap_codec::imap_types::response::{Code, StatusKind};
+    use imap_codec::imap_types::{
+        response::{Code, StatusKind},
+        secret::Secret,
+    };
     use pimalaya_stream::{proxy::Proxy, tls::Tls};
     use url::Url;
 
@@ -1931,7 +1976,8 @@ mod tests {
         let err = ImapClientError::from(ImapMessageCopyError::No(status));
         assert!(!err.is_connection_lost());
 
-        let err = ImapClientError::QresyncNotSupported;
+        let send = ImapSendError::DecodingFailure(Secret::new(Box::from(&b"A1 ?"[..])));
+        let err = ImapClientError::from(ImapNoopError::Send(send));
         assert!(!err.is_connection_lost());
     }
 
@@ -2011,6 +2057,19 @@ mod tests {
     /// PREAUTH, then answering each command line with `answer`, `{tag}`
     /// standing for its tag.
     fn watch_stream(answer: fn(&str) -> &'static str) -> ImapMailboxWatchStream {
+        let opts = ImapMailboxWatchStreamOptions {
+            shutdown_poll: Duration::from_millis(10),
+            ..Default::default()
+        };
+
+        watch_stream_with(answer, opts)
+    }
+
+    /// The watch of [`watch_stream`] with `opts`.
+    fn watch_stream_with(
+        answer: fn(&str) -> &'static str,
+        opts: ImapMailboxWatchStreamOptions,
+    ) -> ImapMailboxWatchStream {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -2033,16 +2092,11 @@ mod tests {
         });
 
         let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-        let opts = ImapClientStdConnectOptions {
+        let connect = ImapClientStdConnectOptions {
             proxy: Proxy::None,
             ..Default::default()
         };
-        let (client, _) = ImapClientStd::connect(&url, opts).expect("connected");
-
-        let opts = ImapMailboxWatchStreamOptions {
-            shutdown_poll: Duration::from_millis(10),
-            ..Default::default()
-        };
+        let (client, _) = ImapClientStd::connect(&url, connect).expect("connected");
 
         client
             .watch_mailbox(Mailbox::Inbox, &[], opts)
@@ -2081,5 +2135,122 @@ mod tests {
         let updates = client.noop().unwrap();
         assert_eq!(Some(3), updates.data.exists);
         assert!(server.join().unwrap().ends_with(" NOOP"));
+    }
+
+    /// Answers a watch of an empty mailbox holding IDLE.
+    fn idle_answer(command: &str) -> &'static str {
+        if command.contains("EXAMINE") {
+            "* OK [UIDVALIDITY 1] uid validity\r\n{tag} OK [READ-ONLY] done\r\n"
+        } else if command.contains("IDLE") {
+            "+ idling\r\n"
+        } else {
+            "{tag} OK done\r\n"
+        }
+    }
+
+    /// An IDLE held for as long as a duration can say is held, not a
+    /// deadline overflowing the clock: the worker keeps the state it
+    /// knew, for a later watch.
+    #[test]
+    fn a_watch_with_an_endless_idle_timeout_keeps_its_state() {
+        let opts = ImapMailboxWatchStreamOptions {
+            shutdown_poll: Duration::from_millis(10),
+            idle_timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let stream = watch_stream_with(idle_answer, opts);
+
+        assert_eq!(Ok(()), stream.wait_opened(Duration::from_secs(5)));
+        thread::sleep(Duration::from_millis(100));
+
+        let state = stream.into_state().expect("worker wound down");
+        assert!(state.is_some());
+    }
+
+    /// The EXAMINE commands a polling watch sent.
+    static EXAMINED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// A polling watch told to look at its shutdown flag continuously
+    /// still sleeps its interval and re-reads, rather than spinning in
+    /// place.
+    #[test]
+    fn a_polling_watch_with_a_zero_shutdown_poll_re_reads() {
+        let opts = ImapMailboxWatchStreamOptions {
+            shutdown_poll: Duration::ZERO,
+            poll: Some(Duration::from_millis(20)),
+            ..Default::default()
+        };
+        let stream = watch_stream_with(
+            |command| {
+                if command.contains("EXAMINE") {
+                    EXAMINED.fetch_add(1, Ordering::SeqCst);
+                }
+
+                idle_answer(command)
+            },
+            opts,
+        );
+
+        let start = Instant::now();
+
+        while EXAMINED.load(Ordering::SeqCst) < 2 && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            EXAMINED.load(Ordering::SeqCst) >= 2,
+            "the watch never re-read"
+        );
+        stream.close().expect("worker wound down");
+    }
+
+    /// A server going silent mid-command fails the command once the read
+    /// deadline passed, the connection lost, rather than blocking for
+    /// ever.
+    #[test]
+    fn a_silent_server_fails_the_command_at_its_read_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+                .unwrap();
+            thread::sleep(Duration::from_secs(2));
+        });
+
+        let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
+        let opts = ImapClientStdConnectOptions {
+            proxy: Proxy::None,
+            read_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
+
+        let start = Instant::now();
+        let err = client.noop().unwrap_err();
+
+        assert!(start.elapsed() < Duration::from_secs(1), "{err:?}");
+        assert!(err.is_connection_lost(), "{err:?}");
+        server.join().unwrap();
+    }
+
+    /// An error leaving the stream inside a response, or a literal half
+    /// sent, loses the connection: the next command would read the rest.
+    #[test]
+    fn connection_is_lost_mid_response() {
+        let bytes = || ImapSendError::MessageTooLong(Secret::new(Box::from(&b"* 1 FETCH"[..])));
+        let budget = crate::send::ImapSendBudget::default();
+
+        for err in [
+            ImapClientError::from(ImapNoopError::Send(bytes())),
+            ImapClientError::from(ImapNoopError::Send(ImapSendError::ResponseTooLong(budget))),
+            ImapClientError::from(ImapMessageFetchStreamError::MissingTagged),
+            ImapClientError::from(ImapMessageFetchStreamBatchError::MissingTagged),
+            ImapClientError::from(ImapMessageAppendStreamError::ShortMessage),
+        ] {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
     }
 }

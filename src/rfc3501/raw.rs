@@ -32,7 +32,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::raw::imap_raw,
@@ -41,23 +46,30 @@
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
 //! let command = b"a1 CAPABILITY\r\n".to_vec();
-//! let raw = imap_raw(Io::<Imap>::new(), Handle(0), command, Default::default());
+//! let raw =
+//!     imap_raw(Io::<Imap>::new(), Handle(0), command, Default::default());
 //! let coroutine = pin!(raw);
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("a raw exchange only asks reads and writes"),
+//!             _ => unreachable!(
+//!                 "a raw exchange only asks reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -73,15 +85,13 @@ use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use imap_codec::imap_types::{core::Tag, utils::escape_byte_string};
 use io_free::{
     io::Io,
-    net::{Handle, NetError},
+    net::{Handle, NetError, NetRead, NetWrite},
+    vocab::Yields,
 };
 use log::{debug, trace};
 use thiserror::Error;
 
-use crate::{
-    coroutine::ImapIo,
-    send::{IMAP_MAX_MESSAGE_LEN, ImapMessageEnd},
-};
+use crate::send::{IMAP_MAX_MESSAGE_LEN, ImapMessageEnd};
 
 /// Failure causes during the IMAP raw passthrough flow.
 #[derive(Clone, Debug, Error)]
@@ -164,7 +174,7 @@ impl Default for ImapRawOptions {
 /// when a command carries no valid tag, when a tag is reused, or when the
 /// last command is not terminated. A tagged NO or BAD is a response like
 /// any other, returned rather than failing.
-pub async fn imap_raw<V: ImapIo>(
+pub async fn imap_raw<V: Yields<NetRead> + Yields<NetWrite>>(
     io: Io<V>,
     handle: Handle,
     command: Vec<u8>,
@@ -191,7 +201,7 @@ pub async fn imap_raw<V: ImapIo>(
             traced = data.len();
 
             let Some(n) = end.find(data) else {
-                let long = data.len() > opts.max_message_len;
+                let long = data.len() >= opts.max_message_len;
                 return long.then_some(Err(ImapRawError::MessageTooLong));
             };
 

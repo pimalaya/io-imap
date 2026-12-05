@@ -22,10 +22,17 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
-//!     rfc7628::auth_oauthbearer::{ImapAuthOauthbearerOptions, imap_auth_oauthbearer},
+//!     rfc7628::auth_oauthbearer::{
+//!         ImapAuthOauthbearerOptions, imap_auth_oauthbearer,
+//!     },
 //!     types::core::TagGenerator,
 //! };
 //!
@@ -33,23 +40,39 @@
 //! let mut tags = TagGenerator::new();
 //!
 //! let io = Io::<Imap>::new();
-//! let coroutine = pin!(imap_auth_oauthbearer(io, Handle(0), "alice@example.org", "imap.example.org", 993, "token", ImapAuthOauthbearerOptions::default()));
+//! let coroutine = pin!(imap_auth_oauthbearer(
+//!     io,
+//!     Handle(0),
+//!     "alice@example.org",
+//!     "imap.example.org",
+//!     993,
+//!     "token",
+//!     ImapAuthOauthbearerOptions::default()
+//! ));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
-//!             _ => unreachable!("the command only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "the command only asks tags, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

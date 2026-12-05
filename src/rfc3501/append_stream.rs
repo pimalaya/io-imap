@@ -31,7 +31,9 @@
 //!     coroutine::ImapTagNext,
 //!     rfc3501::{
 //!         append::ImapMessageAppendOptions,
-//!         append_stream::{ImapMessageBodyWrite, imap_message_append_stream},
+//!         append_stream::{
+//!             ImapMessageBodyWrite, imap_message_append_stream,
+//!         },
 //!     },
 //!     types::core::TagGenerator,
 //! };
@@ -54,27 +56,48 @@
 //!     let mailbox = "INBOX".try_into().unwrap();
 //!     let opts = ImapMessageAppendOptions::default();
 //!     let len = message.len() as u32;
-//!     let append = imap_message_append_stream(Io::<App>::new(), Handle(0), mailbox, len, opts);
+//!     let append = imap_message_append_stream(
+//!         Io::<App>::new(),
+//!         Handle(0),
+//!         mailbox,
+//!         len,
+//!         opts,
+//!     );
 //!     let coroutine = pin!(append);
 //!     let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //!     let mut pump = Pump::<App, _, _>::new(coroutine, buffer);
 //!
 //!     let output = loop {
 //!         match pump.resume() {
-//!             PumpState::Yielded { request, mut answer } => match request {
-//!                 AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
+//!             PumpState::Yielded {
+//!                 request,
+//!                 mut answer,
+//!             } => match request {
+//!                 AppYield::Tag(()) => {
+//!                     answer.reply(AppOutput::Tag(tags.generate()))
+//!                 }
 //!                 AppYield::Write((_, bytes)) => {
 //!                     stream.write_all(&bytes).unwrap();
 //!                     answer.reply(AppOutput::Write(Ok(())));
 //!                 }
 //!                 AppYield::Read((handle, _)) => {
-//!                     let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                     let n = stream
+//!                         .read(answer.spare(handle).unwrap())
+//!                         .unwrap();
 //!                     answer.filled(handle, n);
 //!                 }
 //!                 AppYield::Body((_, len)) => {
 //!                     let len = u64::from(len);
-//!                     let n = io::copy(&mut (&mut source).take(len), &mut stream).unwrap();
-//!                     let reply = if n == len { Ok(()) } else { Err(NetError::Eof) };
+//!                     let n = io::copy(
+//!                         &mut (&mut source).take(len),
+//!                         &mut stream,
+//!                     )
+//!                     .unwrap();
+//!                     let reply = if n == len {
+//!                         Ok(())
+//!                     } else {
+//!                         Err(NetError::Eof)
+//!                     };
 //!                     answer.reply(AppOutput::Body(reply));
 //!                 }
 //!             },

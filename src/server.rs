@@ -53,7 +53,9 @@
 //!
 //! loop {
 //!     match session.resume(arg.take()) {
-//!         ImapServerYield::Write(bytes) => stream.write_all(&bytes).unwrap(),
+//!         ImapServerYield::Write(bytes) => {
+//!             stream.write_all(&bytes).unwrap()
+//!         }
 //!         ImapServerYield::WantsRead => {
 //!             n = stream.read(&mut buf).unwrap();
 //!             arg = Some(ImapServerArg::Read(&buf[..n]));
@@ -70,8 +72,12 @@
 //!                 code: None,
 //!                 text: Text::unvalidated("Not implemented"),
 //!             };
-//!             let tagged = Tagged { tag: command.tag, body };
-//!             let responses = vec![Response::Status(Status::Tagged(tagged))];
+//!             let tagged = Tagged {
+//!                 tag: command.tag,
+//!                 body,
+//!             };
+//!             let responses =
+//!                 vec![Response::Status(Status::Tagged(tagged))];
 //!             arg = Some(ImapServerArg::Respond(responses));
 //!         }
 //!         ImapServerYield::Close => break,

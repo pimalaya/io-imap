@@ -25,7 +25,12 @@
 //!     pin::pin,
 //! };
 //!
-//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5256::sort::{ImapMessageSortOptions, imap_message_sort},
@@ -46,21 +51,33 @@
 //! let search_criteria = Vec1::from(SearchKey::All);
 //! let opts = ImapMessageSortOptions::default();
 //! let io = Io::<Imap>::new();
-//! let sort = imap_message_sort(io, Handle(0), sort_criteria, search_criteria, opts);
+//! let sort = imap_message_sort(
+//!     io,
+//!     Handle(0),
+//!     sort_criteria,
+//!     search_criteria,
+//!     opts,
+//! );
 //! let coroutine = pin!(sort);
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
 //! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
 //! let output = loop {
 //!     match pump.resume() {
-//!         PumpState::Yielded { request, mut answer } => match request {
-//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Tag(()) => {
+//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             }
 //!             ImapYield::Write((_, bytes)) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(ImapOutput::Write(Ok(())));
 //!             }
 //!             ImapYield::Read((handle, _)) => {
-//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 let n =
+//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);
 //!             }
 //!             _ => unreachable!("SORT only asks tags, reads and writes"),
@@ -129,7 +146,7 @@ pub enum ImapMessageSortError {
     /// A chunk of searched ids could not form a valid sequence set.
     #[error("IMAP SORT failed: could not build the fetch sequence set")]
     InvalidSequenceSet,
-    /// The underlying send sub-coroutine failed.
+    /// The underlying exchange failed.
     #[error("IMAP SORT failed: {0}")]
     Send(#[from] ImapSendError),
     /// The SEARCH step of the fallback failed.
