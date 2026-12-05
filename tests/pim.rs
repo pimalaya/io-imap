@@ -18,7 +18,8 @@ use std::{
 
 use io_free::{
     buffer::ReadBuffers,
-    net::NetYield,
+    io::Io,
+    net::{Handle, NetYield},
     process::{ProcessExec, ProcessOutput},
     pump::{Pump, PumpState},
     vocab,
@@ -26,7 +27,7 @@ use io_free::{
 use io_imap::{
     coroutine::ImapTagNext,
     pim::{ImapPimBackend, ImapPimConfig, ImapPimSasl},
-    session::{ImapSessionOpenOptions, ImapSessionTransport},
+    session::{ImapSessionOpenOptions, ImapSessionTransport, imap_session_open},
     types::core::TagGenerator,
 };
 use io_pim::{
@@ -46,6 +47,7 @@ use io_pim::{
         raw::PimSecretRaw,
     },
 };
+use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 
 vocab! {
@@ -68,6 +70,7 @@ pim_backend! {
     /// The backends of the test application.
     enum AppBackend {
         Imap(ImapPimBackend<AppSecret, App>),
+        Sender(Sender),
     }
 }
 
@@ -183,6 +186,12 @@ fn commands(received: &Received) -> Vec<Vec<String>> {
 /// An IMAP backend of `addr` authenticating with PLAIN, its password
 /// printed by `pass` and kept in `memo`.
 fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
+    AppBackend::Imap(ImapPimBackend::new(config(addr, memo)))
+}
+
+/// How to reach `addr` with PLAIN, the password printed by `pass` and
+/// kept in `memo`.
+fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecret> {
     let passwd = AppSecret::Command(PimSecretMemoCommand {
         memo: memo.clone(),
         command: PimSecretCommand {
@@ -190,7 +199,7 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
         },
     });
 
-    AppBackend::Imap(ImapPimBackend::new(ImapPimConfig {
+    ImapPimConfig {
         transport: ImapSessionTransport::Tcp {
             host: addr.ip().to_string(),
             port: addr.port(),
@@ -201,7 +210,7 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
             authcid: String::from("alice"),
             passwd,
         }),
-    }))
+    }
 }
 
 fn message(n: usize) -> PimMailMessageAddParams {
@@ -415,7 +424,7 @@ async fn sender_submit(
 fn a_sent_copy_is_filed_through_pim_mail_send() {
     let (addr, received) = serve(Script::default());
     let memo = Arc::new(PimSecretMemo::default());
-    let mut store = backend(addr, &memo);
+    let store = backend(addr, &memo);
     let mut host = Host::new();
 
     assert_eq!(Sender.capabilities(), [MAIL_SUBMIT]);
@@ -429,7 +438,8 @@ fn a_sent_copy_is_filed_through_pim_mail_send() {
             flags: vec![String::from("\\Seen")],
         }),
     };
-    let sent = host.run(pim_mail_send(&mut Sender, &mut store, &params));
+    let mut backends = [AppBackend::Sender(Sender), store];
+    let sent = host.run(pim_mail_send(&mut backends, &params));
 
     let Ok(PimMailSendOutput::Filed(id)) = sent else {
         panic!("expected a filed copy, got {sent:?}");
@@ -440,6 +450,74 @@ fn a_sent_copy_is_filed_through_pim_mail_send() {
     assert_eq!(received[0].len(), 2);
     let append = format!(" APPEND Sent (\\Seen) {{{}}}", params.message.len());
     assert!(received[0][1].ends_with(&append), "{}", received[0][1]);
+}
+
+/// Opens an authenticated session on `host`, as the application does for
+/// its own commands, and returns its handle.
+fn open(host: &mut Host, addr: SocketAddr) -> Handle {
+    let transport = ImapSessionTransport::Tcp {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+    };
+    let sasl = Sasl::Plain(SaslPlainCreds {
+        authzid: None,
+        authcid: String::from("alice"),
+        passwd: String::from(PASSWORD).into(),
+    });
+    let open = imap_session_open(Io::<App>::new(), &transport, Some(sasl), Default::default());
+    let (handle, _) = host.run(open).unwrap();
+    handle
+}
+
+/// A backend lent the application's session adds on it, logging in no
+/// second time, and leaves it open when closed.
+#[test]
+fn a_lent_session_is_used_and_left_open() {
+    let (addr, received) = serve(Script::default());
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut host = Host::new();
+    let handle = open(&mut host, addr);
+    let mut backend = AppBackend::Imap(ImapPimBackend::with_session(config(addr, &memo), handle));
+
+    assert_eq!(host.add(&mut backend, 1).unwrap().id.as_deref(), Some("42"));
+    assert_eq!(host.add(&mut backend, 2).unwrap().id.as_deref(), Some("43"));
+    host.run(backend.close());
+
+    let expected = ["AUTHENTICATE", "APPEND", "APPEND"];
+    assert_eq!(commands(&received), [expected.map(String::from).to_vec()]);
+    assert_eq!(host.runs, 0);
+    assert_eq!(host.closed, 0);
+}
+
+/// A lent session failing is dropped without being closed, the
+/// application owning it, and the next addition opens the backend's own.
+#[test]
+fn a_lent_session_failing_is_dropped_not_closed() {
+    let script = Script {
+        drop_after_first: true,
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut host = Host::new();
+    let handle = open(&mut host, addr);
+    let mut backend = AppBackend::Imap(ImapPimBackend::with_session(config(addr, &memo), handle));
+
+    assert!(host.add(&mut backend, 1).is_ok());
+    assert!(matches!(
+        host.add(&mut backend, 2),
+        Err(PimError::Failed(_))
+    ));
+    assert_eq!(host.closed, 0);
+
+    assert_eq!(host.add(&mut backend, 3).unwrap().id.as_deref(), Some("43"));
+    host.run(backend.close());
+
+    let commands = commands(&received);
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[1], ["AUTHENTICATE", "APPEND", "LOGOUT"]);
+    assert_eq!(host.runs, 1);
+    assert_eq!(host.closed, 1);
 }
 
 /// An instance of the backend with its own host, since a session's

@@ -4,7 +4,7 @@
 //! [`ImapPimBackend`] holds its configuration, the session it keeps
 //! between additions and the token of the application's vocabulary, and
 //! resolves its credentials through an io-pim secret source when it opens
-//! a session.
+//! a session, or adds on a session the application opened and lends it.
 //!
 //! It runs [`imap_session_connect`], [`imap_session_start`],
 //! [`imap_message_append`], [`imap_noop`] and [`imap_logout`] over the
@@ -141,6 +141,9 @@ pub enum ImapPimSasl<S> {
 #[derive(Clone, Debug)]
 struct ImapPimSession {
     handle: Handle,
+    /// Whether the application opened the session and lent it: the
+    /// backend then neither checks it with `NOOP` nor ends it.
+    lent: bool,
 }
 
 impl<S, V: Vocab> ImapPimBackend<S, V> {
@@ -149,6 +152,23 @@ impl<S, V: Vocab> ImapPimBackend<S, V> {
         Self {
             config,
             session: None,
+            io: Io::new(),
+        }
+    }
+
+    /// A backend adding on `handle`, an authenticated session the
+    /// application opened on the same host, so a send and its copy need
+    /// no second login.
+    ///
+    /// The application keeps the session alive and ends it: the backend
+    /// checks it with no `NOOP` and its [`close`](io_pim::pim::Pim::close)
+    /// leaves it open. A lent session failing other than by a refusal is
+    /// dropped, not closed, and the next addition opens a session of the
+    /// backend's own from `config`.
+    pub fn with_session(config: ImapPimConfig<S>, handle: Handle) -> Self {
+        Self {
+            config,
+            session: Some(ImapPimSession { handle, lent: true }),
             io: Io::new(),
         }
     }
@@ -209,15 +229,18 @@ async fn imap_pim_message_add<S: PimSecret<V>, V: ImapPimVocab>(
             Err(PimError::refused(err))
         }
         Err(err) => {
-            let _ = io.close(session.handle).await;
+            if !session.lent {
+                let _ = io.close(session.handle).await;
+            }
+
             Err(PimError::failed(err))
         }
     }
 }
 
-/// Ends the session the backend keeps, if any.
+/// Ends the session the backend opened, if any; a lent one stays open.
 async fn imap_pim_close<S: PimSecret<V>, V: ImapPimVocab>(backend: &mut ImapPimBackend<S, V>) {
-    let Some(session) = backend.session.take() else {
+    let Some(session) = backend.session.take().filter(|session| !session.lent) else {
         return;
     };
 
@@ -227,7 +250,8 @@ async fn imap_pim_close<S: PimSecret<V>, V: ImapPimVocab>(backend: &mut ImapPimB
 }
 
 impl<S: PimSecret<V>, V: ImapPimVocab> ImapPimBackend<S, V> {
-    /// Takes the kept session if it still answers `NOOP`, else opens one.
+    /// Takes the lent session, or the kept one if it still answers
+    /// `NOOP`, else opens one.
     ///
     /// A kept session failing its `NOOP` is closed and reopened: nothing
     /// was handed over on it yet.
@@ -235,6 +259,10 @@ impl<S: PimSecret<V>, V: ImapPimVocab> ImapPimBackend<S, V> {
         let io = self.io;
 
         if let Some(session) = self.session.take() {
+            if session.lent {
+                return Ok(session);
+            }
+
             match imap_noop(io, session.handle).await {
                 Ok(_) => return Ok(session),
                 Err(_) => {
@@ -274,7 +302,10 @@ impl<S: PimSecret<V>, V: ImapPimVocab> ImapPimBackend<S, V> {
             return Err(PimError::failed(err));
         }
 
-        Ok(ImapPimSession { handle })
+        Ok(ImapPimSession {
+            handle,
+            lent: false,
+        })
     }
 }
 
@@ -378,7 +409,7 @@ impl<S, V> fmt::Debug for ImapPimBackend<S, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImapPimBackend")
             .field("transport", &self.config.transport)
-            .field("session", &self.session.is_some())
+            .field("session", &self.session)
             .finish_non_exhaustive()
     }
 }
