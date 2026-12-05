@@ -1,12 +1,12 @@
-#![cfg(any())]
 //! IMAP raw passthrough coroutine; writes one or more caller-tagged
 //! command lines byte-for-byte and returns the server's responses as the
 //! exact octets received, one entry per response.
 //!
-//! The input is sent to the server exactly as given: no tag is injected,
-//! no CRLF is trimmed or appended. Callers are therefore responsible for
-//! tagging every command and separating them with CRLF, which makes it
-//! possible to pipeline a whole batch in a single exchange, e.g.
+//! The input is sent to the server exactly as given: no tag is asked or
+//! injected, no CRLF is trimmed or appended. Callers are therefore
+//! responsible for tagging every command and separating them with CRLF,
+//! which makes it possible to pipeline a whole batch in a single
+//! exchange, e.g.
 //!
 //! ```text
 //! a1 SELECT INBOX\r\na2 SEARCH ALL\r\na3 FETCH 1 BODY[]\r\n
@@ -18,9 +18,10 @@
 //! tolerates the server answering pipelined commands out of order (RFC
 //! 3501 §5.5), which a "wait for the last tag" strategy would not.
 //!
-//! Each response is framed by the `Fragmentizer`, literals included, so a
-//! literal's content never starts a response of its own, and its octets
-//! are kept as sent, 8-bit and binary alike.
+//! Each response is framed in the host's read buffer, literals included,
+//! so a literal's content never starts a response of its own, and its
+//! octets are kept as sent, 8-bit and binary alike. The octets past the
+//! last completion stay unread, for the next exchange.
 //!
 //! # Example
 //!
@@ -28,63 +29,59 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::raw::ImapRaw,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::raw::imap_raw,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let command = b"a1 CAPABILITY\r\n".to_vec();
+//! let raw = imap_raw(Io::<Imap>::new(), Handle(0), command, Default::default());
+//! let coroutine = pin!(raw);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = ImapRaw::new(b"a1 CAPABILITY\r\n").unwrap();
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
-//!
-//! let responses = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(responses)) => break responses,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a raw exchange only asks reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! for response in responses {
+//! for response in output.unwrap() {
 //!     println!("{}", String::from_utf8_lossy(&response));
 //! }
 //! ```
 
-use core::{fmt, mem};
-
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
-use imap_codec::{
-    fragmentizer::{FragmentInfo, Fragmentizer},
-    imap_types::utils::escape_byte_string,
+use imap_codec::imap_types::{core::Tag, utils::escape_byte_string};
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
 };
-use log::trace;
+use log::{debug, trace};
 use thiserror::Error;
 
-use crate::coroutine::*;
-
-/// Upper bound on the size of a single parsed command.
-const MAX_COMMAND_SIZE: u32 = 50 * 1024 * 1024;
+use crate::{
+    coroutine::ImapIo,
+    send::{IMAP_MAX_MESSAGE_LEN, ImapMessageEnd},
+};
 
 /// Failure causes during the IMAP raw passthrough flow.
 #[derive(Clone, Debug, Error)]
@@ -107,223 +104,218 @@ pub enum ImapRawError {
     /// The stream reached EOF before every tagged completion line arrived.
     #[error("IMAP raw command failed: reached unexpected EOF on stream")]
     Eof,
-    /// The captured response ran past the given number of octets.
+    /// The captured responses ran past the given number of octets.
     #[error("IMAP raw command failed: response longer than {0} octets")]
     ResponseTooLong(usize),
-    /// A response ran past the `Fragmentizer` size limit, so its octets
-    /// were not all kept.
+    /// A response ran past
+    /// [`max_message_len`](ImapRawOptions::max_message_len) octets.
     #[error("IMAP raw command failed: a response is longer than the read limit")]
     MessageTooLong,
+    /// The host failed a network request.
+    ///
+    /// The stream is then mid-exchange: close it.
+    #[error("IMAP raw command failed: network request failed")]
+    Net(#[source] NetError),
 }
 
-/// Default [`ImapRaw::max_response_len`], in octets.
+impl From<NetError> for ImapRawError {
+    fn from(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
+}
+
+/// Default [`ImapRawOptions::max_response_len`], in octets.
 pub const DEFAULT_MAX_RESPONSE_LEN: usize = 1024 * 1024 * 1024;
 
-/// I/O-free IMAP raw passthrough coroutine.
-///
-/// Returns every response read, in the order received, each as its exact
-/// octets: its lines with their CRLF and its literals.
-pub struct ImapRaw {
-    /// Largest response captured, in octets.
+/// Options for [`imap_raw`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImapRawOptions {
+    /// Largest number of octets captured, all responses together;
+    /// [`DEFAULT_MAX_RESPONSE_LEN`] by default.
     pub max_response_len: usize,
-    command: Vec<u8>,
-    pending: BTreeSet<Vec<u8>>,
-    state: State,
-    wants_read: bool,
-    wants_write: Option<Vec<u8>>,
-    responses: Vec<Vec<u8>>,
-    len: usize,
+    /// Largest number of octets of one response, its literals included;
+    /// [`IMAP_MAX_MESSAGE_LEN`] by default.
+    pub max_message_len: usize,
 }
 
-impl ImapRaw {
-    /// Builds a raw passthrough over `command`, whose bytes are written to
-    /// the server verbatim.
-    ///
-    /// The input must contain one or more IMAP commands, each carrying its
-    /// own tag and terminated by CRLF; the tags are extracted up front so
-    /// the exchange knows exactly how many tagged completions to wait for.
-    /// Nothing is added to or stripped from the bytes sent on the wire.
-    ///
-    /// Returns an error when the input holds no tagged command, when a
-    /// command carries no valid tag, when a tag is reused, or when the last
-    /// command is not terminated.
-    pub fn new(command: impl AsRef<[u8]>) -> Result<Self, ImapRawError> {
-        let command = command.as_ref().to_vec();
-
-        // NOTE: parse the outgoing bytes with the same fragmentizer the
-        // read side uses, so tags are extracted correctly across literals
-        // and CRLF-separated command boundaries.
-        let mut probe = Fragmentizer::new(MAX_COMMAND_SIZE);
-        probe.enqueue_bytes(&command);
-
-        let mut pending = BTreeSet::new();
-
-        while probe.progress().is_some() {
-            if !probe.is_message_complete() {
-                continue;
-            }
-
-            let tag = probe.decode_tag().ok_or(ImapRawError::MissingTag)?;
-            let tag_bytes = tag.as_ref().as_bytes().to_vec();
-
-            if !pending.insert(tag_bytes) {
-                return Err(ImapRawError::DuplicateTag(String::from(tag.as_ref())));
-            }
-        }
-
-        // NOTE: once the input is drained, a non-empty current message is a
-        // trailing command that never reached its terminating CRLF.
-        if !probe.message_bytes().is_empty() {
-            return Err(ImapRawError::IncompleteCommand);
-        }
-
-        if pending.is_empty() {
-            return Err(ImapRawError::NoCommand);
-        }
-
-        // NOTE: never log the bytes, a raw LOGIN carries credentials.
-        trace!("build raw batch ({} command(s))", pending.len());
-
-        Ok(Self {
+impl Default for ImapRawOptions {
+    fn default() -> Self {
+        Self {
             max_response_len: DEFAULT_MAX_RESPONSE_LEN,
-            command,
-            pending,
-            state: State::Write,
-            wants_read: false,
-            wants_write: None,
-            responses: Vec::new(),
-            len: 0,
-        })
+            max_message_len: IMAP_MAX_MESSAGE_LEN,
+        }
     }
 }
 
-impl ImapCoroutine for ImapRaw {
-    type Yield = ImapYield;
-    type Return = Result<Vec<Vec<u8>>, ImapRawError>;
+/// Writes `command` verbatim and returns every response read until the
+/// completion of each of its commands, in the order received, as their
+/// exact octets: their lines with their CRLF and their literals.
+///
+/// The input must contain one or more IMAP commands, each carrying its
+/// own tag and terminated by CRLF; the tags are extracted up front, so
+/// the exchange knows exactly how many tagged completions to wait for.
+/// Nothing is added to or stripped from the bytes sent on the wire, and
+/// they are never logged: a raw LOGIN carries credentials.
+///
+/// Fails before writing anything when the input holds no tagged command,
+/// when a command carries no valid tag, when a tag is reused, or when the
+/// last command is not terminated. A tagged NO or BAD is a response like
+/// any other, returned rather than failing.
+pub async fn imap_raw<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    command: Vec<u8>,
+    opts: ImapRawOptions,
+) -> Result<Vec<Vec<u8>>, ImapRawError> {
+    let mut pending = raw_tags(&command)?;
+    trace!("build raw batch ({} command(s))", pending.len());
 
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
+    io.write_owned(handle, command).await?;
+
+    let mut end = ImapMessageEnd::default();
+    let mut traced = 0;
+    let mut responses = Vec::new();
+    let mut len: usize = 0;
+
+    let read = io.read_until(handle, |mut view| {
         loop {
-            if let Some(bytes) = self.wants_write.take() {
-                return ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes));
+            let data = view.data();
+
+            if let Some(fresh) = data.get(traced..).filter(|fresh| !fresh.is_empty()) {
+                trace!("read bytes: {}", escape_byte_string(fresh));
             }
 
-            if mem::take(&mut self.wants_read) {
-                return ImapCoroutineState::Yielded(ImapYield::WantsRead);
+            traced = data.len();
+
+            let Some(n) = end.find(data) else {
+                let long = data.len() > opts.max_message_len;
+                return long.then_some(Err(ImapRawError::MessageTooLong));
+            };
+
+            if n > opts.max_message_len {
+                return Some(Err(ImapRawError::MessageTooLong));
             }
 
-            match self.state {
-                State::Write => {
-                    let line = mem::take(&mut self.command);
-                    self.wants_write = Some(line);
-                    self.state = State::Read;
-                }
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        return ImapCoroutineState::Complete(Err(ImapRawError::Eof));
-                    }
-                    Some(data) => {
-                        trace!("read bytes: {}", escape_byte_string(data));
-                        fragmentizer.enqueue_bytes(data);
-                        self.state = State::Deserialize;
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Deserialize => match fragmentizer.progress() {
-                    Some(FragmentInfo::Line { .. }) => {
-                        if !fragmentizer.is_message_complete() {
-                            continue;
-                        }
+            if n > opts.max_response_len.saturating_sub(len) {
+                return Some(Err(ImapRawError::ResponseTooLong(opts.max_response_len)));
+            }
 
-                        if fragmentizer.is_max_message_size_exceeded() {
-                            let err = ImapRawError::MessageTooLong;
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
+            let response = &data[..n];
+            view.consume(n);
+            traced -= n;
+            len += n;
 
-                        let bytes = fragmentizer.message_bytes();
-                        trace!("captured response message: {}", escape_byte_string(bytes));
+            if let Some(tag) = tag_parse(response) {
+                pending.remove(tag.as_ref().as_bytes());
+            }
 
-                        let room = self.max_response_len.saturating_sub(self.len);
+            responses.push(response.to_vec());
 
-                        if bytes.len() > room {
-                            let err = ImapRawError::ResponseTooLong(self.max_response_len);
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-
-                        self.len += bytes.len();
-                        self.responses.push(bytes.to_vec());
-
-                        // NOTE: untagged responses decode to no tag and are
-                        // captured then ignored; a tagged completion clears
-                        // the matching command from the pending set.
-                        if let Some(tag) = fragmentizer.decode_tag() {
-                            self.pending.remove(tag.as_ref().as_bytes());
-                        }
-                    }
-                    Some(FragmentInfo::Literal { .. }) => {
-                        // NOTE: literal bytes belong to the current message;
-                        // they are captured wholesale once its final line
-                        // completes.
-                    }
-                    None if self.pending.is_empty() => {
-                        trace!("raw response complete ({} bytes)", self.len);
-                        let responses = mem::take(&mut self.responses);
-                        return ImapCoroutineState::Complete(Ok(responses));
-                    }
-                    None => {
-                        self.state = State::Read;
-                    }
-                },
+            if pending.is_empty() {
+                return Some(Ok(()));
             }
         }
-    }
+    });
+
+    read.await??;
+    debug!("raw response complete ({len} bytes)");
+
+    Ok(responses)
 }
 
-enum State {
-    Write,
-    Read,
-    Deserialize,
-}
+/// The tags of the commands of `command`, each framed as a response is,
+/// a line inside a literal never starting a command.
+fn raw_tags(command: &[u8]) -> Result<BTreeSet<Vec<u8>>, ImapRawError> {
+    let mut tags = BTreeSet::new();
+    let mut rest = command;
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Write => f.write_str("write raw command"),
-            Self::Read => f.write_str("read response"),
-            Self::Deserialize => f.write_str("deserialize response"),
+    while !rest.is_empty() {
+        let Some(n) = ImapMessageEnd::default().find(rest) else {
+            return Err(ImapRawError::IncompleteCommand);
+        };
+
+        let tag = tag_parse(&rest[..n]).ok_or(ImapRawError::MissingTag)?;
+
+        if !tags.insert(tag.as_ref().as_bytes().to_vec()) {
+            return Err(ImapRawError::DuplicateTag(String::from(tag.as_ref())));
         }
+
+        rest = &rest[n..];
     }
+
+    if tags.is_empty() {
+        return Err(ImapRawError::NoCommand);
+    }
+
+    Ok(tags)
+}
+
+/// The tag a message starts with: its bytes up to the first space of its
+/// first line, when they make a valid tag. Untagged (`*`) and
+/// continuation (`+`) lines have none.
+fn tag_parse(message: &[u8]) -> Option<Tag<'_>> {
+    let sp = message
+        .iter()
+        .position(|byte| matches!(byte, b' ' | b'\n'))
+        .filter(|sp| message[*sp] == b' ')?;
+
+    Tag::try_from(&message[..sp]).ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::rfc3501::raw::*;
+    use alloc::vec;
+
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, run, script},
+        },
+        rfc3501::raw::*,
+    };
+
+    fn raw_with(
+        command: &[u8],
+        opts: ImapRawOptions,
+        steps: &[Step<'_>],
+    ) -> Result<Vec<Vec<u8>>, ImapRawError> {
+        let raw = imap_raw(Io::<Imap>::new(), HANDLE, command.to_vec(), opts);
+        script(raw, steps)
+    }
+
+    fn raw(command: &[u8], steps: &[Step<'_>]) -> Result<Vec<Vec<u8>>, ImapRawError> {
+        raw_with(command, Default::default(), steps)
+    }
 
     #[test]
     fn command_is_written_verbatim() {
         let input = b"a1 CAPABILITY\r\n";
-        let mut raw = ImapRaw::new(input).unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
+        let steps = [Write(input), Read(b"a1 OK done\r\n")];
+        let run = run(
+            imap_raw(
+                Io::<Imap>::new(),
+                HANDLE,
+                input.to_vec(),
+                Default::default(),
+            ),
+            &steps,
+        );
 
-        let bytes = expect_wants_write(&mut raw, &mut frag, None);
-        assert_eq!(bytes, input);
+        run.output.unwrap();
+        assert_eq!(0, run.tags);
     }
 
     #[test]
     fn success_returns_full_raw_response() {
-        let mut raw = ImapRaw::new(b"a1 CAPABILITY\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
+        let input = b"a1 CAPABILITY\r\n";
         let reply = b"* CAPABILITY IMAP4REV1 IDLE\r\na1 OK CAPABILITY completed\r\n";
-        let out = expect_complete_ok(&mut raw, &mut frag, reply);
+        let out = raw(input, &[Write(input), Read(reply)]).unwrap();
+
         assert_eq!(
             out,
             [
@@ -333,90 +325,70 @@ mod tests {
         );
     }
 
+    /// The server answers the second command before the first.
     #[test]
     fn batch_waits_for_every_tag_out_of_order() {
         let input = b"a1 SELECT INBOX\r\na2 CAPABILITY\r\n";
-        let mut raw = ImapRaw::new(input).unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let bytes = expect_wants_write(&mut raw, &mut frag, None);
-        assert_eq!(bytes, input);
-
-        expect_wants_read(&mut raw, &mut frag);
-
-        // Server answers the second command before the first.
         let first = "* CAPABILITY IMAP4REV1\r\na2 OK CAPABILITY completed\r\n";
-        expect_wants_read_after(&mut raw, &mut frag, first.as_bytes());
-
         let second = "* 3 EXISTS\r\na1 OK [READ-WRITE] SELECT completed\r\n";
-        let out = expect_complete_ok(&mut raw, &mut frag, second.as_bytes());
+        let steps = [
+            Write(input),
+            Read(first.as_bytes()),
+            Read(second.as_bytes()),
+        ];
+        let out = raw(input, &steps).unwrap();
+
         assert_eq!(out.concat(), [first, second].concat().as_bytes());
         assert_eq!(out.len(), 4);
     }
 
     #[test]
     fn response_over_max_len_returns_too_long_error() {
-        let mut raw = ImapRaw::new(b"a1 NOOP\r\n").unwrap();
-        raw.max_response_len = 24;
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
+        let opts = ImapRawOptions {
+            max_response_len: 24,
+            ..Default::default()
+        };
+        let steps = [
+            Write(b"a1 NOOP\r\n"),
+            Read(b"* 1 EXISTS\r\n* 2 EXISTS\r\n"),
+            Read(b"* 3 EXISTS\r\n"),
+        ];
+        let err = raw_with(b"a1 NOOP\r\n", opts, &steps).unwrap_err();
 
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-        expect_wants_read_after(&mut raw, &mut frag, b"* 1 EXISTS\r\n* 2 EXISTS\r\n");
-
-        match raw.resume(&mut frag, Some(b"* 3 EXISTS\r\n")) {
-            ImapCoroutineState::Complete(Err(ImapRawError::ResponseTooLong(24))) => {}
-            state => panic!("expected ResponseTooLong, got {state:?}"),
-        }
+        assert!(matches!(err, ImapRawError::ResponseTooLong(24)), "{err:?}");
     }
 
     #[test]
     fn tagged_no_is_returned_as_payload_not_error() {
-        let mut raw = ImapRaw::new(b"a1 SELECT INBOX\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
         let reply = b"a1 NO mailbox does not exist\r\n";
-        let out = expect_complete_ok(&mut raw, &mut frag, reply);
+        let steps = [Write(b"a1 SELECT INBOX\r\n"), Read(reply)];
+        let out = raw(b"a1 SELECT INBOX\r\n", &steps).unwrap();
+
         assert_eq!(out, [reply.to_vec()]);
     }
 
     #[test]
     fn response_with_literal_is_captured_verbatim() {
-        let mut raw = ImapRaw::new(b"a1 FETCH 1 BODY[]\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
+        let input = b"a1 FETCH 1 BODY[]\r\n";
         let reply = b"* 1 FETCH (BODY[] {3}\r\nabc)\r\na1 OK FETCH completed\r\n";
-        let out = expect_complete_ok(&mut raw, &mut frag, reply);
+        let out = raw(input, &[Write(input), Read(reply)]).unwrap();
+
         assert_eq!(out.concat(), reply);
         assert_eq!(out[0], b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n");
     }
 
     #[test]
     fn response_with_8bit_literal_is_returned_exactly() {
-        let mut raw = ImapRaw::new(b"a1 FETCH 1 BODY[]\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
+        let input = b"a1 FETCH 1 BODY[]\r\n";
         let reply = b"* 1 FETCH (BODY[] {4}\r\nab\xe9c)\r\na1 OK done\r\n";
-        let out = expect_complete_ok(&mut raw, &mut frag, reply);
+        let out = raw(input, &[Write(input), Read(reply)]).unwrap();
+
         assert_eq!(out.concat(), reply);
     }
 
     #[test]
     fn literal_line_spelling_a_completion_stays_in_its_response() {
-        let mut raw = ImapRaw::new(b"A1 FETCH 1 BODY[]\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
+        let input = b"A1 FETCH 1 BODY[]\r\n";
 
         let mut literal = [0xe9; 7].to_vec();
         literal.extend_from_slice(b"\r\nA1 NO forged");
@@ -428,120 +400,98 @@ mod tests {
         let mut reply = fetch.clone();
         reply.extend_from_slice(b"A1 OK done\r\n");
 
-        let out = expect_complete_ok(&mut raw, &mut frag, &reply);
+        let out = raw(input, &[Write(input), Read(&reply)]).unwrap();
         assert_eq!(out, [fetch, b"A1 OK done\r\n".to_vec()]);
     }
 
     #[test]
     fn message_over_fragmentizer_limit_returns_error() {
-        let mut raw = ImapRaw::new(b"a1 FETCH 1 BODY[]\r\n").unwrap();
-        let mut frag = Fragmentizer::new(32);
-
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
+        let opts = ImapRawOptions {
+            max_message_len: 32,
+            ..Default::default()
+        };
+        let input = b"a1 FETCH 1 BODY[]\r\n";
         let reply = b"* 1 FETCH (BODY[] {40}\r\n0123456789012345678901234567890123456789)\r\na1 OK done\r\n";
-        let err = expect_complete_err(&mut raw, &mut frag, reply);
+        let err = raw_with(input, opts, &[Write(input), Read(reply)]).unwrap_err();
+
         assert!(matches!(err, ImapRawError::MessageTooLong), "{err:?}");
     }
 
+    /// The command itself spans a synchronizing literal; its single tag
+    /// must still be extracted so exactly one completion is awaited.
     #[test]
     fn command_with_literal_is_parsed_for_its_tag() {
-        // The command itself spans a synchronizing literal; its single tag
-        // must still be extracted so exactly one completion is awaited.
-        let input = b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n";
-        let raw = ImapRaw::new(input).unwrap();
-        assert_eq!(raw.pending.len(), 1);
-        assert!(raw.pending.contains(b"a1".as_slice()));
+        let tags = raw_tags(b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n").unwrap();
+
+        assert_eq!(tags.len(), 1);
+        assert!(tags.contains(b"a1".as_slice()));
     }
 
     #[test]
     fn missing_tag_is_rejected() {
-        let err = expect_new_err(b"CAPABILITY\r\n");
+        let err = raw(b"CAPABILITY\r\n", &[]).unwrap_err();
         assert!(matches!(err, ImapRawError::MissingTag));
     }
 
     #[test]
     fn duplicate_tag_is_rejected() {
-        let err = expect_new_err(b"a1 NOOP\r\na1 NOOP\r\n");
+        let err = raw(b"a1 NOOP\r\na1 NOOP\r\n", &[]).unwrap_err();
         assert!(matches!(err, ImapRawError::DuplicateTag(tag) if tag == "a1"));
     }
 
     #[test]
     fn unterminated_command_is_rejected() {
-        let err = expect_new_err(b"a1 CAPABILITY");
+        let err = raw(b"a1 CAPABILITY", &[]).unwrap_err();
         assert!(matches!(err, ImapRawError::IncompleteCommand));
     }
 
     #[test]
     fn empty_input_is_rejected() {
-        let err = expect_new_err(b"");
+        let err = raw(b"", &[]).unwrap_err();
         assert!(matches!(err, ImapRawError::NoCommand));
-    }
-
-    fn expect_new_err(command: &[u8]) -> ImapRawError {
-        match ImapRaw::new(command) {
-            Ok(_) => panic!("expected ImapRaw::new to fail"),
-            Err(err) => err,
-        }
     }
 
     #[test]
     fn eof_before_tagged_returns_error() {
-        let mut raw = ImapRaw::new(b"a1 CAPABILITY\r\n").unwrap();
-        let mut frag = Fragmentizer::new(MAX_COMMAND_SIZE);
+        let input = b"a1 CAPABILITY\r\n";
+        let err = raw(input, &[Write(input), Read(b"")]).unwrap_err();
 
-        let _ = expect_wants_write(&mut raw, &mut frag, None);
-        expect_wants_read(&mut raw, &mut frag);
-
-        let err = expect_complete_err(&mut raw, &mut frag, b"");
         assert!(matches!(err, ImapRawError::Eof));
     }
 
-    fn expect_wants_write(
-        cor: &mut ImapRaw,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
+    /// The exchange ends on the last completion: the bytes past it stay
+    /// unread, for the next exchange.
+    #[test]
+    fn bytes_past_last_completion_stay_unread() {
+        let input = b"a1 NOOP\r\n";
+        let steps = [Write(input), Read(b"a1 OK done\r\n* 4 EXISTS\r\n")];
+        let run = run(
+            imap_raw(
+                Io::<Imap>::new(),
+                HANDLE,
+                input.to_vec(),
+                Default::default(),
+            ),
+            &steps,
+        );
+
+        assert_eq!(run.output.unwrap(), vec![b"a1 OK done\r\n".to_vec()]);
+        assert_eq!(b"* 4 EXISTS\r\n", run.unread.as_slice());
     }
 
-    fn expect_wants_read(cor: &mut ImapRaw, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
+    /// A response split across reads, inside its literal, is returned
+    /// whole.
+    #[test]
+    fn response_split_across_reads_is_whole() {
+        let input = b"a1 FETCH 1 BODY[]\r\n";
+        let steps = [
+            Write(input),
+            Read(b"* 1 FETCH (BODY[] {6}\r\nab\r"),
+            Read(b"\ncd)\r\na1 OK done\r\n"),
+        ];
+        let out = raw(input, &steps).unwrap();
 
-    fn expect_wants_read_after(cor: &mut ImapRaw, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapRaw,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Vec<Vec<u8>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapRaw,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapRawError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        assert_eq!(out[0], b"* 1 FETCH (BODY[] {6}\r\nab\r\ncd)\r\n");
+        assert_eq!(out.len(), 2);
     }
 }
