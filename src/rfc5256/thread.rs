@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP THREAD coroutine returning the server-built thread tree.
 //!
 //! # Example

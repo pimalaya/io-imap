@@ -3,73 +3,82 @@
 //!
 //! # Example
 //!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering tags, reads and writes. The std client
+//! ([`ImapClientStd`]) is such a host, over pimalaya-stream.
+//!
+//! [`Imap`]: crate::coroutine::Imap
+//! [`ImapClientStd`]: crate::client::ImapClientStd
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::select::{ImapMailboxSelect, ImapMailboxSelectOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::select::{ImapMailboxSelectOptions, imap_mailbox_select},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMailboxSelectOptions::default();
-//! let mut coroutine = ImapMailboxSelect::new(mailbox, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let coroutine = pin!(imap_mailbox_select(Io::<Imap>::new(), Handle(0), mailbox, opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let data = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("SELECT only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{data:?}");
+//! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::{fmt, num::NonZeroU32, ops::RangeInclusive};
+use core::{num::NonZeroU32, ops::RangeInclusive};
 
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::{CommandBody, SelectParameter},
-        core::Vec1,
-        fetch::MessageDataItem,
-        flag::{Flag, FlagPerm},
-        mailbox::Mailbox,
-        response::{Code, Data, StatusBody, StatusKind, Tagged},
-        sequence::{Sequence, SequenceSet},
-    },
+use imap_codec::imap_types::{
+    command::{CommandBody, SelectParameter},
+    core::Vec1,
+    fetch::MessageDataItem,
+    flag::{Flag, FlagPerm},
+    mailbox::Mailbox,
+    response::{Code, Data, StatusBody, StatusKind},
+    sequence::{Sequence, SequenceSet},
 };
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::mailbox::encode_inplace, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::mailbox::encode_inplace,
+    send::{
+        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
+        imap_send,
+    },
+};
 
 /// Failure causes during the IMAP SELECT flow.
 #[derive(Clone, Debug, Error)]
@@ -90,6 +99,8 @@ pub enum ImapMailboxSelectError {
     #[error("IMAP SELECT failed: {0}")]
     Send(#[from] ImapSendError),
 }
+
+imap_command_error!(ImapMailboxSelectError);
 
 /// Decoded SELECT (or EXAMINE) response.
 ///
@@ -137,6 +148,54 @@ impl ImapMailboxSelectData {
             _ => {}
         }
     }
+
+    /// Reads the mailbox off the exchange of a SELECT or an EXAMINE that
+    /// completed with `completion`, taking its data and untagged
+    /// statuses.
+    pub(crate) fn from_exchange(out: &mut ImapSendOutput, completion: Option<&Code<'_>>) -> Self {
+        let mut mailbox = Self::default();
+
+        for data in out.data.drain(..) {
+            match data {
+                Data::Flags(flags) => mailbox.flags = Some(flags),
+                Data::Exists(count) => mailbox.exists = Some(count),
+                Data::Recent(count) => mailbox.recent = Some(count),
+                Data::Fetch { seq, items } => {
+                    mailbox.changed.push(ImapMailboxSelectFetch { seq, items });
+                }
+                Data::Vanished {
+                    earlier,
+                    known_uids,
+                } if earlier => {
+                    mailbox.vanished_earlier.extend(uid_ranges(&known_uids));
+                }
+                _ => {}
+            }
+        }
+
+        mailbox.read_access_code(completion);
+
+        for StatusBody { kind, code, .. } in &out.untagged {
+            if let StatusKind::Ok = kind {
+                mailbox.read_access_code(code.as_ref());
+
+                match code {
+                    Some(Code::Unseen(seq)) => mailbox.unseen = Some(*seq),
+                    Some(Code::PermanentFlags(flags)) => {
+                        mailbox.permanent_flags = Some(flags.clone())
+                    }
+                    Some(Code::UidNext(uid)) => mailbox.uid_next = Some(*uid),
+                    Some(Code::UidValidity(uid)) => mailbox.uid_validity = Some(*uid),
+                    Some(Code::HighestModSeq(modseq)) => {
+                        mailbox.highest_mod_seq = Some(modseq.get());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        mailbox
+    }
 }
 
 /// Implicit FETCH returned during a QRESYNC SELECT.
@@ -148,133 +207,35 @@ pub struct ImapMailboxSelectFetch {
     pub items: Vec1<MessageDataItem<'static>>,
 }
 
-/// Options for [`ImapMailboxSelect::new`].
+/// Options for [`imap_mailbox_select`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMailboxSelectOptions {
     /// SELECT/EXAMINE parameters (RFC 4466), e.g. CONDSTORE/QRESYNC.
     pub parameters: Vec<SelectParameter>,
 }
 
-/// I/O-free IMAP SELECT coroutine.
-pub struct ImapMailboxSelect {
-    state: State,
-}
+/// Opens `mailbox` read-write with `SELECT`; `opts.parameters` opts into
+/// CONDSTORE/QRESYNC extras.
+pub async fn imap_mailbox_select<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    mut mailbox: Mailbox<'_>,
+    opts: ImapMailboxSelectOptions,
+) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxSelectError> {
+    encode_inplace(&mut mailbox);
 
-impl ImapMailboxSelect {
-    /// Builds a SELECT coroutine opening `mailbox` read-write;
-    /// `opts.parameters` opts into CONDSTORE/QRESYNC extras.
-    pub fn new(mut mailbox: Mailbox<'static>, opts: ImapMailboxSelectOptions) -> Self {
-        encode_inplace(&mut mailbox);
+    let body = CommandBody::Select {
+        mailbox,
+        parameters: opts.parameters,
+    };
 
-        let body = CommandBody::Select {
-            mailbox,
-            parameters: opts.parameters,
-        };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let mut out = imap_send(io, handle, body).await?;
+    let completion = out.completed::<ImapMailboxSelectError>()?.code.clone();
+    let mailbox = ImapMailboxSelectData::from_exchange(&mut out, completion.as_ref());
 
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMailboxSelect {
-    type Yield = ImapYield;
-    type Return = Result<ImapOutput<ImapMailboxSelectData>, ImapMailboxSelectError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-                let alerts = out.alerts();
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxSelectError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxSelectError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut output = ImapMailboxSelectData::default();
-
-                for data in out.data {
-                    match data {
-                        Data::Flags(flags) => output.flags = Some(flags),
-                        Data::Exists(count) => output.exists = Some(count),
-                        Data::Recent(count) => output.recent = Some(count),
-                        Data::Fetch { seq, items } => {
-                            output.changed.push(ImapMailboxSelectFetch { seq, items });
-                        }
-                        Data::Vanished {
-                            earlier,
-                            known_uids,
-                        } if earlier => {
-                            output.vanished_earlier.extend(uid_ranges(&known_uids));
-                        }
-                        _ => {}
-                    }
-                }
-
-                output.read_access_code(body.code.as_ref());
-
-                for StatusBody { kind, code, .. } in out.untagged {
-                    if let StatusKind::Ok = kind {
-                        output.read_access_code(code.as_ref());
-
-                        match code {
-                            Some(Code::Unseen(seq)) => output.unseen = Some(seq),
-                            Some(Code::PermanentFlags(flags)) => {
-                                output.permanent_flags = Some(flags)
-                            }
-                            Some(Code::UidNext(uid)) => output.uid_next = Some(uid),
-                            Some(Code::UidValidity(uid)) => output.uid_validity = Some(uid),
-                            Some(Code::HighestModSeq(modseq)) => {
-                                output.highest_mod_seq = Some(modseq.get());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(ImapOutput {
-                        data: output,
-                        alerts,
-                        skipped: out.skipped,
-                        partial: out.partial,
-                    })),
-                    StatusKind::No => {
-                        let err = ImapMailboxSelectError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxSelectError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send select"),
-        }
-    }
+    Ok(out.output(mailbox))
 }
 
 /// Reads a `VANISHED (EARLIER)` uid-set as inclusive ranges, never
@@ -300,37 +261,38 @@ pub(crate) fn uid_ranges(
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use alloc::vec::Vec;
 
-    use alloc::{borrow::ToOwned, format, vec::Vec};
+    use io_free::io::Io;
 
-    use crate::rfc3501::select::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::select::*,
+    };
+
+    fn select(
+        steps: &[Step<'_>],
+    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxSelectError> {
+        let opts = ImapMailboxSelectOptions::default();
+        let select = imap_mailbox_select(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
+        script(select, steps)
+    }
 
     #[test]
     fn success_collects_response() {
-        let mut select = ImapMailboxSelect::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxSelectOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* FLAGS (\\Seen)\r\n\
+            * 42 EXISTS\r\n\
+            * 7 RECENT\r\n\
+            * OK [UIDVALIDITY 1700] uid validity\r\n\
+            * OK [NOMODSEQ] no modification sequences\r\n\
+            A1 OK [READ-WRITE] SELECT completed\r\n";
+        let data = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)])
+            .unwrap()
+            .data;
 
-        expect_wants_tag(&mut select, &mut frag);
-        let bytes = expect_wants_write(&mut select, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("SELECT INBOX"));
-
-        expect_wants_read(&mut select, &mut frag);
-
-        let reply = format!(
-            "* FLAGS (\\Seen)\r\n\
-             * 42 EXISTS\r\n\
-             * 7 RECENT\r\n\
-             * OK [UIDVALIDITY 1700] uid validity\r\n\
-             * OK [NOMODSEQ] no modification sequences\r\n\
-             {tag} OK [READ-WRITE] SELECT completed\r\n",
-        );
-        let data = expect_complete_ok(&mut select, &mut frag, reply.as_bytes()).data;
         assert_eq!(Some(42), data.exists);
         assert_eq!(Some(7), data.recent);
         assert_eq!(1700, data.uid_validity.expect("uid validity").get());
@@ -338,23 +300,15 @@ mod tests {
         assert!(data.no_mod_seq);
     }
 
+    /// Expanded, the first range would be four billion UIDs.
     #[test]
     fn vanished_earlier_keeps_ranges() {
-        let mut select = ImapMailboxSelect::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxSelectOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut select, &mut frag);
-        let _ = expect_wants_write(&mut select, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut select, &mut frag);
-
-        // NOTE: expanded, the first range would be four billion UIDs.
         let reply = b"* VANISHED (EARLIER) 1:4294967295\r\n\
-                      * VANISHED (EARLIER) 9:3,12\r\n\
-                      A1 OK [READ-WRITE] SELECT completed\r\n";
-        let data = expect_complete_ok(&mut select, &mut frag, reply).data;
+            * VANISHED (EARLIER) 9:3,12\r\n\
+            A1 OK [READ-WRITE] SELECT completed\r\n";
+        let data = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)])
+            .unwrap()
+            .data;
 
         let uid = |n| NonZeroU32::new(n).expect("non-zero");
         let expected = Vec::from([uid(1)..=NonZeroU32::MAX, uid(3)..=uid(9), uid(12)..=uid(12)]);
@@ -363,20 +317,9 @@ mod tests {
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut select = ImapMailboxSelect::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxSelectOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO mailbox does not exist\r\n";
+        let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut select, &mut frag);
-        let bytes = expect_wants_write(&mut select, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut select, &mut frag);
-
-        let reply = format!("{tag} NO mailbox does not exist\r\n");
-        let err = expect_complete_err(&mut select, &mut frag, reply.as_bytes());
         let ImapMailboxSelectError::No(text) = err else {
             panic!("expected ImapMailboxSelectError::No, got {err:?}");
         };
@@ -385,73 +328,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut select = ImapMailboxSelect::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxSelectOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut select, &mut frag);
-        let _ = expect_wants_write(&mut select, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut select, &mut frag);
-
-        let err = expect_complete_err(&mut select, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxSelectError::Bye(text) = err else {
             panic!("expected ImapMailboxSelectError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxSelect, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxSelect,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxSelect, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMailboxSelect,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapOutput<ImapMailboxSelectData> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxSelect,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxSelectError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

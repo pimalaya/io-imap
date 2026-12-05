@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP LSUB coroutine returning subscribed mailbox rows.
 //!
 //! # Example

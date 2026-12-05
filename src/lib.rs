@@ -38,69 +38,63 @@
 //! spanning several RFC modules lives at the crate root: [`send`],
 //! [`session`], [`watch`], [`client`] and [`coroutine`].
 //!
-//! Public types follow the Imap-Target-Verb naming scheme
-//! (`ImapMailboxCreate`, `ImapMessageFetchStream`) with Options, Error,
-//! Yield and Event companions; every coroutine keeps a private State
-//! enum, of one variant when it sends a single command.
+//! Public functions follow the Imap-Target-Verb naming scheme in snake
+//! case (`imap_mailbox_create`, `imap_message_fetch_stream`), their
+//! types in camel case with Options, Error and Output companions
+//! (`ImapMailboxCreateError`).
 //!
 //! ## The coroutine contract
 //!
-//! Every coroutine implements [`coroutine::ImapCoroutine`]. Unlike the
-//! sibling io-* crates, resume takes two arguments besides self: a
-//! borrowed `Fragmentizer` (the connection-wide parser buffer, shared
-//! across every coroutine run on that connection so partial reads
-//! survive between commands) and the optional input bytes. It returns
-//! [`coroutine::ImapCoroutineState`]: either a yield or the terminal
-//! result. The [`imap_try!`] macro is the coroutine equivalent of `?`.
+//! The crate runs on [io-free](io_free): every client coroutine is an
+//! `async fn` taking an [`Io`](io_free::io::Io) token and the
+//! [`Handle`](io_free::net::Handle) of the stream it runs on, and asking
+//! its host requests instead of performing I/O: network reads and writes,
+//! and [`coroutine::ImapTagNext`], the tag of each command. The
+//! [`coroutine::ImapIo`] and [`coroutine::ImapSessionIo`] bounds name what
+//! they ask, so they run over the [`coroutine::Imap`] vocabulary or over
+//! any application vocabulary holding those requests: one host answers
+//! IMAP and the application's other protocols in one match.
 //!
-//! The standard yield is [`coroutine::ImapYield`]: WantsTag (the caller
-//! feeds back the tag of the next command), WantsRead (the caller reads
-//! more bytes and feeds them back, `Some(&[])` on EOF) or WantsWrite
-//! (the caller writes the given bytes). Coroutines never generate tags,
-//! which keeps the core free of randomness and std; only raw commands
-//! carry the tags their caller wrote. Coroutines that
-//! need richer signals declare their own yield enum: the IDLE and
-//! mailbox-watch coroutines add an Event variant, and the streaming
-//! APPEND and FETCH coroutines add WantsStream / BodyChunk variants so
-//! message bodies move straight between socket and caller storage
-//! without landing in memory whole.
+//! Coroutines never generate tags, which keeps the core free of
+//! randomness and std; only raw commands carry the tags their caller
+//! wrote. The bytes a host reads stay in its read buffer, lent to the
+//! coroutines: an exchange consumes the responses of its own command, and
+//! the bytes past them reach the next one on the stream.
 //!
-//! ## The send primitive
+//! ## The command exchange
 //!
-//! Every command-shaped coroutine delegates to one shared primitive:
-//! [`send::ImapSend`]. [`send::ImapSend::command`] first asks for the
-//! tag, then serialises the command through imap-codec (handling
-//! synchronising literals by pausing until the server continuation,
-//! and yielding each literal as a write of its own, uncopied), then
-//! collects the response: data and untagged status lines
-//! accumulate, the tagged completion of its own command, a bye or a
-//! continuation request terminates, and undecodable untagged lines and
-//! the tagged completions of other commands are skipped. A FETCH line
-//! that does not decode is split into its items by a scanner of its own,
-//! each decoded alone: the items that decode join the data, and the
-//! others are named in a [`send::ImapFetchPartial`]. What
-//! accumulates is bounded by [`send::ImapSendBudget`], tight for the
-//! commands sent before authentication. Its terminal
-//! value is [`send::ImapSendOutput`]; failures surface as
-//! [`send::ImapSendError`]. A command returning data hands it back in
-//! a [`send::ImapOutput`], beside the alerts, the skipped lines and the
-//! FETCH lines recovered in part of its response. Messages without a tag of their own (SASL
-//! continuations, IDLE DONE) go through [`send::ImapSend::new`] with
-//! the tag of the command they continue, and the receive-only
-//! [`send::ImapSend::receive`] parses the response of a request whose
-//! bytes were written out of band (used by the streamed APPEND).
+//! Every command goes through one exchange, [`send::imap_send`]: it asks
+//! the tag, serialises the command through imap-codec (a synchronising
+//! literal waiting for the server's continuation request, each literal
+//! written as a request of its own, uncopied), then collects the
+//! response: data and untagged status lines accumulate, the tagged
+//! completion of its own command, a BYE or a continuation request ends
+//! it, and undecodable untagged lines and the tagged completions of other
+//! commands are skipped. A FETCH line that does not decode is split into
+//! its items by a scanner of its own, each decoded alone: the items that
+//! decode join the data, and the others are named in a
+//! [`send::ImapFetchPartial`]. What accumulates is bounded by
+//! [`send::ImapSendBudget`], tight for the commands sent before
+//! authentication. It returns [`send::ImapSendOutput`], or fails with
+//! [`send::ImapSendError`]. A command returning data hands it back in a
+//! [`send::ImapCommandOutput`], beside the alerts, the skipped lines and
+//! the FETCH lines recovered in part of its response. Messages without a
+//! tag of their own (SASL continuations, IDLE DONE) go through
+//! [`send::imap_send_message`] with the tag of the command they continue,
+//! and [`send::imap_receive`] reads the response of a command whose bytes
+//! were written apart (the streamed APPEND).
 //!
 //! ## Authentication
 //!
 //! Each SASL mechanism is its own coroutine supporting both the non-IR
-//! and SASL-IR (RFC 4959) flows. Every auth and login coroutine offers
-//! an optional auto_id chaining an RFC 2971 ID round-trip right after
-//! authentication, required by providers such as mail.qq.com and
-//! Fastmail. Secrets ride in imap-types `Secret` wrappers, whose
-//! `Debug` redacts in release builds only, so this crate formats none:
-//! it logs the commands carrying credentials by name, and the `Debug`
-//! of [`coroutine::ImapYield`] prints the length of a write, not its
-//! bytes. A caller logging the bytes it writes logs the credentials.
+//! and SASL-IR (RFC 4959) flows, over one AUTHENTICATE exchange shared by
+//! all. Every auth and login coroutine offers an optional auto_id
+//! chaining an RFC 2971 ID round-trip right after authentication,
+//! required by providers such as mail.qq.com and Fastmail. Secrets ride
+//! in imap-types `Secret` wrappers, whose `Debug` redacts in release
+//! builds only, so this crate formats none: it logs the commands carrying
+//! credentials by name, and the requests of its vocabulary have no
+//! `Debug`. A host logging the bytes it writes logs the credentials.
 //!
 //! Which flow to use is decided by [`session`], not by any client: it
 //! follows the advertised `SASL-IR` capability unless
@@ -109,14 +103,16 @@
 //!
 //! ## Opening a session
 //!
-//! [`session`] provides `ImapSessionOpen`, the composite coroutine
-//! covering everything between an address and an authenticated session:
-//! transport selection, the optional STARTTLS upgrade, the greeting,
-//! PREAUTH detection, the SASL-IR policy and the SASL exchange. It
-//! yields transport requests (connect this socket, upgrade that one)
-//! alongside the usual tag, read and write requests, so a caller on any runtime
-//! answers them with its own sockets and inherits the ordering and the
-//! provider quirks. The `connect` of the std client is a pump over it.
+//! [`session::imap_session_open`] covers everything between an address
+//! and an authenticated session: the connection, the optional STARTTLS
+//! upgrade, the greeting, PREAUTH detection, the SASL-IR policy and the
+//! SASL exchange. It asks transport requests (connect this socket,
+//! upgrade that one) alongside the usual tag, read and write requests, so
+//! a host on any runtime answers them with its own sockets and inherits
+//! the ordering and the provider quirks. It runs
+//! [`session::imap_session_connect`], then [`session::imap_session_start`]
+//! on the handle the connection gave, for a host that closes that handle
+//! when the start fails.
 //!
 //! ## Watching a mailbox
 //!

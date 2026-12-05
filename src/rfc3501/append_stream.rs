@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP APPEND coroutine streaming the message body and returning the EXISTS
 //! count and APPENDUID pair.
 //!

@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP UNSELECT coroutine: like CLOSE but without expunging \Deleted.
 //!
 //! # Example

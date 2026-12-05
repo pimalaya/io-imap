@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP LOGOUT coroutine terminating the session.
 //!
 //! # Example

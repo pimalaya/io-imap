@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP ENABLE coroutine returning the server's ENABLED list.
 //!
 //! # Example

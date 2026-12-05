@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP STATUS coroutine returning the requested status items.
 //!
 //! # Example

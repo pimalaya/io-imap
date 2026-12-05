@@ -1,5 +1,5 @@
-//! IMAP server greeting reader; optionally forces a CAPABILITY round-trip
-//! if the greeting carries none.
+//! IMAP server greeting reader; optionally forces a CAPABILITY
+//! round-trip if the greeting carries none.
 //!
 //! # Example
 //!
@@ -7,67 +7,75 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::greeting::{ImapGreetingGet, ImapGreetingGetOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let opts = ImapGreetingGetOptions {
 //!     ensure_capabilities: true,
 //! };
-//! let mut coroutine = ImapGreetingGet::new(opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let coroutine = pin!(imap_greeting_get(Io::<Imap>::new(), Handle(0), opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let greeting = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(greeting)) => break greeting,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("the greeting only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{greeting:?}");
+//! println!("{:?}", output.unwrap().capability);
 //! ```
 
-use core::{fmt, mem};
-
-use alloc::{boxed::Box, string::String, string::ToString, vec::Vec};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use imap_codec::{
     GreetingCodec,
-    fragmentizer::{DecodeMessageError, FragmentInfo, Fragmentizer},
+    decode::Decoder,
     imap_types::{
         IntoStatic,
-        response::{Capability, Code, GreetingKind},
+        response::{Capability, Code, Greeting, GreetingKind},
         secret::Secret,
         utils::escape_byte_string,
     },
 };
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::capability::*, send::error_bytes};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::capability::{ImapCapabilityGetError, imap_capability_get},
+    send::{ImapSendBudget, error_bytes, literal_len},
+};
 
 /// Failure causes while reading the IMAP greeting.
 #[derive(Clone, Debug, Error)]
@@ -81,17 +89,16 @@ pub enum ImapGreetingGetError {
     /// The greeting line could not be decoded; carries its first octets.
     #[error("IMAP greeting failed: decode error")]
     DecodingFailure(Secret<Box<[u8]>>),
-    /// The `Fragmentizer` poisoned the message after a framing error;
-    /// carries its first octets.
-    #[error("IMAP greeting failed: parse error: message is poisoned")]
-    MessageIsPoisoned(Secret<Box<[u8]>>),
-    /// The greeting exceeded the `Fragmentizer` size limit; carries its
-    /// first octets.
+    /// The greeting line grew past the response bound of the commands
+    /// sent before authentication; carries its first octets.
     #[error("IMAP greeting failed: parse error: message is too long")]
     MessageTooLong(Secret<Box<[u8]>>),
     /// The follow-up CAPABILITY round-trip failed.
     #[error(transparent)]
     Capability(#[from] ImapCapabilityGetError),
+    /// The host failed the read.
+    #[error("IMAP greeting failed: network request failed")]
+    Net(#[from] NetError),
 }
 
 /// Decoded greeting outcome.
@@ -105,215 +112,154 @@ pub struct ImapGreetingOk {
     pub pre_authenticated: bool,
 }
 
-/// Options for [`ImapGreetingGet::new`].
+/// Options for [`imap_greeting_get`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapGreetingGetOptions {
     /// Fetch capabilities explicitly when the greeting carries none.
     pub ensure_capabilities: bool,
 }
 
-/// I/O-free IMAP greeting-read coroutine.
-pub struct ImapGreetingGet {
-    codec: GreetingCodec,
-    state: State,
-    wants_read: bool,
-    observed: Vec<Capability<'static>>,
-    pre_authenticated: bool,
+/// Reads the server greeting; depending on `opts`, follows up with
+/// CAPABILITY when the greeting has none.
+///
+/// The greeting is one line, read within the response bound of the
+/// commands sent before authentication. It never carries a literal, and
+/// may come in plaintext from anyone on the path: a line announcing one
+/// fails at once rather than waiting for its octets.
+pub async fn imap_greeting_get<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
     opts: ImapGreetingGetOptions,
-}
+) -> Result<ImapGreetingOk, ImapGreetingGetError> {
+    let greeting = greeting_read(io, handle).await?;
 
-impl ImapGreetingGet {
-    /// Builds a coroutine reading the server greeting; depending on
-    /// `opts`, it follows up with CAPABILITY when the greeting has none.
-    pub fn new(opts: ImapGreetingGetOptions) -> Self {
-        Self {
-            codec: GreetingCodec::new(),
-            state: State::Read,
-            wants_read: false,
-            observed: Vec::new(),
-            pre_authenticated: false,
-            opts,
-        }
+    if greeting.kind == GreetingKind::Bye {
+        return Err(ImapGreetingGetError::Bye(greeting.text.to_string()));
     }
+
+    let pre_authenticated = greeting.kind == GreetingKind::PreAuth;
+
+    let mut capability = match greeting.code {
+        Some(Code::Capability(capability)) => capability.into_iter().collect(),
+        _ => Vec::new(),
+    };
+
+    if opts.ensure_capabilities && capability.is_empty() {
+        debug!("fetch capabilities");
+        capability = imap_capability_get(io, handle).await?;
+    }
+
+    Ok(ImapGreetingOk {
+        capability,
+        pre_authenticated,
+    })
 }
 
-impl ImapCoroutine for ImapGreetingGet {
-    type Yield = ImapYield;
-    type Return = Result<ImapGreetingOk, ImapGreetingGetError>;
+/// Reads and decodes the greeting line, consuming no byte past it.
+async fn greeting_read<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<Greeting<'static>, ImapGreetingGetError> {
+    let max = ImapSendBudget::PRE_AUTH.message;
+    let mut searched = 0;
 
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if mem::take(&mut self.wants_read) {
-                return ImapCoroutineState::Yielded(ImapYield::WantsRead);
+    let read = io.read_until(handle, |mut view| {
+        let data = view.data();
+        let fresh = data.get(searched..).unwrap_or_default();
+
+        let Some(rel) = fresh.iter().position(|byte| *byte == b'\n') else {
+            searched = data.len();
+
+            if data.len() > max {
+                let err = ImapGreetingGetError::MessageTooLong(error_bytes(data));
+                return Some(Err(err));
             }
 
-            match &mut self.state {
-                State::Read => match arg.take() {
-                    Some(&[]) => {
-                        return ImapCoroutineState::Complete(Err(ImapGreetingGetError::Eof));
-                    }
-                    Some(bytes) => {
-                        trace!("read bytes: {}", escape_byte_string(bytes));
-                        fragmentizer.enqueue_bytes(bytes);
-                        self.state = State::Deserialize;
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Deserialize => match fragmentizer.progress() {
-                    // NOTE: greetings never carry literals, and a greeting
-                    // may come in plaintext from anyone on the path: fail
-                    // on the announcement rather than wait for its octets.
-                    Some(FragmentInfo::Line {
-                        announcement: Some(_),
-                        ..
-                    })
-                    | Some(FragmentInfo::Literal { .. }) => {
-                        let bytes = error_bytes(fragmentizer.message_bytes());
-                        let err = ImapGreetingGetError::DecodingFailure(bytes);
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                    Some(info @ FragmentInfo::Line { .. }) => {
-                        let bytes = fragmentizer.fragment_bytes(info);
-                        trace!("read greeting line: {}", escape_byte_string(bytes));
+            return None;
+        };
 
-                        if !fragmentizer.is_message_complete() {
-                            continue;
-                        }
+        let line = &data[..searched + rel + 1];
+        view.consume(line.len());
+        trace!("read greeting line: {}", escape_byte_string(line));
 
-                        match fragmentizer.decode_message(&self.codec) {
-                            Ok(greeting) if greeting.kind == GreetingKind::Bye => {
-                                let err = ImapGreetingGetError::Bye(greeting.text.to_string());
-                                return ImapCoroutineState::Complete(Err(err));
-                            }
-                            Ok(greeting) => {
-                                self.pre_authenticated = greeting.kind == GreetingKind::PreAuth;
-
-                                if let Some(Code::Capability(capability)) = greeting.code {
-                                    self.observed = capability.into_static().into_iter().collect();
-                                }
-
-                                if self.opts.ensure_capabilities && self.observed.is_empty() {
-                                    self.state = State::Capability(Box::default());
-                                    debug!("{}", self.state);
-                                    continue;
-                                }
-
-                                return ImapCoroutineState::Complete(Ok(ImapGreetingOk {
-                                    capability: mem::take(&mut self.observed),
-                                    pre_authenticated: self.pre_authenticated,
-                                }));
-                            }
-                            Err(err) => {
-                                let bytes = error_bytes(fragmentizer.message_bytes());
-                                let err = match err {
-                                    DecodeMessageError::DecodingFailure(_)
-                                    | DecodeMessageError::DecodingRemainder { .. } => {
-                                        ImapGreetingGetError::DecodingFailure(bytes)
-                                    }
-                                    DecodeMessageError::MessageTooLong { .. } => {
-                                        ImapGreetingGetError::MessageTooLong(bytes)
-                                    }
-                                    DecodeMessageError::MessagePoisoned { .. } => {
-                                        ImapGreetingGetError::MessageIsPoisoned(bytes)
-                                    }
-                                };
-                                return ImapCoroutineState::Complete(Err(err));
-                            }
-                        }
-                    }
-                    None => {
-                        self.state = State::Read;
-                    }
-                },
-                State::Capability(capability) => {
-                    let caps = imap_try!(capability.as_mut(), fragmentizer, arg.take());
-                    return ImapCoroutineState::Complete(Ok(ImapGreetingOk {
-                        capability: caps,
-                        pre_authenticated: self.pre_authenticated,
-                    }));
-                }
-            }
+        if line.len() > max {
+            let err = ImapGreetingGetError::MessageTooLong(error_bytes(line));
+            return Some(Err(err));
         }
-    }
-}
 
-enum State {
-    Read,
-    Deserialize,
-    Capability(Box<ImapCapabilityGet>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Read => f.write_str("read greeting"),
-            Self::Deserialize => f.write_str("decode greeting"),
-            Self::Capability(_) => f.write_str("fetch capabilities"),
+        if literal_len(line).is_some() {
+            let err = ImapGreetingGetError::DecodingFailure(error_bytes(line));
+            return Some(Err(err));
         }
+
+        Some(match GreetingCodec::new().decode(line) {
+            Ok(([], greeting)) => Ok(greeting.into_static()),
+            _ => Err(ImapGreetingGetError::DecodingFailure(error_bytes(line))),
+        })
+    });
+
+    match read.await {
+        Ok(greeting) => greeting,
+        Err(NetError::Eof) => Err(ImapGreetingGetError::Eof),
+        Err(err) => Err(ImapGreetingGetError::Net(err)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use io_free::io::Io;
 
-    use crate::rfc3501::greeting::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::greeting::*,
+    };
+
+    fn greeting(
+        ensure_capabilities: bool,
+        steps: &[Step<'_>],
+    ) -> Result<ImapGreetingOk, ImapGreetingGetError> {
+        let opts = ImapGreetingGetOptions {
+            ensure_capabilities,
+        };
+        script(imap_greeting_get(Io::<Imap>::new(), HANDLE, opts), steps)
+    }
 
     #[test]
     fn ok_with_inline_capability_returns_ok() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions {
-            ensure_capabilities: true,
-        });
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut greeting, &mut frag);
-
         let reply = b"* OK [CAPABILITY IMAP4REV1 IDLE] hello\r\n";
-        let ok = expect_complete_ok(&mut greeting, &mut frag, reply);
+        let ok = greeting(true, &[Read(reply)]).unwrap();
+
         assert!(!ok.pre_authenticated);
         assert_eq!(2, ok.capability.len());
     }
 
     #[test]
     fn ok_without_inline_capability_triggers_extra_round_trip() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions {
-            ensure_capabilities: true,
-        });
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Read(b"* OK hello\r\n"),
+            Write(b"A1 CAPABILITY\r\n"),
+            Read(b"* CAPABILITY IMAP4REV1\r\nA1 OK done\r\n"),
+        ];
+        let ok = greeting(true, &steps).unwrap();
 
-        expect_wants_read(&mut greeting, &mut frag);
-        expect_wants_tag_after(&mut greeting, &mut frag, b"* OK hello\r\n");
-
-        let bytes = expect_wants_write_after(&mut greeting, &mut frag, b"A1");
-        assert_eq!(bytes, b"A1 CAPABILITY\r\n");
+        assert_eq!([Capability::Imap4Rev1], *ok.capability);
     }
 
     #[test]
     fn preauth_sets_flag() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut greeting, &mut frag);
-
         let reply = b"* PREAUTH [CAPABILITY IMAP4REV1] welcome\r\n";
-        let ok = expect_complete_ok(&mut greeting, &mut frag, reply);
+        let ok = greeting(false, &[Read(reply)]).unwrap();
+
         assert!(ok.pre_authenticated);
     }
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let err = greeting(false, &[Read(b"* BYE service unavailable\r\n")]).unwrap_err();
 
-        expect_wants_read(&mut greeting, &mut frag);
-
-        let err = expect_complete_err(&mut greeting, &mut frag, b"* BYE service unavailable\r\n");
         let ImapGreetingGetError::Bye(text) = err else {
             panic!("expected ImapGreetingGetError::Bye, got {err:?}");
         };
@@ -322,81 +268,41 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut greeting, &mut frag);
-
-        let err = expect_complete_err(&mut greeting, &mut frag, b"");
+        let err = greeting(false, &[Read(b"")]).unwrap_err();
         assert!(matches!(err, ImapGreetingGetError::Eof));
     }
 
     #[test]
     fn literal_returns_decoding_failure() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut greeting, &mut frag);
-
-        let err = expect_complete_err(&mut greeting, &mut frag, b"* OK {3}\r\nabc\r\n");
+        let err = greeting(false, &[Read(b"* OK {3}\r\nabc\r\n")]).unwrap_err();
         assert!(matches!(err, ImapGreetingGetError::DecodingFailure(_)));
     }
 
     #[test]
     fn literal_announcement_fails_before_its_octets() {
-        let mut greeting = ImapGreetingGet::new(ImapGreetingGetOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut greeting, &mut frag);
-
-        let err = expect_complete_err(&mut greeting, &mut frag, b"* OK {4294967295}\r\n");
+        let err = greeting(false, &[Read(b"* OK {4294967295}\r\n")]).unwrap_err();
         assert!(matches!(err, ImapGreetingGetError::DecodingFailure(_)));
     }
 
-    fn expect_wants_read(cor: &mut ImapGreetingGet, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+    /// The greeting is one line: the bytes past it stay for the next
+    /// exchange, and a line cut across reads waits for its end.
+    #[test]
+    fn a_greeting_split_across_reads_leaves_the_bytes_past_it() {
+        let steps = [Read(b"* OK hel"), Read(b"lo\r\n* 1 EXISTS\r\n")];
+        let run = crate::coroutine::script::run(
+            imap_greeting_get(Io::<Imap>::new(), HANDLE, Default::default()),
+            &steps,
+        );
+
+        assert!(run.output.is_ok());
+        assert_eq!(b"* 1 EXISTS\r\n", &*run.unread);
     }
 
-    fn expect_wants_tag_after(cor: &mut ImapGreetingGet, frag: &mut Fragmentizer, arg: &[u8]) {
-        match cor.resume(frag, Some(arg)) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
+    #[test]
+    fn an_endless_greeting_line_returns_too_long_error() {
+        let line = [b'x'; 64 * 1024];
+        let err = greeting(false, &[ReadForever(&line)]).unwrap_err();
 
-    fn expect_wants_write_after(
-        cor: &mut ImapGreetingGet,
-        frag: &mut Fragmentizer,
-        arg: &[u8],
-    ) -> Vec<u8> {
-        match cor.resume(frag, Some(arg)) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapGreetingGet,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapGreetingOk {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapGreetingGet,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapGreetingGetError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        assert!(matches!(err, ImapGreetingGetError::MessageTooLong(_)));
     }
 }

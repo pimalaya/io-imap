@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP LIST coroutine returning matched mailbox rows.
 //!
 //! # Example

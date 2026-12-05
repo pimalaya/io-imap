@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! End-to-end connect for the std client, the half that needs a TLS
 //! provider.
 //!

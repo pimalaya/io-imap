@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP single-mailbox watcher: IDLE (RFC 2177) for the wake signal,
 //! EXAMINE (QRESYNC) (RFC 7162) for UID-keyed deltas, with a client-side
 //! fallback for servers that do not advertise or enable QRESYNC.

@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP STORE coroutines: echo ([`ImapMessageStore`]) and silent
 //! ([`ImapMessageStoreSilent`]) variants.
 //!

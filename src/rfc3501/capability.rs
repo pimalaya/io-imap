@@ -6,64 +6,63 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::capability::ImapCapabilityGet,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::capability::imap_capability_get,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapCapabilityGet::new();
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! let capability = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(capability)) => break capability,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let coroutine = pin!(imap_capability_get(Io::<Imap>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("CAPABILITY only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{capability:?}");
+//! println!("{:?}", output.unwrap());
 //! ```
 
-use core::fmt;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{string::String, string::ToString, vec::Vec};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        auth::AuthMechanism,
-        command::CommandBody,
-        response::{Capability, Code, Data, StatusBody, StatusKind, Tagged},
-    },
+use imap_codec::imap_types::{
+    auth::AuthMechanism,
+    command::CommandBody,
+    response::{Capability, Code, Data, StatusBody},
 };
+use io_free::{io::Io, net::Handle};
 use io_sasl::mechanism::SaslMechanism;
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{
+        ImapSendBudget, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
+        imap_send_with,
+    },
+};
 
 /// Failure causes during the IMAP CAPABILITY flow.
 #[derive(Clone, Debug, Error)]
@@ -89,96 +88,49 @@ pub enum ImapCapabilityGetError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP CAPABILITY coroutine.
-pub struct ImapCapabilityGet {
-    state: State,
+imap_command_error!(ImapCapabilityGetError);
+
+/// Requests the advertised capability list with `CAPABILITY`, within the
+/// budget of the commands sent before authentication.
+pub async fn imap_capability_get<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<Vec<Capability<'static>>, ImapCapabilityGetError> {
+    let body = CommandBody::Capability;
+    trace!("send IMAP command {body:?}");
+
+    let out = imap_send_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
+    let completion = out.completed::<ImapCapabilityGetError>()?;
+
+    capability_from(completion.code.as_ref(), &out).ok_or(ImapCapabilityGetError::MissingCapability)
 }
 
-impl ImapCapabilityGet {
-    /// Builds a CAPABILITY coroutine requesting the advertised
-    /// capability list.
-    pub fn new() -> Self {
-        let body = CommandBody::Capability;
+/// The capability list an exchange announced: in the response code of
+/// its completion, in an untagged CAPABILITY, or in the response code of
+/// an untagged status, the last one read winning in that order.
+pub(crate) fn capability_from(
+    completion: Option<&Code<'static>>,
+    out: &ImapSendOutput,
+) -> Option<Vec<Capability<'static>>> {
+    let mut capability = None;
 
-        trace!("send IMAP command {body:?}");
+    if let Some(Code::Capability(announced)) = completion {
+        capability = Some(announced);
+    }
 
-        let mut send = ImapSend::command(body);
-        send.budget = ImapSendBudget::PRE_AUTH;
-
-        Self {
-            state: State::Send(send),
+    for data in &out.data {
+        if let Data::Capability(announced) = data {
+            capability = Some(announced);
         }
     }
-}
 
-impl Default for ImapCapabilityGet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ImapCoroutine for ImapCapabilityGet {
-    type Yield = ImapYield;
-    type Return = Result<Vec<Capability<'static>>, ImapCapabilityGetError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapCapabilityGetError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapCapabilityGetError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let code = match body.kind {
-                    StatusKind::Ok => body.code,
-                    StatusKind::No => {
-                        let err = ImapCapabilityGetError::No(body.into());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapCapabilityGetError::Bad(body.into());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let mut new_capability = None;
-
-                if let Some(Code::Capability(capability)) = code {
-                    new_capability.replace(capability);
-                }
-
-                for data in out.data {
-                    if let Data::Capability(capability) = data {
-                        new_capability.replace(capability);
-                    }
-                }
-
-                for StatusBody { code, .. } in out.untagged {
-                    if let Some(Code::Capability(capability)) = code {
-                        new_capability.replace(capability);
-                    }
-                }
-
-                let Some(capability) = new_capability else {
-                    let err = ImapCapabilityGetError::MissingCapability;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                ImapCoroutineState::Complete(Ok(capability.into_iter().collect()))
-            }
+    for StatusBody { code, .. } in &out.untagged {
+        if let Some(Code::Capability(announced)) = code {
+            capability = Some(announced);
         }
     }
+
+    capability.map(|capability| capability.as_ref().to_vec())
 }
 
 /// Returns the authentication mechanisms available for `capabilities`,
@@ -188,9 +140,10 @@ impl ImapCoroutine for ImapCapabilityGet {
 /// Every advertised `AUTH=` capability maps to its mechanism; unknown
 /// ones are ignored. `SaslMechanism::Login` (the plain IMAP `LOGIN`
 /// command, per this crate's SASL convention) is offered unless the
-/// server advertises `LOGINDISABLED`. A perdition-style proxy
-/// advertising a bare `IMAP4 IMAP4REV1`, with no `AUTH=` and no
-/// `LOGINDISABLED`, therefore yields just `[SaslMechanism::Login]`.
+/// server advertises `LOGINDISABLED`, the last-resort mechanism. A
+/// perdition-style proxy advertising a bare `IMAP4 IMAP4REV1`, with no
+/// `AUTH=` and no `LOGINDISABLED`, therefore yields just
+/// `[SaslMechanism::Login]`.
 pub fn available_auth_mechanisms(capabilities: &[Capability]) -> Vec<SaslMechanism> {
     let advertises = |name: &str| {
         capabilities.iter().any(|capability| match capability {
@@ -206,24 +159,27 @@ pub fn available_auth_mechanisms(capabilities: &[Capability]) -> Vec<SaslMechani
     if advertises("SCRAM-SHA-256") {
         mechanisms.push(SaslMechanism::ScramSha256);
     }
+
     if advertises("PLAIN") {
         mechanisms.push(SaslMechanism::Plain);
     }
+
     if advertises("OAUTHBEARER") {
         mechanisms.push(SaslMechanism::OAuthBearer);
     }
+
     if advertises("XOAUTH2") {
         mechanisms.push(SaslMechanism::XOAuth2);
     }
+
     if advertises("ANONYMOUS") {
         mechanisms.push(SaslMechanism::Anonymous);
     }
 
-    // The IMAP LOGIN command is the last-resort mechanism, available
-    // unless the server explicitly disabled it.
     let login_disabled = capabilities
         .iter()
         .any(|capability| matches!(capability, Capability::LoginDisabled));
+
     if !login_disabled {
         mechanisms.push(SaslMechanism::Login);
     }
@@ -231,42 +187,29 @@ pub fn available_auth_mechanisms(capabilities: &[Capability]) -> Vec<SaslMechani
     mechanisms
 }
 
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send capability"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use alloc::borrow::ToOwned;
 
-    use alloc::{borrow::ToOwned, format};
+    use io_free::io::Io;
 
-    use crate::rfc3501::capability::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::capability::*,
+    };
+
+    fn capability(steps: &[Step<'_>]) -> Result<Vec<Capability<'static>>, ImapCapabilityGetError> {
+        script(imap_capability_get(Io::<Imap>::new(), HANDLE), steps)
+    }
 
     #[test]
     fn data_capability_returns_capabilities() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* CAPABILITY IMAP4REV1 STARTTLS IDLE\r\nA1 OK CAPABILITY completed\r\n";
+        let caps = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut cap, &mut frag);
-        let bytes = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("CAPABILITY"));
-
-        expect_wants_read(&mut cap, &mut frag);
-
-        let reply =
-            format!("* CAPABILITY IMAP4REV1 STARTTLS IDLE\r\n{tag} OK CAPABILITY completed\r\n");
-        let caps = expect_complete_ok(&mut cap, &mut frag, reply.as_bytes());
         assert_eq!(3, caps.len());
         assert!(caps.contains(&Capability::Imap4Rev1));
         assert!(caps.contains(&Capability::StartTls));
@@ -275,47 +218,26 @@ mod tests {
 
     #[test]
     fn tagged_code_capability_returns_capabilities() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 OK [CAPABILITY IMAP4REV1 IDLE] done\r\n";
+        let caps = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut cap, &mut frag);
-        let bytes = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cap, &mut frag);
-
-        let reply = format!("{tag} OK [CAPABILITY IMAP4REV1 IDLE] done\r\n");
-        let caps = expect_complete_ok(&mut cap, &mut frag, reply.as_bytes());
         assert_eq!(2, caps.len());
     }
 
     #[test]
     fn no_capability_returns_missing_error() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 OK CAPABILITY completed\r\n";
+        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut cap, &mut frag);
-        let bytes = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cap, &mut frag);
-
-        let reply = format!("{tag} OK CAPABILITY completed\r\n");
-        let err = expect_complete_err(&mut cap, &mut frag, reply.as_bytes());
         assert!(matches!(err, ImapCapabilityGetError::MissingCapability));
     }
 
     #[test]
     fn endless_untagged_run_returns_too_long_error() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cap, &mut frag);
-        let _ = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cap, &mut frag);
-
         let reply = "* 1 EXISTS\r\n".repeat(2000);
-        let err = expect_complete_err(&mut cap, &mut frag, reply.as_bytes());
+        let steps = [Write(b"A1 CAPABILITY\r\n"), Read(reply.as_bytes())];
+        let err = capability(&steps).unwrap_err();
+
         let ImapCapabilityGetError::Send(ImapSendError::ResponseTooLong(budget)) = err else {
             panic!("expected ImapSendError::ResponseTooLong, got {err:?}");
         };
@@ -324,17 +246,9 @@ mod tests {
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO server is sulking\r\n";
+        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut cap, &mut frag);
-        let bytes = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cap, &mut frag);
-
-        let reply = format!("{tag} NO server is sulking\r\n");
-        let err = expect_complete_err(&mut cap, &mut frag, reply.as_bytes());
         let ImapCapabilityGetError::No(text) = err else {
             panic!("expected ImapCapabilityGetError::No, got {err:?}");
         };
@@ -343,80 +257,22 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut cap = ImapCapabilityGet::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut cap, &mut frag);
-        let _ = expect_wants_write(&mut cap, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cap, &mut frag);
-
-        let err = expect_complete_err(&mut cap, &mut frag, b"* BYE going down\r\n");
         let ImapCapabilityGetError::Bye(text) = err else {
             panic!("expected ImapCapabilityGetError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }
 
-    fn expect_wants_tag(cor: &mut ImapCapabilityGet, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapCapabilityGet,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapCapabilityGet, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapCapabilityGet,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Vec<Capability<'static>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapCapabilityGet,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapCapabilityGetError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
-    }
-
     fn auth(name: &str) -> Capability<'static> {
         Capability::Auth(AuthMechanism::try_from(name.to_owned()).expect("valid mechanism"))
     }
 
+    /// A perdition-style proxy: no AUTH=, no LOGINDISABLED.
     #[test]
     fn bare_capabilities_offer_only_the_login_command() {
-        // A perdition-style proxy: no AUTH=, no LOGINDISABLED.
         let caps = [Capability::Imap4Rev1];
         assert!(matches!(
             available_auth_mechanisms(&caps).as_slice(),
@@ -424,10 +280,10 @@ mod tests {
         ));
     }
 
+    /// Advertisement order is PLAIN then SCRAM, but SCRAM outranks it and
+    /// LOGIN always trails.
     #[test]
     fn advertised_mechanisms_are_ordered_by_preference_with_login_last() {
-        // Advertisement order is PLAIN then SCRAM, but SCRAM outranks it
-        // and LOGIN always trails.
         let caps = [Capability::Imap4Rev1, auth("PLAIN"), auth("SCRAM-SHA-256")];
         assert!(matches!(
             available_auth_mechanisms(&caps).as_slice(),

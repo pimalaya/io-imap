@@ -6,63 +6,63 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc2971::id::{ImapServerId, ImapServerIdOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc2971::id::{ImapServerIdOptions, imap_server_id},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapServerId::new(ImapServerIdOptions::default());
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! let server_id = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(server_id)) => break server_id,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let opts = ImapServerIdOptions::default();
+//! let coroutine = pin!(imap_server_id(Io::<Imap>::new(), Handle(0), opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("ID only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{server_id:?}");
+//! println!("{:?}", output.unwrap());
 //! ```
 
-use core::fmt;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{string::String, string::ToString, vec::Vec};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::{IString, NString},
-        response::{Data, StatusKind, Tagged},
-    },
+use imap_codec::imap_types::{
+    command::CommandBody,
+    core::{IString, NString},
+    response::Data,
 };
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{ImapSendBudget, ImapSendError, ImapStatusError, imap_command_error, imap_send_with},
+};
+
+/// The identification parameters of an ID exchange, `None` for `NIL`.
+pub type ImapServerIdParameters = Option<Vec<(IString<'static>, NString<'static>)>>;
 
 /// Failure causes during the IMAP ID flow.
 #[derive(Clone, Debug, Error)]
@@ -84,153 +84,79 @@ pub enum ImapServerIdError {
     Send(#[from] ImapSendError),
 }
 
-/// Options for [`ImapServerId::new`].
+imap_command_error!(ImapServerIdError);
+
+/// Options for [`imap_server_id`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapServerIdOptions {
     /// `None` sends `ID NIL`; `Some(_)` sends `ID (key val ...)`.
-    pub parameters: Option<Vec<(IString<'static>, NString<'static>)>>,
+    pub parameters: ImapServerIdParameters,
 }
 
-/// I/O-free IMAP ID coroutine returning the server's identification.
-pub struct ImapServerId {
-    state: State,
-}
+/// Sends `ID` with the client parameters of `opts`, within the budget of
+/// the commands sent before authentication, and returns the server's
+/// identification.
+pub async fn imap_server_id<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    opts: ImapServerIdOptions,
+) -> Result<ImapServerIdParameters, ImapServerIdError> {
+    let body = CommandBody::Id {
+        parameters: opts.parameters,
+    };
 
-impl ImapServerId {
-    /// Creates a coroutine that sends ID with the client parameters
-    /// from `opts` and returns the server's identification.
-    pub fn new(opts: ImapServerIdOptions) -> Self {
-        let body = CommandBody::Id {
-            parameters: opts.parameters,
-        };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let out = imap_send_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
+    out.completed::<ImapServerIdError>()?;
 
-        let mut send = ImapSend::command(body);
-        send.budget = ImapSendBudget::PRE_AUTH;
+    let server_id = out.data.into_iter().rev().find_map(|data| match data {
+        Data::Id { parameters } => Some(parameters),
+        _ => None,
+    });
 
-        Self {
-            state: State::Send(send),
-        }
-    }
-}
-
-impl ImapCoroutine for ImapServerId {
-    type Yield = ImapYield;
-    type Return = Result<Option<Vec<(IString<'static>, NString<'static>)>>, ImapServerIdError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapServerIdError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    return ImapCoroutineState::Complete(Err(ImapServerIdError::MissingTagged));
-                };
-
-                match body.kind {
-                    StatusKind::No => {
-                        let err = ImapServerIdError::No(body.into());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapServerIdError::Bad(body.into());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                    StatusKind::Ok => {}
-                }
-
-                let mut server_id = None;
-                for data in out.data {
-                    if let Data::Id { parameters } = data {
-                        server_id = parameters;
-                    }
-                }
-
-                ImapCoroutineState::Complete(Ok(server_id))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send id"),
-        }
-    }
+    Ok(server_id.flatten())
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc2971::id::*,
+    };
 
-    use crate::rfc2971::id::*;
+    fn id(steps: &[Step<'_>]) -> Result<ImapServerIdParameters, ImapServerIdError> {
+        let opts = ImapServerIdOptions::default();
+        script(imap_server_id(Io::<Imap>::new(), HANDLE, opts), steps)
+    }
 
     #[test]
     fn nil_success_returns_none() {
-        let mut id = ImapServerId::new(ImapServerIdOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* ID NIL\r\nA1 OK ID completed\r\n";
+        let result = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut id, &mut frag);
-        let bytes = expect_wants_write(&mut id, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("ID NIL"));
-
-        expect_wants_read(&mut id, &mut frag);
-
-        let reply = format!("* ID NIL\r\n{tag} OK ID completed\r\n");
-        let result = expect_complete_ok(&mut id, &mut frag, reply.as_bytes());
         assert!(result.is_none());
     }
 
     #[test]
     fn server_parameters_returns_some() {
-        let mut id = ImapServerId::new(ImapServerIdOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* ID (\"name\" \"Dovecot\" \"version\" \"2.3\")\r\nA1 OK ID completed\r\n";
+        let result = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut id, &mut frag);
-        let bytes = expect_wants_write(&mut id, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut id, &mut frag);
-
-        let reply =
-            format!("* ID (\"name\" \"Dovecot\" \"version\" \"2.3\")\r\n{tag} OK ID completed\r\n");
-        let result = expect_complete_ok(&mut id, &mut frag, reply.as_bytes());
         let params = result.expect("server returned parameters");
         assert_eq!(2, params.len());
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut id = ImapServerId::new(ImapServerIdOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO ID rejected\r\n";
+        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut id, &mut frag);
-        let bytes = expect_wants_write(&mut id, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut id, &mut frag);
-
-        let reply = format!("{tag} NO ID rejected\r\n");
-        let err = expect_complete_err(&mut id, &mut frag, reply.as_bytes());
         let ImapServerIdError::No(text) = err else {
             panic!("expected ImapServerIdError::No, got {err:?}");
         };
@@ -239,17 +165,9 @@ mod tests {
 
     #[test]
     fn tagged_bad_returns_bad_error() {
-        let mut id = ImapServerId::new(ImapServerIdOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 BAD ID not supported\r\n";
+        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut id, &mut frag);
-        let bytes = expect_wants_write(&mut id, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut id, &mut frag);
-
-        let reply = format!("{tag} BAD ID not supported\r\n");
-        let err = expect_complete_err(&mut id, &mut frag, reply.as_bytes());
         let ImapServerIdError::Bad(text) = err else {
             panic!("expected ImapServerIdError::Bad, got {err:?}");
         };
@@ -258,70 +176,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut id = ImapServerId::new(ImapServerIdOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE shutting down\r\n";
+        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut id, &mut frag);
-        let _ = expect_wants_write(&mut id, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut id, &mut frag);
-
-        let err = expect_complete_err(&mut id, &mut frag, b"* BYE shutting down\r\n");
         let ImapServerIdError::Bye(text) = err else {
             panic!("expected ImapServerIdError::Bye, got {err:?}");
         };
         assert_eq!(text, "shutting down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapServerId, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapServerId,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapServerId, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapServerId,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Option<Vec<(IString<'static>, NString<'static>)>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapServerId,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapServerIdError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

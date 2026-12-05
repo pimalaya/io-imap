@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP UNSUBSCRIBE coroutine removing a mailbox from the subscription list.
 //!
 //! # Example

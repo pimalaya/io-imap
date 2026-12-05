@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP NOOP coroutine, useful as keep-alive or update poll.
 //!
 //! # Example

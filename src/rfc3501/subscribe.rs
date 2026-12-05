@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP SUBSCRIBE coroutine adding a mailbox to the subscription list.
 //!
 //! # Example

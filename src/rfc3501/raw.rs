@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP raw passthrough coroutine; writes one or more caller-tagged
 //! command lines byte-for-byte and returns the server's responses as the
 //! exact octets received, one entry per response.

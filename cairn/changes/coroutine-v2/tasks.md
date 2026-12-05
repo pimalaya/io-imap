@@ -6,15 +6,17 @@ change: coroutine-v2
 ## A. Read and snapshot
 
 - [x] Owner's rulings: full port; sessions per mailbox deferred
-- [ ] Read io-free cairn/spec (vocabulary, driver, buffers), io-smtp's `coroutine-v2` history and its changes flat-io-feasibility and std-client-on-net-host, the prototype ~/code/pimalaya/.night-audit/pushpull/io-imap-flat, io-imap cairn/spec
-- [ ] Snapshot master: test names and counts, clippy, feature builds (`--no-default-features`, `client`, `server`, `std`, `scram`)
+- [x] Read io-free cairn/spec (vocabulary, driver, buffers), io-smtp's `coroutine-v2` history and its changes flat-io-feasibility and std-client-on-net-host, the prototype ~/code/pimalaya/.night-audit/pushpull/io-imap-flat, io-imap cairn/spec
+- [x] Snapshot master: test names and counts, clippy, feature builds (`--no-default-features`, `client`, `server`, `std`, `scram`)
 - [x] Branch `coroutine-v2` from master, this plan committed on it
+
+Snapshot of master (8e37f78), all features: 457 tests (362 unit in src, 1 append_peak, 3 client_async, 8 rfc3501, 25 server, 48 doc tests, 10 live tests ignored in fastmail, gmail, outlook and stalwart). Clippy and rustdoc with broken links denied: clean. The five feature builds: clean. Client code (src without server.rs, test modules apart): 17,839 lines of code and 10,768 lines of unit tests; the 15 % ceiling is 20,515 lines of code.
 
 ## B. Core
 
-- [ ] `ImapIo` and the tag request, `imap_send` and the fragmentizer from the read buffer
-- [ ] Greeting, capability, login, SASL mechanisms, STARTTLS, session open (connect and start split as io-smtp's)
-- [ ] Select, examine, append, their tests
+- [x] `ImapIo` and the tag request, `imap_send` and the responses framed in the host's read buffer
+- [x] Greeting, capability, login, SASL mechanisms, STARTTLS, session open (connect and start split as io-smtp's)
+- [x] Select, examine, append, their tests
 
 ## C. The other coroutines
 
@@ -43,3 +45,20 @@ change: coroutine-v2
 
 - [ ] Live on the Fastmail test account, on the owner's word
 - [ ] Fold into cairn/spec, log, CHANGELOG; report beside io-pim's
+
+## Tests of master not kept as they were
+
+Each test of master is kept under its name unless listed here.
+
+### Removed
+
+- `send::tests::command_tag_missing_returns_missing_tag_error`, `send::tests::command_tag_invalid_returns_invalid_tag_error`, `rfc3501::starttls::tests::missing_tag_returns_missing_tag_error`: the host answers `ImapTagNext` with a typed `Tag`, which can be neither missing nor invalid, so `MissingTag` and `InvalidTag` are gone with what they tested. `send::tests::command_tag_answered_writes_tagged_command` checks the tag asked and used.
+- `coroutine::tests::debug_of_a_write_prints_its_length_only`, `session::tests::debug_of_a_write_prints_its_length_only`: `ImapYield` and `ImapSessionOpenYield` are gone; the sums `vocab!` generates have no `Debug`, so a write's octets cannot be formatted at all.
+
+### Renamed or moved
+
+- `rfc3501::starttls::tests::injected_bytes_are_returned` → `injected_bytes_refuse_the_upgrade`: the coroutine fails with `Injection` and leaves the bytes unread, as io-smtp's does, instead of returning them.
+- `rfc3501::login::tests::nul_in_password_fails_at_construction` → `nul_in_password_fails_before_writing`: no constructor any more, the function fails before its first request.
+- `rfc7677::auth_scram_sha_256::tests::short_nonce_fails_the_first_resume` → `short_nonce_fails_before_writing`, same reason.
+- `sasl::auth_cancel::tests::unanswered_cancellation_returns_the_given_error` → `sasl::exchange::tests::unanswered_cancellation_returns_the_given_error`: the cancellation is part of the AUTHENTICATE exchange shared by every mechanism.
+- `session::tests::tcp_transport_yields_tcp_connect_then_greeting` → `tcp_transport_connects_then_reads_the_greeting`.

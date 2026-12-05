@@ -1,8 +1,9 @@
-//! IMAP STARTTLS coroutine; returns any bytes received past the tagged
-//! response.
+//! IMAP STARTTLS coroutine; refuses the upgrade when the server sent
+//! bytes past its tagged response.
 //!
-//! RFC 3501 §6.2.1 forbids trailing bytes, so a non-empty return value is
-//! a STARTTLS-injection signal: refuse the upgrade.
+//! RFC 3501 §6.2.1 forbids trailing bytes, so their presence is a
+//! STARTTLS-injection signal: the coroutine fails with
+//! [`ImapStartTlsError::Injection`], the bytes left unread.
 //!
 //! # Example
 //!
@@ -10,67 +11,55 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::starttls::ImapStartTls,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::starttls::imap_start_tls,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, plain IMAP)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapStartTls::new();
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! let leftover = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(leftover)) => break leftover,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let coroutine = pin!(imap_start_tls(Io::<Imap>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("STARTTLS only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! assert!(leftover.is_empty(), "STARTTLS-injection: refuse the upgrade");
-//! // Now upgrade `stream` to TLS before sending further IMAP commands.
+//! output.unwrap();
 //! ```
-
-use core::{fmt, mem};
 
 use alloc::{string::String, vec::Vec};
 
-use imap_codec::{
-    CommandCodec,
-    encode::{Encoder, Fragment},
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        IntoStatic,
-        command::{Command, CommandBody},
-        core::Tag,
-        error::ValidationError,
-        utils::escape_byte_string,
-    },
+use imap_codec::imap_types::utils::escape_byte_string;
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
 };
-use log::trace;
+use log::{debug, trace};
 use thiserror::Error;
 
-use crate::coroutine::*;
+use crate::coroutine::{ImapIo, ImapTagNext};
 
 /// Failure causes during the IMAP STARTTLS handshake.
 #[derive(Clone, Debug, Error)]
@@ -87,240 +76,119 @@ pub enum ImapStartTlsError {
     /// The stream reached EOF during the STARTTLS exchange.
     #[error("IMAP STARTTLS failed: reached unexpected EOF on stream")]
     Eof,
-    /// The caller resumed a `WantsTag` without a tag.
-    #[error("IMAP STARTTLS failed: missing command tag")]
-    MissingTag,
-    /// The caller resumed a `WantsTag` with bytes that are not a valid
-    /// IMAP tag.
-    #[error("IMAP STARTTLS failed: invalid command tag")]
-    InvalidTag(#[source] ValidationError),
     /// A response line ran past the given number of octets.
     #[error("IMAP STARTTLS failed: response line longer than {0} octets")]
     LineTooLong(usize),
+    /// The server sent bytes past its tagged OK.
+    ///
+    /// RFC 3501 §6.2.1 forbids them, so their presence means an attacker
+    /// injected plaintext the stream would read as if sent over TLS. The
+    /// bytes stay unread in the host's buffer: the stream must not be
+    /// upgraded, nor that buffer read once it is.
+    #[error("IMAP STARTTLS failed: bytes past the tagged response, refusing the TLS upgrade")]
+    Injection,
+    /// The host failed a network request.
+    #[error("IMAP STARTTLS failed: network request failed")]
+    Net(#[source] NetError),
+}
+
+impl From<NetError> for ImapStartTlsError {
+    fn from(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
 }
 
 /// Longest response line accepted before the upgrade, in octets.
 const MAX_LINE_LEN: usize = 64 * 1024;
 
-/// I/O-free IMAP STARTTLS coroutine.
-pub struct ImapStartTls {
-    tag_bytes: Vec<u8>,
-    state: State,
-    wants_read: bool,
-    wants_write: Option<Vec<u8>>,
-    buf: Vec<u8>,
-    scanned: usize,
-}
+/// Discards the plaintext greeting, sends `STARTTLS` and reads its tagged
+/// response, failing with [`ImapStartTlsError::Injection`] when the
+/// server sent bytes past it.
+///
+/// The responses are read line by line without a codec, each line
+/// capped: this runs in plaintext, so anyone on the path controls the
+/// input. Only an OK lets the upgrade begin, and a refusal comes before
+/// an injection, so no caller can upgrade the stream past them.
+pub async fn imap_start_tls<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), ImapStartTlsError> {
+    let greeting = line_read(io, handle).await?;
+    trace!("discard greeting line: {}", escape_byte_string(&greeting));
 
-impl ImapStartTls {
-    /// Builds a STARTTLS coroutine discarding the plain-text greeting,
-    /// requesting the upgrade and returning any leftover bytes.
-    pub fn new() -> Self {
-        Self {
-            tag_bytes: Vec::new(),
-            state: State::DiscardGreeting,
-            wants_read: false,
-            wants_write: None,
-            buf: Vec::new(),
-            scanned: 0,
-        }
+    if let Some(text) = strip_word(&greeting, b"* BYE") {
+        return Err(ImapStartTlsError::Bye(text));
     }
 
-    /// Takes the next complete line off the buffer, `None` when more
-    /// must be read.
-    ///
-    /// Only the octets not yet scanned are searched, and a line is capped:
-    /// this runs in plaintext, so anyone on the path controls the input.
-    fn next_line(&mut self) -> Result<Option<Vec<u8>>, ImapStartTlsError> {
-        let unscanned = &self.buf[self.scanned..];
+    let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
+    let tag = tag.as_ref().as_bytes();
 
-        let Some(pos) = unscanned.iter().position(|&b| b == b'\n') else {
-            self.scanned = self.buf.len();
+    let mut command = Vec::with_capacity(tag.len() + 11);
+    command.extend_from_slice(tag);
+    command.extend_from_slice(b" STARTTLS\r\n");
+    trace!("write starttls command: {}", escape_byte_string(&command));
+    io.write_owned(handle, command).await?;
 
-            if self.scanned > MAX_LINE_LEN {
-                return Err(ImapStartTlsError::LineTooLong(MAX_LINE_LEN));
+    let status = loop {
+        let line = line_read(io, handle).await?;
+        trace!(
+            "discard STARTTLS response line: {}",
+            escape_byte_string(&line)
+        );
+
+        let tagged = line.starts_with(tag) && line.get(tag.len()) == Some(&b' ');
+
+        if tagged {
+            break line[tag.len() + 1..].to_vec();
+        }
+    };
+
+    if strip_word(&status, b"OK").is_none() {
+        return Err(match strip_word(&status, b"NO") {
+            Some(text) => ImapStartTlsError::No(text),
+            None => ImapStartTlsError::Bad(strip_word(&status, b"BAD").unwrap_or_default()),
+        });
+    }
+
+    if io.peek(handle, |view| !view.data().is_empty()).await {
+        debug!("starttls response followed by unread bytes, refusing the upgrade");
+        return Err(ImapStartTlsError::Injection);
+    }
+
+    debug!("starttls accepted, ready to upgrade");
+    Ok(())
+}
+
+/// Reads and consumes the next line, its LF included, capped at
+/// [`MAX_LINE_LEN`] octets.
+async fn line_read<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<Vec<u8>, ImapStartTlsError> {
+    let mut searched = 0;
+
+    let read = io.read_until(handle, |mut view| {
+        let data = view.data();
+        let fresh = data.get(searched..).unwrap_or_default();
+
+        let Some(rel) = fresh.iter().position(|byte| *byte == b'\n') else {
+            searched = data.len();
+
+            if searched > MAX_LINE_LEN {
+                return Some(Err(ImapStartTlsError::LineTooLong(MAX_LINE_LEN)));
             }
 
-            return Ok(None);
+            return None;
         };
 
-        let nl = self.scanned + pos;
-        self.scanned = 0;
+        let nl = searched + rel;
 
         if nl >= MAX_LINE_LEN {
-            return Err(ImapStartTlsError::LineTooLong(MAX_LINE_LEN));
+            return Some(Err(ImapStartTlsError::LineTooLong(MAX_LINE_LEN)));
         }
 
-        Ok(Some(self.buf.drain(..=nl).collect()))
-    }
-}
+        view.consume(nl + 1);
+        Some(Ok(data[..=nl].to_vec()))
+    });
 
-impl Default for ImapStartTls {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ImapCoroutine for ImapStartTls {
-    type Yield = ImapYield;
-    type Return = Result<Vec<u8>, ImapStartTlsError>;
-
-    fn resume(
-        &mut self,
-        _fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if let Some(bytes) = self.wants_write.take() {
-                return ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes));
-            }
-
-            if mem::take(&mut self.wants_read) {
-                return ImapCoroutineState::Yielded(ImapYield::WantsRead);
-            }
-
-            match self.state {
-                State::DiscardGreeting => match arg.take() {
-                    Some(&[]) => {
-                        return ImapCoroutineState::Complete(Err(ImapStartTlsError::Eof));
-                    }
-                    Some(data) => {
-                        self.buf.extend_from_slice(data);
-
-                        let line = match self.next_line() {
-                            Ok(Some(line)) => line,
-                            Ok(None) => {
-                                self.wants_read = true;
-                                continue;
-                            }
-                            Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                        };
-
-                        trace!("discard greeting line: {}", escape_byte_string(&line));
-
-                        if let Some(text) = strip_word(&line, b"* BYE") {
-                            let err = ImapStartTlsError::Bye(text);
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-
-                        self.state = State::Tag;
-                        return ImapCoroutineState::Yielded(ImapYield::WantsTag);
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-                State::Tag => match arg.take() {
-                    Some(bytes) => {
-                        let tag = match Tag::try_from(bytes) {
-                            Ok(tag) => tag.into_static(),
-                            Err(err) => {
-                                let err = ImapStartTlsError::InvalidTag(err);
-                                return ImapCoroutineState::Complete(Err(err));
-                            }
-                        };
-
-                        self.tag_bytes = tag.as_ref().as_bytes().to_vec();
-
-                        let encoder = CommandCodec::new();
-                        let starttls = Command {
-                            tag,
-                            body: CommandBody::StartTLS,
-                        };
-
-                        let Some(Fragment::Line { data }) = encoder.encode(&starttls).next() else {
-                            // NOTE: STARTTLS is one simple line.
-                            unreachable!();
-                        };
-
-                        trace!("write starttls command: {}", escape_byte_string(&data));
-                        self.wants_write = Some(data);
-                        self.state = State::WriteStartTls;
-                    }
-                    None => {
-                        let err = ImapStartTlsError::MissingTag;
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                },
-                State::WriteStartTls => {
-                    self.state = State::DiscardStartTls;
-                }
-                State::DiscardStartTls => match arg.take() {
-                    Some(&[]) => {
-                        return ImapCoroutineState::Complete(Err(ImapStartTlsError::Eof));
-                    }
-                    Some(data) => {
-                        self.buf.extend_from_slice(data);
-
-                        // NOTE: lines before the tagged one are untagged
-                        // responses to discard; the tag is only matched at
-                        // the start of a line.
-                        loop {
-                            let line = match self.next_line() {
-                                Ok(Some(line)) => line,
-                                Ok(None) => {
-                                    self.wants_read = true;
-                                    break;
-                                }
-                                Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                            };
-
-                            trace!(
-                                "discard STARTTLS response line: {}",
-                                escape_byte_string(&line)
-                            );
-
-                            let tagged = line.starts_with(&self.tag_bytes)
-                                && line.get(self.tag_bytes.len()) == Some(&b' ');
-
-                            if !tagged {
-                                continue;
-                            }
-
-                            // NOTE: only an OK lets the upgrade begin.
-                            let status = &line[self.tag_bytes.len() + 1..];
-
-                            if strip_word(status, b"OK").is_some() {
-                                let remaining = mem::take(&mut self.buf);
-                                return ImapCoroutineState::Complete(Ok(remaining));
-                            }
-
-                            let err = match strip_word(status, b"NO") {
-                                Some(text) => ImapStartTlsError::No(text),
-                                None => {
-                                    let text = strip_word(status, b"BAD");
-                                    ImapStartTlsError::Bad(text.unwrap_or_default())
-                                }
-                            };
-
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                    }
-                    None => {
-                        self.wants_read = true;
-                    }
-                },
-            }
-        }
-    }
-}
-
-enum State {
-    DiscardGreeting,
-    Tag,
-    WriteStartTls,
-    DiscardStartTls,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DiscardGreeting => f.write_str("discard greeting"),
-            Self::Tag => f.write_str("receive tag"),
-            Self::WriteStartTls => f.write_str("write starttls"),
-            Self::DiscardStartTls => f.write_str("discard starttls response"),
-        }
-    }
+    read.await?
 }
 
 /// The text following `word` when `line` starts with it, whatever its
@@ -337,160 +205,82 @@ fn strip_word(line: &[u8], word: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::String, vec::Vec};
+    use io_free::io::Io;
 
-    use crate::rfc3501::starttls::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::starttls::*,
+    };
+
+    fn starttls(steps: &[Step<'_>]) -> Result<(), ImapStartTlsError> {
+        script(imap_start_tls(Io::<Imap>::new(), HANDLE), steps)
+    }
+
+    fn after_command<'a>(reads: &[Step<'a>]) -> Vec<Step<'a>> {
+        let mut steps = Vec::from([Read(b"* OK ready\r\n"), Write(b"A1 STARTTLS\r\n")]);
+        steps.extend_from_slice(reads);
+        steps
+    }
 
     #[test]
     fn tagged_response_completes_without_leftover() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let tag = write_command(&mut starttls, &mut frag);
-
-        let reply = format!("* CAPABILITY IMAP4rev1\r\n{tag} OK begin TLS\r\n");
-        let leftover = expect_complete(&mut starttls, &mut frag, reply.as_bytes()).unwrap();
-        assert!(leftover.is_empty());
+        let steps = after_command(&[Read(b"* CAPABILITY IMAP4rev1\r\nA1 OK begin TLS\r\n")]);
+        starttls(&steps).unwrap();
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let tag = write_command(&mut starttls, &mut frag);
+        let steps = after_command(&[Read(b"A1 NO TLS not available\r\n")]);
+        let res = starttls(&steps);
 
-        let reply = format!("{tag} NO TLS not available\r\n");
-        let res = expect_complete(&mut starttls, &mut frag, reply.as_bytes());
         assert!(matches!(res, Err(ImapStartTlsError::No(text)) if text == "TLS not available"));
     }
 
     #[test]
     fn tagged_bad_returns_bad_error() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let tag = write_command(&mut starttls, &mut frag);
+        let steps = after_command(&[Read(b"A1 BAD unknown command\r\n")]);
+        let res = starttls(&steps);
 
-        let reply = format!("{tag} BAD unknown command\r\n");
-        let res = expect_complete(&mut starttls, &mut frag, reply.as_bytes());
         assert!(matches!(res, Err(ImapStartTlsError::Bad(text)) if text == "unknown command"));
     }
 
     #[test]
     fn bye_greeting_returns_bye_error() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        expect_wants_read(&mut starttls, &mut frag, None);
-
-        let res = expect_complete(&mut starttls, &mut frag, b"* BYE overloaded\r\n");
+        let res = starttls(&[Read(b"* BYE overloaded\r\n")]);
         assert!(matches!(res, Err(ImapStartTlsError::Bye(text)) if text == "overloaded"));
     }
 
     #[test]
-    fn injected_bytes_are_returned() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let tag = write_command(&mut starttls, &mut frag);
+    fn injected_bytes_refuse_the_upgrade() {
+        let steps = after_command(&[Read(b"A1 OK begin TLS\r\n* injected\r\n")]);
+        let run = crate::coroutine::script::run(imap_start_tls(Io::<Imap>::new(), HANDLE), &steps);
 
-        let reply = format!("{tag} OK begin TLS\r\n* injected\r\n");
-        let leftover = expect_complete(&mut starttls, &mut frag, reply.as_bytes()).unwrap();
-        assert_eq!(leftover, b"* injected\r\n");
+        assert!(matches!(run.output, Err(ImapStartTlsError::Injection)));
+        assert_eq!(b"* injected\r\n", &*run.unread);
     }
 
     #[test]
     fn tag_inside_a_line_is_not_the_tagged_response() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let tag = write_command(&mut starttls, &mut frag);
+        let steps = after_command(&[Read(b"* OK A1 OK fake\r\n"), Read(b"")]);
+        let res = starttls(&steps);
 
-        let reply = format!("* OK {tag} OK fake\r\n");
-        match starttls.resume(&mut frag, Some(reply.as_bytes())) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+        assert!(matches!(res, Err(ImapStartTlsError::Eof)));
     }
 
     #[test]
     fn endless_greeting_fails_past_the_cap() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
         let chunk = [b'x'; 1024];
+        let err = starttls(&[ReadForever(&chunk)]).unwrap_err();
 
-        expect_wants_read(&mut starttls, &mut frag, None);
-
-        for _ in 0..MAX_LINE_LEN / chunk.len() {
-            expect_wants_read(&mut starttls, &mut frag, Some(&chunk));
-        }
-
-        let err = expect_complete(&mut starttls, &mut frag, &chunk).unwrap_err();
         assert!(matches!(err, ImapStartTlsError::LineTooLong(MAX_LINE_LEN)));
     }
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut starttls, &mut frag, None);
-
-        let err = expect_complete(&mut starttls, &mut frag, b"").unwrap_err();
+        let err = starttls(&[Read(b"")]).unwrap_err();
         assert!(matches!(err, ImapStartTlsError::Eof));
-    }
-
-    #[test]
-    fn missing_tag_returns_missing_tag_error() {
-        let mut starttls = ImapStartTls::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_read(&mut starttls, &mut frag, None);
-
-        match starttls.resume(&mut frag, Some(b"* OK ready\r\n")) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-
-        match starttls.resume(&mut frag, None) {
-            ImapCoroutineState::Complete(Err(ImapStartTlsError::MissingTag)) => {}
-            state => panic!("expected Complete(Err(MissingTag)), got {state:?}"),
-        }
-    }
-
-    /// Feeds the greeting, then returns the tag of the written command,
-    /// leaving the coroutine waiting for the STARTTLS response.
-    fn write_command(cor: &mut ImapStartTls, frag: &mut Fragmentizer) -> String {
-        expect_wants_read(cor, frag, None);
-
-        match cor.resume(frag, Some(b"* OK ready\r\n")) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-
-        let bytes = match cor.resume(frag, Some(b"A1")) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        expect_wants_read(cor, frag, None);
-
-        let command = String::from_utf8(bytes).unwrap();
-        let words: Vec<&str> = command.split_whitespace().collect();
-        assert_eq!(words[1], "STARTTLS");
-        String::from(words[0])
-    }
-
-    fn expect_wants_read(cor: &mut ImapStartTls, frag: &mut Fragmentizer, arg: Option<&[u8]>) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete(
-        cor: &mut ImapStartTls,
-        frag: &mut Fragmentizer,
-        arg: &[u8],
-    ) -> Result<Vec<u8>, ImapStartTlsError> {
-        match cor.resume(frag, Some(arg)) {
-            ImapCoroutineState::Complete(result) => result,
-            state => panic!("expected Complete, got {state:?}"),
-        }
     }
 }

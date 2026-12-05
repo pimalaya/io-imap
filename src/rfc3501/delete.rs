@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP DELETE coroutine removing a mailbox.
 //!
 //! # Example

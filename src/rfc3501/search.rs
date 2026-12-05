@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP SEARCH coroutine returning the matched ids in server order.
 //!
 //! # Example

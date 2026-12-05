@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP EXPUNGE coroutine returning the expunged sequence numbers.
 //!
 //! # Example

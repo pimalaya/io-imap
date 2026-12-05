@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP UID EXPUNGE coroutine returning the expunged sequence numbers.
 //!
 //! `UID EXPUNGE` (RFC 4315, UIDPLUS) permanently removes only the

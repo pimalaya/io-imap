@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP FETCH coroutines: range ([`ImapMessageFetch`]) and single-message
 //! ([`ImapMessageFetchFirst`]) variants.
 //!

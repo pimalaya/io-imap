@@ -1,92 +1,83 @@
-//! Generator-shape coroutine contract, mirroring `core::ops::Coroutine`.
+//! The IMAP side of the coroutine core: the tag request, the vocabulary
+//! the IMAP coroutines run over, and the capabilities they ask of any
+//! other.
 //!
-//! `Yield` covers intermediate progress, `Return` the terminal output,
-//! [`ImapCoroutineState`] both.
+//! The core itself (requests, vocabularies, driver, pump, buffers,
+//! layers) lives in [io-free](io_free). Every client coroutine of this
+//! crate is an `async fn` bounded by [`ImapIo`] or [`ImapSessionIo`], so
+//! it runs over any vocabulary holding the requests it asks: [`Imap`] for
+//! a host speaking IMAP only, or an application's own vocabulary declared
+//! with [`vocab!`](io_free::vocab!) and holding [`ImapTagNext`] beside the
+//! network requests.
+//!
+//! Each vocabulary they run over compiles a copy of them, in the crate
+//! picking it: a binary driving IMAP over [`Imap`] (as the blocking client
+//! does) and over a vocabulary of its own keeps the session on [`Imap`],
+//! inside a layer forwarding every request into its own vocabulary, for a
+//! fraction of that cost. [`ImapTagNext`] forwards as is, so such a layer
+//! is the one io-free shows.
+//!
+//! The server session ([`server`](crate::server)) keeps a hand-written
+//! state machine of its own.
 
-use core::fmt;
+#[cfg(test)]
+pub(crate) mod script;
 
-use alloc::vec::Vec;
+use core::future::Future;
 
-use imap_codec::fragmentizer::Fragmentizer;
+use imap_codec::imap_types::core::Tag;
+use io_free::{
+    buffer::HostBuffers,
+    forward::{self, Forward},
+    io::Io,
+    net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+    pump::Answer,
+    vocab,
+    vocab::{Request, Yields},
+};
 
-/// Result of one [`ImapCoroutine::resume`] step.
-#[derive(Debug)]
-pub enum ImapCoroutineState<Y, R> {
-    /// The coroutine needs I/O (or emitted an event) before it can
-    /// progress.
-    Yielded(Y),
-    /// The coroutine is done; resuming it again is a logic error.
-    Complete(R),
+/// Asks the host for the tag of the next command.
+///
+/// Tags come from the caller, unique on the connection: a coroutine asks
+/// one before each tagged command and builds the command from it. A typed
+/// [`Tag`] can be neither missing nor invalid, so the exchange cannot fail
+/// on it.
+pub enum ImapTagNext {}
+
+impl Request for ImapTagNext {
+    type Params = ();
+    type Output<'a> = Tag<'static>;
 }
 
-/// An I/O-free IMAP coroutine, resumed with the connection-wide
-/// `Fragmentizer` and the bytes read by the caller.
-pub trait ImapCoroutine {
-    /// The request type yielded while the coroutine progresses.
-    type Yield;
-
-    /// The final value produced on completion.
-    type Return;
-
-    /// Pass `None` initially or after a `WantsWrite`, `Some(tag)` after
-    /// a `WantsTag`, `Some(bytes)` after a `WantsRead`, `Some(&[])` on
-    /// EOF.
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return>;
-}
-
-/// Standard yield variants: the next command tag and socket I/O; pick
-/// another type when extra variants (events, etc.) are needed.
-pub enum ImapYield {
-    /// The caller resumes with the tag of the next command, unique on
-    /// the connection.
-    WantsTag,
-    /// The caller reads from its stream and resumes with the bytes.
-    WantsRead,
-    /// The caller writes the given bytes to its stream and resumes.
-    WantsWrite(Vec<u8>),
-}
-
-impl fmt::Debug for ImapYield {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WantsTag => f.write_str("WantsTag"),
-            Self::WantsRead => f.write_str("WantsRead"),
-            // NOTE: a write may hold credentials, its length does not.
-            Self::WantsWrite(bytes) => write!(f, "WantsWrite({} octets)", bytes.len()),
-        }
+/// A tag goes up as is: a layer passes the request one level down.
+impl Forward for ImapTagNext {
+    fn forward<V, W, B>(io: Io<V>, ask: (), answer: Answer<'_, W, B>) -> impl Future<Output = ()>
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        forward::owned::<Self, _, _, _, _>(io, ask, answer)
     }
 }
 
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits on
-/// `Err`, evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! imap_try {
-    ($coroutine:expr, $frag:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::ImapCoroutine::resume($coroutine, $frag, $arg) {
-            $crate::coroutine::ImapCoroutineState::Yielded(y) => {
-                return $crate::coroutine::ImapCoroutineState::Yielded(y.into());
-            }
-            $crate::coroutine::ImapCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::ImapCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::ImapCoroutineState::Complete(Ok(value)) => value,
-        }
-    };
-}
+/// What every IMAP command asks: bytes and tags.
+pub trait ImapIo: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext> {}
 
-#[cfg(test)]
-mod tests {
-    use alloc::format;
+impl<V: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext>> ImapIo for V {}
 
-    use crate::coroutine::*;
+/// What opening an IMAP session asks: a command's, plus the connection
+/// and its TLS upgrade.
+pub trait ImapSessionIo: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
-    #[test]
-    fn debug_of_a_write_prints_its_length_only() {
-        let yielded = ImapYield::WantsWrite(b"A1 LOGIN alice secret\r\n".to_vec());
-        assert_eq!("WantsWrite(23 octets)", format!("{yielded:?}"));
+impl<V: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V {}
+
+vocab! {
+    Imap, ImapYield, ImapOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+        TlsUpgrade(NetTlsUpgrade),
+        Tag(ImapTagNext),
     }
 }

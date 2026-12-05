@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP APPEND coroutine returning only the APPENDUID pair (NonZeroU32).
 //! Lighter than [`crate::rfc3501::append::ImapMessageAppend`]; drops EXISTS.
 //!

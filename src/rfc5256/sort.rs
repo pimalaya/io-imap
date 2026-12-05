@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP SORT coroutine ([`ImapMessageSort`]) with a client-side
 //! fallback.
 //!

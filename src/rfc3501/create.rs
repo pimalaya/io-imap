@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP CREATE coroutine creating a new mailbox.
 //!
 //! # Example

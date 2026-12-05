@@ -6,72 +6,63 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::examine::{ImapMailboxExamine, ImapMailboxExamineOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::examine::{ImapMailboxExamineOptions, imap_mailbox_examine},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMailboxExamineOptions::default();
-//! let mut coroutine = ImapMailboxExamine::new(mailbox, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let coroutine = pin!(imap_mailbox_examine(Io::<Imap>::new(), Handle(0), mailbox, opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let data = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("EXAMINE only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{data:?}");
+//! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::fmt;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{string::String, string::ToString, vec::Vec};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::{CommandBody, SelectParameter},
-        mailbox::Mailbox,
-        response::{Code, Data, StatusBody, StatusKind, Tagged},
-    },
+use imap_codec::imap_types::{
+    command::{CommandBody, SelectParameter},
+    mailbox::Mailbox,
 };
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    imap_try,
+    coroutine::ImapIo,
     rfc3501::{
         mailbox::encode_inplace,
-        select::{ImapMailboxSelectData, ImapMailboxSelectFetch, uid_ranges},
+        select::{ImapMailboxSelectData, ImapMailboxSelectFetch},
     },
-    send::*,
+    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
 };
 
 /// Decoded EXAMINE response (alias of [`ImapMailboxSelectData`]).
@@ -100,189 +91,82 @@ pub enum ImapMailboxExamineError {
     Send(#[from] ImapSendError),
 }
 
-/// Options for [`ImapMailboxExamine::new`].
+imap_command_error!(ImapMailboxExamineError);
+
+/// Options for [`imap_mailbox_examine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMailboxExamineOptions {
     /// SELECT/EXAMINE parameters (RFC 4466), e.g. CONDSTORE/QRESYNC.
     pub parameters: Vec<SelectParameter>,
 }
 
-/// I/O-free IMAP EXAMINE coroutine.
-pub struct ImapMailboxExamine {
-    state: State,
-}
+/// Opens `mailbox` read-only with `EXAMINE`; `opts.parameters` opts into
+/// CONDSTORE/QRESYNC extras.
+pub async fn imap_mailbox_examine<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    mut mailbox: Mailbox<'_>,
+    opts: ImapMailboxExamineOptions,
+) -> Result<ImapCommandOutput<ExamineData>, ImapMailboxExamineError> {
+    encode_inplace(&mut mailbox);
 
-impl ImapMailboxExamine {
-    /// Builds an EXAMINE coroutine opening `mailbox` read-only;
-    /// `opts.parameters` opts into CONDSTORE/QRESYNC extras.
-    pub fn new(mut mailbox: Mailbox<'static>, opts: ImapMailboxExamineOptions) -> Self {
-        encode_inplace(&mut mailbox);
+    let body = CommandBody::Examine {
+        mailbox,
+        parameters: opts.parameters,
+    };
 
-        let body = CommandBody::Examine {
-            mailbox,
-            parameters: opts.parameters,
-        };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let mut out = imap_send(io, handle, body).await?;
+    let completion = out.completed::<ImapMailboxExamineError>()?.code.clone();
+    let mailbox = ExamineData::from_exchange(&mut out, completion.as_ref());
 
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMailboxExamine {
-    type Yield = ImapYield;
-    type Return = Result<ImapOutput<ExamineData>, ImapMailboxExamineError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-                let alerts = out.alerts();
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxExamineError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxExamineError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut output = ExamineData::default();
-
-                for data in out.data {
-                    match data {
-                        Data::Flags(flags) => output.flags = Some(flags),
-                        Data::Exists(count) => output.exists = Some(count),
-                        Data::Recent(count) => output.recent = Some(count),
-                        Data::Fetch { seq, items } => {
-                            output.changed.push(ExamineFetch { seq, items });
-                        }
-                        Data::Vanished {
-                            earlier,
-                            known_uids,
-                        } if earlier => {
-                            output.vanished_earlier.extend(uid_ranges(&known_uids));
-                        }
-                        _ => {}
-                    }
-                }
-
-                output.read_access_code(body.code.as_ref());
-
-                for StatusBody { kind, code, .. } in out.untagged {
-                    if let StatusKind::Ok = kind {
-                        output.read_access_code(code.as_ref());
-
-                        match code {
-                            Some(Code::Unseen(seq)) => output.unseen = Some(seq),
-                            Some(Code::PermanentFlags(flags)) => {
-                                output.permanent_flags = Some(flags)
-                            }
-                            Some(Code::UidNext(uid)) => output.uid_next = Some(uid),
-                            Some(Code::UidValidity(uid)) => output.uid_validity = Some(uid),
-                            Some(Code::HighestModSeq(modseq)) => {
-                                output.highest_mod_seq = Some(modseq.get());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(ImapOutput {
-                        data: output,
-                        alerts,
-                        skipped: out.skipped,
-                        partial: out.partial,
-                    })),
-                    StatusKind::No => {
-                        let err = ImapMailboxExamineError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxExamineError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send examine"),
-        }
-    }
+    Ok(out.output(mailbox))
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::examine::*,
+    };
 
-    use crate::rfc3501::examine::*;
+    fn examine(
+        steps: &[Step<'_>],
+    ) -> Result<ImapCommandOutput<ExamineData>, ImapMailboxExamineError> {
+        let opts = ImapMailboxExamineOptions::default();
+        let examine = imap_mailbox_examine(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
+        script(examine, steps)
+    }
 
     #[test]
     fn success_collects_response() {
-        let mut examine = ImapMailboxExamine::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxExamineOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* FLAGS (\\Seen)\r\n\
+            * 42 EXISTS\r\n\
+            * 7 RECENT\r\n\
+            * OK [UIDVALIDITY 1700] uid validity\r\n\
+            A1 OK [READ-ONLY] EXAMINE completed\r\n";
+        let data = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)])
+            .unwrap()
+            .data;
 
-        expect_wants_tag(&mut examine, &mut frag);
-        let bytes = expect_wants_write(&mut examine, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("EXAMINE INBOX"));
-
-        expect_wants_read(&mut examine, &mut frag);
-
-        let reply = format!(
-            "* FLAGS (\\Seen)\r\n\
-             * 42 EXISTS\r\n\
-             * 7 RECENT\r\n\
-             * OK [UIDVALIDITY 1700] uid validity\r\n\
-             {tag} OK [READ-ONLY] EXAMINE completed\r\n",
-        );
-        let data = expect_complete_ok(&mut examine, &mut frag, reply.as_bytes()).data;
         assert_eq!(Some(42), data.exists);
         assert_eq!(Some(7), data.recent);
         assert_eq!(1700, data.uid_validity.expect("uid validity").get());
         assert!(data.flags.is_some());
+        assert_eq!(Some(true), data.read_only);
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut examine = ImapMailboxExamine::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxExamineOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO mailbox does not exist\r\n";
+        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut examine, &mut frag);
-        let bytes = expect_wants_write(&mut examine, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut examine, &mut frag);
-
-        let reply = format!("{tag} NO mailbox does not exist\r\n");
-        let err = expect_complete_err(&mut examine, &mut frag, reply.as_bytes());
         let ImapMailboxExamineError::No(text) = err else {
             panic!("expected ImapMailboxExamineError::No, got {err:?}");
         };
@@ -291,20 +175,9 @@ mod tests {
 
     #[test]
     fn tagged_bad_returns_bad_error() {
-        let mut examine = ImapMailboxExamine::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxExamineOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 BAD EXAMINE syntax error\r\n";
+        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut examine, &mut frag);
-        let bytes = expect_wants_write(&mut examine, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut examine, &mut frag);
-
-        let reply = format!("{tag} BAD EXAMINE syntax error\r\n");
-        let err = expect_complete_err(&mut examine, &mut frag, reply.as_bytes());
         let ImapMailboxExamineError::Bad(text) = err else {
             panic!("expected ImapMailboxExamineError::Bad, got {err:?}");
         };
@@ -313,73 +186,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut examine = ImapMailboxExamine::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            ImapMailboxExamineOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut examine, &mut frag);
-        let _ = expect_wants_write(&mut examine, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut examine, &mut frag);
-
-        let err = expect_complete_err(&mut examine, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxExamineError::Bye(text) = err else {
             panic!("expected ImapMailboxExamineError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxExamine, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxExamine,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxExamine, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMailboxExamine,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapOutput<ExamineData> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxExamine,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxExamineError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

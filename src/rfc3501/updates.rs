@@ -2,7 +2,7 @@
 //!
 //! What a server reports of the selected mailbox on its own, in the
 //! response to any command (RFC 3501 §7). Returned by
-//! [`super::noop::ImapNoop`] and [`super::check::ImapMailboxCheck`].
+//! [`super::noop::imap_noop`] and [`super::check::imap_mailbox_check`].
 
 use core::{num::NonZeroU32, ops::RangeInclusive};
 

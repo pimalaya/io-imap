@@ -1,0 +1,256 @@
+//! The AUTHENTICATE exchange shared by every SASL mechanism (RFC 3501
+//! §6.2.2, RFC 4959): the mechanism computes, this module writes and
+//! reads. Also the steps every authentication ends with, LOGIN's
+//! included: the capability refresh and the ID round-trip.
+//!
+//! Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-6.2.2>
+
+use alloc::{string::ToString, vec::Vec};
+
+use imap_codec::{
+    AuthenticateDataCodec,
+    imap_types::{
+        auth::{AuthMechanism, AuthenticateData},
+        command::CommandBody,
+        core::{IString, NString, Tag},
+        response::{Capability, CommandContinuationRequest, StatusKind},
+        secret::Secret,
+    },
+};
+use io_free::{io::Io, net::Handle};
+use io_sasl::coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield};
+use log::{debug, trace};
+
+use crate::{
+    coroutine::ImapIo,
+    rfc2971::id::{ImapServerIdError, ImapServerIdOptions, imap_server_id},
+    rfc3501::capability::{ImapCapabilityGetError, capability_from, imap_capability_get},
+    send::{ImapCommandError, ImapSendBudget, ImapStatusError, imap_send_message, imap_send_with},
+};
+
+/// The ID parameters sent after authentication: an empty list sends
+/// `ID NIL`.
+pub(crate) type ImapAutoId = Option<Vec<(IString<'static>, NString<'static>)>>;
+
+/// How the error of an AUTHENTICATE coroutine reports its failures.
+pub(crate) trait ImapAuthFailure<M: SaslCoroutine>:
+    ImapCommandError + From<M::Error> + From<ImapCapabilityGetError> + From<ImapServerIdError>
+{
+    /// The server refused the exchange with NO.
+    ///
+    /// A mechanism holding why (the JSON of a rejected token, sent in a
+    /// challenge) gives it up once told the exchange is over.
+    fn refused(mechanism: &mut M, status: ImapStatusError) -> Self {
+        let _ = mechanism;
+        Self::no(status)
+    }
+
+    /// The server completed the command without the continuation request
+    /// the exchange needed.
+    fn expected_continuation() -> Self;
+
+    /// The server accepted before asking for the credentials held back.
+    fn unexpected_ok() -> Self;
+}
+
+/// The policy of an AUTHENTICATE exchange.
+pub(crate) struct ImapAuthPolicy {
+    /// Whether the initial response travels inline (SASL-IR, RFC 4959).
+    pub initial_request: bool,
+    /// Whether to fetch the capabilities when the completion carries
+    /// none.
+    pub ensure_capabilities: bool,
+    /// The ID round-trip to chain once authenticated.
+    pub auto_id: ImapAutoId,
+}
+
+/// Runs the AUTHENTICATE exchange of `mechanism` under `name`, within
+/// the budget of the commands sent before authentication.
+///
+/// The initial response travels inline only when the server was found
+/// to support RFC 4959, a decision taken before the exchange; otherwise
+/// it answers the empty challenge. With it inlined, a challenge carries
+/// what only the mechanism reads (an OAuth rejection JSON), and the
+/// tagged response may end the exchange at once. Without it, a server
+/// accepting first never asked for what it is authenticating.
+///
+/// A mechanism refusing a challenge cancels the exchange with `*`. The
+/// mechanism is told the exchange ended rather than dropped, so that a
+/// mechanism with something left to verify refuses a success it cannot
+/// prove.
+pub(crate) async fn imap_authenticate<V, M, E>(
+    io: Io<V>,
+    handle: Handle,
+    name: AuthMechanism<'static>,
+    mut mechanism: M,
+    policy: ImapAuthPolicy,
+) -> Result<Vec<Capability<'static>>, E>
+where
+    V: ImapIo,
+    M: SaslCoroutine,
+    E: ImapAuthFailure<M>,
+{
+    let budget = ImapSendBudget::PRE_AUTH;
+    let payload = sasl_resume::<M, E>(&mut mechanism, SaslArg::None)?;
+
+    let (initial_response, mut pending) = match payload {
+        Some(payload) if policy.initial_request => (Some(Secret::new(payload.into())), None),
+        payload => (None, payload),
+    };
+
+    let inlined = pending.is_none();
+
+    let body = CommandBody::Authenticate {
+        mechanism: name,
+        initial_response,
+    };
+
+    trace!("send IMAP command {}", body.name());
+    let mut out = imap_send_with(io, handle, body, budget).await?;
+    let mut first = true;
+
+    loop {
+        if let Some(bye) = &out.bye {
+            return Err(E::bye(bye.text.to_string()));
+        }
+
+        if let Some(cr) = out.continuation_request.take() {
+            let payload = match pending.take() {
+                Some(payload) => payload,
+                None => match sasl_resume::<M, E>(&mut mechanism, SaslArg::Input(&challenge(cr))) {
+                    Ok(payload) => payload.unwrap_or_default(),
+                    Err(err) => return Err(auth_cancel(io, handle, out.tag, err).await),
+                },
+            };
+
+            debug!("send authentication data");
+            let data = AuthenticateData::r#continue(payload);
+            let codec = AuthenticateDataCodec::new();
+            out = imap_send_message(io, handle, &codec, &data, out.tag, budget).await?;
+            first = false;
+            continue;
+        }
+
+        let Some(tagged) = &out.tagged else {
+            return Err(match first {
+                true => E::expected_continuation(),
+                false => E::missing_tagged(),
+            });
+        };
+
+        match tagged.body.kind {
+            StatusKind::Ok if first && !inlined => return Err(E::unexpected_ok()),
+            StatusKind::Ok => {}
+            StatusKind::No => {
+                let status = tagged.body.clone().into();
+                return Err(E::refused(&mut mechanism, status));
+            }
+            StatusKind::Bad => return Err(E::bad(tagged.body.clone().into())),
+        }
+
+        sasl_resume::<M, E>(&mut mechanism, SaslArg::Done)?;
+
+        let observed = capability_from(tagged.body.code.as_ref(), &out);
+        return imap_auth_done(
+            io,
+            handle,
+            observed,
+            policy.ensure_capabilities,
+            policy.auto_id,
+        )
+        .await;
+    }
+}
+
+/// Ends a successful authentication: fetches the capabilities when asked
+/// and none were observed, then sends ID when asked.
+pub(crate) async fn imap_auth_done<V, E>(
+    io: Io<V>,
+    handle: Handle,
+    observed: Option<Vec<Capability<'static>>>,
+    ensure_capabilities: bool,
+    auto_id: ImapAutoId,
+) -> Result<Vec<Capability<'static>>, E>
+where
+    V: ImapIo,
+    E: From<ImapCapabilityGetError> + From<ImapServerIdError>,
+{
+    debug!("authenticated");
+    let mut capability = observed.unwrap_or_default();
+
+    if ensure_capabilities && capability.is_empty() {
+        debug!("fetch capabilities");
+        capability = imap_capability_get(io, handle).await?;
+    }
+
+    if let Some(parameters) = auto_id {
+        debug!("send id");
+        let parameters = (!parameters.is_empty()).then_some(parameters);
+        imap_server_id(io, handle, ImapServerIdOptions { parameters }).await?;
+    }
+
+    Ok(capability)
+}
+
+/// Resumes a mechanism, returning the payload it wants written.
+pub(crate) fn sasl_resume<M, E>(mechanism: &mut M, arg: SaslArg<'_>) -> Result<Option<Vec<u8>>, E>
+where
+    M: SaslCoroutine,
+    E: From<M::Error>,
+{
+    match mechanism.resume(arg) {
+        SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => Ok(Some(payload)),
+        SaslCoroutineState::Yielded(SaslYield::WantsRead) => Ok(None),
+        SaslCoroutineState::Complete(result) => result.map(|()| None).map_err(Into::into),
+    }
+}
+
+/// Sends the `*` cancelling the exchange tagged `tag` and reads its
+/// tagged reply, then gives back `err`, the error of the mechanism that
+/// refused, whatever the reply: an unanswered cancellation must not hide
+/// why the mechanism refused.
+async fn auth_cancel<V: ImapIo, E>(io: Io<V>, handle: Handle, tag: Tag<'static>, err: E) -> E {
+    debug!("cancel exchange");
+
+    let codec = AuthenticateDataCodec::new();
+    let data = AuthenticateData::Cancel;
+    let budget = ImapSendBudget::PRE_AUTH;
+
+    if let Err(err) = imap_send_message(io, handle, &codec, &data, tag, budget).await {
+        debug!("cancellation got no reply: {err}");
+    }
+
+    err
+}
+
+/// The decoded challenge of a continuation request, empty when it holds
+/// none.
+fn challenge(cr: CommandContinuationRequest<'static>) -> Vec<u8> {
+    match cr {
+        CommandContinuationRequest::Base64(data) => data.into_owned(),
+        CommandContinuationRequest::Basic(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use imap_codec::imap_types::core::Tag;
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step::*, script},
+        },
+        sasl::exchange::*,
+    };
+
+    #[test]
+    fn unanswered_cancellation_returns_the_given_error() {
+        let tag = Tag::try_from("A1").expect("valid tag");
+        let cancel = auth_cancel(Io::<Imap>::new(), HANDLE, tag, "refused");
+        let err = script(cancel, &[Write(b"*\r\n"), Read(b"")]);
+
+        assert_eq!("refused", err);
+    }
+}

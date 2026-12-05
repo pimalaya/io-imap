@@ -15,7 +15,7 @@ use log::trace;
 
 /// Rewrites `mbox` to its modified UTF-7 wire form; no-op on Inbox
 /// and on pure ASCII names without `&`.
-pub(crate) fn encode_inplace(mbox: &mut Mailbox<'static>) {
+pub(crate) fn encode_inplace(mbox: &mut Mailbox<'_>) {
     let Mailbox::Other(other) = mbox else { return };
 
     let bytes: &[u8] = other.inner().as_ref();
@@ -42,7 +42,7 @@ pub(crate) fn encode_inplace(mbox: &mut Mailbox<'static>) {
 ///
 /// iCloud answers `BAD Parse Error` to an LSUB pattern sent as a bare
 /// `list-char` token, which every server must read quoted as well.
-pub(crate) fn encode_list_inplace(pattern: &mut ListMailbox<'static>) {
+pub(crate) fn encode_list_inplace(pattern: &mut ListMailbox<'_>) {
     let bytes: &[u8] = match &*pattern {
         ListMailbox::Token(token) => token.as_ref(),
         ListMailbox::String(string) => string.as_ref(),

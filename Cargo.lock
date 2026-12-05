@@ -636,6 +636,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#04713853f393577fd136519add6adb8f16b1171d"
+
+[[package]]
 name = "io-http"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -661,6 +666,7 @@ dependencies = [
  "env_logger",
  "hmac",
  "imap-codec",
+ "io-free",
  "io-oauth",
  "io-sasl",
  "log",

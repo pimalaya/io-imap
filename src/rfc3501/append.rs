@@ -1,7 +1,7 @@
 //! IMAP APPEND coroutine returning the EXISTS count and APPENDUID pair.
 //!
-//! Buffered: the whole message is held in memory. For large messages, stream
-//! it with [`super::append_stream::ImapMessageAppendStream`] instead.
+//! Buffered: the whole message is held in memory. For large messages,
+//! stream it with [`super::append_stream`] instead.
 //!
 //! # Example
 //!
@@ -9,70 +9,69 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::append::{ImapMessageAppend, ImapMessageAppendOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::append::{ImapMessageAppendOptions, imap_message_append},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let message = b"From: a@b\r\nSubject: hi\r\n\r\nhello".to_vec();
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMessageAppendOptions::default();
-//! let mut coroutine = ImapMessageAppend::new(mailbox, message, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let append = imap_message_append(Io::<Imap>::new(), Handle(0), mailbox, message, opts);
+//! let coroutine = pin!(append);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let (exists, appenduid) = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("APPEND only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
+//! let (exists, appenduid) = output.unwrap();
 //! println!("exists={exists:?} appenduid={appenduid:?}");
 //! ```
 
-use core::fmt;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{string::String, string::ToString, vec::Vec};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::Literal,
-        datetime::DateTime,
-        extensions::binary::LiteralOrLiteral8,
-        flag::Flag,
-        mailbox::Mailbox,
-        response::{Code, Data, StatusKind, Tagged},
-    },
+use imap_codec::imap_types::{
+    command::CommandBody,
+    core::Literal,
+    datetime::DateTime,
+    extensions::binary::LiteralOrLiteral8,
+    flag::Flag,
+    mailbox::Mailbox,
+    response::{Code, Data},
 };
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::mailbox::encode_inplace, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::mailbox::encode_inplace,
+    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+};
 
 /// `(EXISTS count, APPENDUID (uid_validity, uid))`.
 pub type ImapMessageAppendOutput = (Option<u32>, Option<(u32, u32)>);
@@ -97,6 +96,8 @@ pub enum ImapMessageAppendError {
     Send(#[from] ImapSendError),
 }
 
+imap_command_error!(ImapMessageAppendError);
+
 /// Options shared by the buffered and streaming APPEND coroutines.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMessageAppendOptions {
@@ -114,199 +115,118 @@ pub struct ImapMessageAppendOptions {
     pub non_sync: bool,
 }
 
-/// I/O-free buffered IMAP APPEND coroutine.
-pub struct ImapMessageAppend {
-    state: State,
-}
+/// Appends the whole `message` to `mailbox` with `APPEND`.
+///
+/// The message is moved into the command, so the encoder's copy is the
+/// only one added to the heap; the command is logged by name only.
+pub async fn imap_message_append<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    mut mailbox: Mailbox<'_>,
+    message: Vec<u8>,
+    opts: ImapMessageAppendOptions,
+) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
+    encode_inplace(&mut mailbox);
 
-impl ImapMessageAppend {
-    /// Builds an APPEND coroutine appending the whole `message` to
-    /// `mailbox`.
-    pub fn new(
-        mut mailbox: Mailbox<'static>,
-        message: Vec<u8>,
-        opts: ImapMessageAppendOptions,
-    ) -> Self {
-        encode_inplace(&mut mailbox);
+    let literal = if opts.non_sync {
+        Literal::unvalidated_non_sync(message)
+    } else {
+        Literal::unvalidated(message)
+    };
 
-        let literal = if opts.non_sync {
-            Literal::unvalidated_non_sync(message)
-        } else {
-            Literal::unvalidated(message)
-        };
+    let body = CommandBody::Append {
+        mailbox,
+        flags: opts.flags,
+        date: opts.date,
+        message: LiteralOrLiteral8::Literal(literal),
+    };
 
-        let body = CommandBody::Append {
-            mailbox,
-            flags: opts.flags,
-            date: opts.date,
-            message: LiteralOrLiteral8::Literal(literal),
-        };
+    trace!("send IMAP command {}", body.name());
 
-        // NOTE: never log the arguments, they hold the whole message.
-        trace!("send IMAP command {}", body.name());
+    let out = imap_send(io, handle, body).await?;
+    let completion = out.completed::<ImapMessageAppendError>()?;
 
-        let state = State::Send(ImapSend::command(body));
+    let appenduid = match completion.code {
+        Some(Code::AppendUid { uid_validity, uid }) => Some((uid_validity.get(), uid.get())),
+        _ => None,
+    };
 
-        Self { state }
-    }
-}
+    let exists = out.data.iter().rev().find_map(|data| match data {
+        Data::Exists(count) => Some(*count),
+        _ => None,
+    });
 
-impl ImapCoroutine for ImapMessageAppend {
-    type Yield = ImapYield;
-    type Return = Result<ImapMessageAppendOutput, ImapMessageAppendError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMessageAppendError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMessageAppendError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut exists = None;
-
-                for data in out.data {
-                    if let Data::Exists(seq) = data {
-                        exists = Some(seq);
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => {
-                        let appenduid =
-                            if let Some(Code::AppendUid { uid_validity, uid }) = body.code {
-                                Some((uid_validity.get(), uid.get()))
-                            } else {
-                                None
-                            };
-                        ImapCoroutineState::Complete(Ok((exists, appenduid)))
-                    }
-                    StatusKind::No => {
-                        let err = ImapMessageAppendError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMessageAppendError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send append"),
-        }
-    }
+    Ok((exists, appenduid))
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use alloc::string::ToString;
 
-    use alloc::{borrow::ToOwned, format};
+    use imap_codec::imap_types::response::StatusKind;
+    use io_free::io::Io;
 
-    use crate::rfc3501::append::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::append::*,
+    };
 
+    fn append(
+        opts: ImapMessageAppendOptions,
+        steps: &[Step<'_>],
+    ) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
+        let io = Io::<Imap>::new();
+        let append = imap_message_append(io, HANDLE, Mailbox::Inbox, b"hi".to_vec(), opts);
+        script(append, steps)
+    }
+
+    /// Synchronising literal: the body waits for `+`, a write of its
+    /// own.
     #[test]
     fn sync_success_with_appenduid_returns_pair() {
-        let mut append = ImapMessageAppend::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            b"hi".to_vec(),
-            ImapMessageAppendOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 APPEND INBOX {2}\r\n"),
+            Read(b"+ go\r\n"),
+            Write(b"hi"),
+            Write(b"\r\n"),
+            Read(b"* 1 EXISTS\r\nA1 OK [APPENDUID 1700000000 7] APPEND completed\r\n"),
+        ];
+        let (exists, appenduid) = append(Default::default(), &steps).unwrap();
 
-        expect_wants_tag(&mut append, &mut frag);
-        let header = expect_wants_write(&mut append, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&header).expect("utf8 header");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("APPEND INBOX"));
-        assert!(line.ends_with("{2}\r\n"));
-
-        // NOTE: synchronising literal: wait for `+`, then send the
-        // body, a write of its own.
-        expect_wants_read(&mut append, &mut frag, None);
-        let body = expect_wants_write(&mut append, &mut frag, Some(b"+ go\r\n"));
-        assert_eq!(body, b"hi");
-        let end = expect_wants_write(&mut append, &mut frag, None);
-        assert_eq!(end, b"\r\n");
-        expect_wants_read(&mut append, &mut frag, None);
-
-        let reply = format!("* 1 EXISTS\r\n{tag} OK [APPENDUID 1700000000 7] APPEND completed\r\n");
-        let (exists, appenduid) =
-            expect_complete_ok(&mut append, &mut frag, Some(reply.as_bytes()));
         assert_eq!(Some(1), exists);
         assert_eq!(Some((1700000000, 7)), appenduid);
     }
 
     #[test]
     fn non_sync_sends_body_without_waiting() {
-        let mut append = ImapMessageAppend::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            b"hi".to_vec(),
-            ImapMessageAppendOptions {
-                non_sync: true,
-                ..Default::default()
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let opts = ImapMessageAppendOptions {
+            non_sync: true,
+            ..Default::default()
+        };
+        let steps = [
+            Write(b"A1 APPEND INBOX {2+}\r\n"),
+            Write(b"hi"),
+            Write(b"\r\n"),
+            Read(b"A1 OK APPEND completed\r\n"),
+        ];
+        let (exists, appenduid) = append(opts, &steps).unwrap();
 
-        expect_wants_tag(&mut append, &mut frag);
-        let header = expect_wants_write(&mut append, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&header).expect("utf8 header");
-        let tag = first_word(line).to_owned();
-        assert!(line.ends_with("{2+}\r\n"));
-
-        let body = expect_wants_write(&mut append, &mut frag, None);
-        assert_eq!(body, b"hi");
-        let end = expect_wants_write(&mut append, &mut frag, None);
-        assert_eq!(end, b"\r\n");
-        expect_wants_read(&mut append, &mut frag, None);
-
-        let reply = format!("{tag} OK APPEND completed\r\n");
-        let (exists, appenduid) =
-            expect_complete_ok(&mut append, &mut frag, Some(reply.as_bytes()));
         assert!(exists.is_none());
         assert!(appenduid.is_none());
     }
 
+    /// The server rejects at the continuation point.
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut append = ImapMessageAppend::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            b"hi".to_vec(),
-            ImapMessageAppendOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 APPEND INBOX {2}\r\n"),
+            Read(b"A1 NO [TRYCREATE] mailbox does not exist\r\n"),
+        ];
+        let err = append(Default::default(), &steps).unwrap_err();
 
-        expect_wants_tag(&mut append, &mut frag);
-        let header = expect_wants_write(&mut append, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&header).expect("utf8 header")).to_owned();
-
-        // NOTE: the server rejects at the continuation point.
-        expect_wants_read(&mut append, &mut frag, None);
-
-        let reply = format!("{tag} NO [TRYCREATE] mailbox does not exist\r\n");
-        let err = expect_complete_err(&mut append, &mut frag, Some(reply.as_bytes()));
         assert_eq!(
             "IMAP APPEND failed: NO mailbox does not exist",
             err.to_string()
@@ -322,74 +242,15 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut append = ImapMessageAppend::new(
-            "INBOX".try_into().expect("valid mailbox"),
-            b"hi".to_vec(),
-            ImapMessageAppendOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 APPEND INBOX {2}\r\n"),
+            Read(b"* BYE shutting down\r\n"),
+        ];
+        let err = append(Default::default(), &steps).unwrap_err();
 
-        expect_wants_tag(&mut append, &mut frag);
-        let _ = expect_wants_write(&mut append, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut append, &mut frag, None);
-
-        let err = expect_complete_err(&mut append, &mut frag, Some(b"* BYE shutting down\r\n"));
         let ImapMessageAppendError::Bye(text) = err else {
             panic!("expected ImapMessageAppendError::Bye, got {err:?}");
         };
         assert_eq!(text, "shutting down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMessageAppend, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMessageAppend,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMessageAppend, frag: &mut Fragmentizer, arg: Option<&[u8]>) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMessageAppend,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapMessageAppendOutput {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMessageAppend,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapMessageAppendError {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

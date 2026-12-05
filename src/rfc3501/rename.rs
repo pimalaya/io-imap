@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP RENAME coroutine renaming a mailbox.
 //!
 //! # Example

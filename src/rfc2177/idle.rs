@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP IDLE coroutine yielding mailbox change events.
 //!
 //! # Example

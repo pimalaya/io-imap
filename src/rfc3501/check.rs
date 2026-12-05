@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP CHECK coroutine requesting a mailbox checkpoint.
 //!
 //! # Example

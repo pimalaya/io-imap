@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP MOVE coroutine surfacing the optional COPYUID code.
 //!
 //! # Example

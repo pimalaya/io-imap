@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP FETCH body-stream coroutine: fetches one message body and streams
 //! it straight to the caller's sink instead of buffering it whole.
 //!

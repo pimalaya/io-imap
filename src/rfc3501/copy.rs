@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP COPY coroutine surfacing the optional COPYUID code.
 //!
 //! # Example

@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! Blocking IMAP client wrapping a `Read + Write` stream with a
 //! per-connection [`Fragmentizer`] and tag generator, and one method
 //! per coroutine.

@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "rustls-ring", "scram"]
-client = ["dep:base64-codec", "dep:chrono", "dep:mime-rs", "io-sasl/client"]
+client = ["dep:base64-codec", "dep:chrono", "dep:io-free", "dep:mime-rs", "io-sasl/client"]
 server = ["io-sasl/server"]
 std = ["client", "imap-codec/tag_generator"]
 scram = ["client", "io-sasl/scram"]
@@ -83,6 +83,7 @@ anyhow = { version = "1", optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
 imap-codec = { version = "2.0.0-alpha.10", features = ["ext_condstore_qresync", "ext_id", "ext_login_referrals", "ext_mailbox_referrals", "ext_metadata", "ext_namespace", "ext_utf8", "quirk", "quirk_crlf_relaxed", "quirk_id_empty_to_nil", "starttls"] }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
 mime-rs = { version = "0.2", default-features = false, features = ["base64", "encoding"], optional = true }
@@ -91,3 +92,6 @@ rand = { version = "0.10", default-features = false, features = ["thread_rng"], 
 secrecy = { version = "0.10", default-features = false }
 thiserror = { version = "2", default-features = false }
 url = { version = "2.2", default-features = false, optional = true }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }

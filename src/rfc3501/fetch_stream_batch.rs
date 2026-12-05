@@ -1,3 +1,4 @@
+#![cfg(any())]
 //! IMAP batched FETCH body-stream coroutine: fetches the bodies of a whole
 //! sequence set in **one** command and streams each straight to a per-message
 //! sink, so N bodies cost one round trip instead of N.
