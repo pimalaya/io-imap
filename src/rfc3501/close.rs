@@ -1,4 +1,3 @@
-#![cfg(any())]
 //! IMAP CLOSE coroutine: expunge \Deleted and unselect.
 //!
 //! # Example
@@ -7,60 +6,56 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::close::ImapMailboxClose,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::close::imap_mailbox_close,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapMailboxClose::new();
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let coroutine = pin!(imap_mailbox_close(Io::<Imap>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("CLOSE only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
 
-use core::fmt;
+use alloc::string::String;
 
-use alloc::string::{String, ToString};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        response::{StatusKind, Tagged},
-    },
-};
+use imap_codec::imap_types::command::CommandBody;
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::create::imap_send_ok,
+    send::{ImapSendError, ImapStatusError, imap_command_error},
+};
 
 /// Failure causes during the IMAP CLOSE flow.
 #[derive(Clone, Debug, Error)]
@@ -82,120 +77,46 @@ pub enum ImapMailboxCloseError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP CLOSE coroutine.
-pub struct ImapMailboxClose {
-    state: State,
-}
+imap_command_error!(ImapMailboxCloseError);
 
-impl ImapMailboxClose {
-    /// Builds a CLOSE coroutine expunging `\Deleted` messages and
-    /// unselecting the mailbox.
-    pub fn new() -> Self {
-        let body = CommandBody::Close;
+/// Expunges the `\Deleted` messages of the selected mailbox and
+/// unselects it with `CLOSE`.
+pub async fn imap_mailbox_close<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<(), ImapMailboxCloseError> {
+    let body = CommandBody::Close;
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl Default for ImapMailboxClose {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ImapCoroutine for ImapMailboxClose {
-    type Yield = ImapYield;
-    type Return = Result<(), ImapMailboxCloseError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxCloseError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxCloseError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(())),
-                    StatusKind::No => {
-                        let err = ImapMailboxCloseError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxCloseError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send close"),
-        }
-    }
+    imap_send_ok(io, handle, body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format, vec::Vec};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::close::*,
+    };
 
-    use crate::rfc3501::close::*;
+    fn close(steps: &[Step<'_>]) -> Result<(), ImapMailboxCloseError> {
+        script(imap_mailbox_close(Io::<Imap>::new(), HANDLE), steps)
+    }
 
     #[test]
     fn success_returns_ok() {
-        let mut close = ImapMailboxClose::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut close, &mut frag);
-        let bytes = expect_wants_write(&mut close, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("CLOSE"));
-
-        expect_wants_read(&mut close, &mut frag);
-
-        let reply = format!("{tag} OK CLOSE completed\r\n");
-        expect_complete_ok(&mut close, &mut frag, reply.as_bytes());
+        close(&[Write(b"A1 CLOSE\r\n"), Read(b"A1 OK CLOSE completed\r\n")]).unwrap();
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut close = ImapMailboxClose::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO no mailbox selected\r\n";
+        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut close, &mut frag);
-        let bytes = expect_wants_write(&mut close, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut close, &mut frag);
-
-        let reply = format!("{tag} NO no mailbox selected\r\n");
-        let err = expect_complete_err(&mut close, &mut frag, reply.as_bytes());
         let ImapMailboxCloseError::No(text) = err else {
             panic!("expected ImapMailboxCloseError::No, got {err:?}");
         };
@@ -204,17 +125,9 @@ mod tests {
 
     #[test]
     fn tagged_bad_returns_bad_error() {
-        let mut close = ImapMailboxClose::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 BAD CLOSE syntax error\r\n";
+        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut close, &mut frag);
-        let bytes = expect_wants_write(&mut close, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut close, &mut frag);
-
-        let reply = format!("{tag} BAD CLOSE syntax error\r\n");
-        let err = expect_complete_err(&mut close, &mut frag, reply.as_bytes());
         let ImapMailboxCloseError::Bad(text) = err else {
             panic!("expected ImapMailboxCloseError::Bad, got {err:?}");
         };
@@ -223,66 +136,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut close = ImapMailboxClose::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut close, &mut frag);
-        let _ = expect_wants_write(&mut close, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut close, &mut frag);
-
-        let err = expect_complete_err(&mut close, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxCloseError::Bye(text) = err else {
             panic!("expected ImapMailboxCloseError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxClose, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxClose,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxClose, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ImapMailboxClose, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxClose,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxCloseError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

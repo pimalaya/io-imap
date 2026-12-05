@@ -1,4 +1,3 @@
-#![cfg(any())]
 //! IMAP SUBSCRIBE coroutine adding a mailbox to the subscription list.
 //!
 //! # Example
@@ -7,62 +6,58 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::subscribe::ImapMailboxSubscribe,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::subscribe::imap_mailbox_subscribe,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let mailbox = "Archive".try_into().unwrap();
-//! let mut coroutine = ImapMailboxSubscribe::new(mailbox);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let coroutine = pin!(imap_mailbox_subscribe(io, Handle(0), mailbox));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("SUBSCRIBE only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
 
-use core::fmt;
+use alloc::string::String;
 
-use alloc::string::{String, ToString};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        mailbox::Mailbox,
-        response::{StatusKind, Tagged},
-    },
-};
+use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::mailbox::encode_inplace, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::{create::imap_send_ok, mailbox::encode_inplace},
+    send::{ImapSendError, ImapStatusError, imap_command_error},
+};
 
 /// Failure causes during the IMAP SUBSCRIBE flow.
 #[derive(Clone, Debug, Error)]
@@ -84,116 +79,53 @@ pub enum ImapMailboxSubscribeError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP SUBSCRIBE coroutine.
-pub struct ImapMailboxSubscribe {
-    state: State,
-}
+imap_command_error!(ImapMailboxSubscribeError);
 
-impl ImapMailboxSubscribe {
-    /// Builds a SUBSCRIBE coroutine adding `mailbox` to the subscription
-    /// list.
-    pub fn new(mut mailbox: Mailbox<'static>) -> Self {
-        encode_inplace(&mut mailbox);
+/// Adds `mailbox` to the subscription list with `SUBSCRIBE`.
+pub async fn imap_mailbox_subscribe<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    mut mailbox: Mailbox<'_>,
+) -> Result<(), ImapMailboxSubscribeError> {
+    encode_inplace(&mut mailbox);
 
-        let body = CommandBody::Subscribe { mailbox };
+    let body = CommandBody::Subscribe { mailbox };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMailboxSubscribe {
-    type Yield = ImapYield;
-    type Return = Result<(), ImapMailboxSubscribeError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxSubscribeError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxSubscribeError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(())),
-                    StatusKind::No => {
-                        let err = ImapMailboxSubscribeError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxSubscribeError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send subscribe"),
-        }
-    }
+    imap_send_ok(io, handle, body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format, vec::Vec};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::subscribe::*,
+    };
 
-    use crate::rfc3501::subscribe::*;
+    fn subscribe(steps: &[Step<'_>]) -> Result<(), ImapMailboxSubscribeError> {
+        let mailbox = "Archive".try_into().expect("valid mailbox");
+        script(
+            imap_mailbox_subscribe(Io::<Imap>::new(), HANDLE, mailbox),
+            steps,
+        )
+    }
 
     #[test]
     fn success_returns_ok() {
-        let mut sub = ImapMailboxSubscribe::new("Archive".try_into().expect("valid mailbox"));
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut sub, &mut frag);
-        let bytes = expect_wants_write(&mut sub, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("SUBSCRIBE Archive"));
-
-        expect_wants_read(&mut sub, &mut frag);
-
-        let reply = format!("{tag} OK SUBSCRIBE completed\r\n");
-        expect_complete_ok(&mut sub, &mut frag, reply.as_bytes());
+        let reply = b"A1 OK SUBSCRIBE completed\r\n";
+        subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap();
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut sub = ImapMailboxSubscribe::new("Archive".try_into().expect("valid mailbox"));
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO mailbox does not exist\r\n";
+        let err = subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut sub, &mut frag);
-        let bytes = expect_wants_write(&mut sub, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut sub, &mut frag);
-
-        let reply = format!("{tag} NO mailbox does not exist\r\n");
-        let err = expect_complete_err(&mut sub, &mut frag, reply.as_bytes());
         let ImapMailboxSubscribeError::No(text) = err else {
             panic!("expected ImapMailboxSubscribeError::No, got {err:?}");
         };
@@ -202,66 +134,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut sub = ImapMailboxSubscribe::new("Archive".try_into().expect("valid mailbox"));
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut sub, &mut frag);
-        let _ = expect_wants_write(&mut sub, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut sub, &mut frag);
-
-        let err = expect_complete_err(&mut sub, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxSubscribeError::Bye(text) = err else {
             panic!("expected ImapMailboxSubscribeError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxSubscribe, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxSubscribe,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxSubscribe, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ImapMailboxSubscribe, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxSubscribe,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxSubscribeError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

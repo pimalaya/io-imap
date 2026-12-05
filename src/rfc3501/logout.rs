@@ -1,4 +1,3 @@
-#![cfg(any())]
 //! IMAP LOGOUT coroutine terminating the session.
 //!
 //! # Example
@@ -7,58 +6,53 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::logout::ImapLogout,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::logout::imap_logout,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapLogout::new();
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let coroutine = pin!(imap_logout(Io::<Imap>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("LOGOUT only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
 
-use core::fmt;
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        response::{StatusKind, Tagged},
-    },
-};
+use imap_codec::imap_types::{command::CommandBody, response::StatusKind};
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{ImapSendError, ImapStatusError, imap_send},
+};
 
 /// Failure causes during the IMAP LOGOUT flow.
 #[derive(Clone, Debug, Error)]
@@ -77,220 +71,93 @@ pub enum ImapLogoutError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP LOGOUT coroutine.
-pub struct ImapLogout {
-    state: State,
-}
+/// Terminates the session with `LOGOUT`.
+///
+/// The BYE of the server precedes the completion (RFC 3501 §6.1.3): the
+/// exchange reads on past it to that completion, and a server closing the
+/// stream right after its BYE has logged out as well.
+pub async fn imap_logout<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), ImapLogoutError> {
+    let body = CommandBody::Logout;
+    trace!("send IMAP command {body:?}");
 
-impl ImapLogout {
-    /// Builds a LOGOUT coroutine terminating the session.
-    pub fn new() -> Self {
-        let body = CommandBody::Logout;
+    let out = imap_send(io, handle, body).await?;
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
+    if out.bye.is_none() {
+        return Err(ImapLogoutError::MissingBye);
     }
-}
 
-impl Default for ImapLogout {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    let Some(tagged) = out.tagged else {
+        return Ok(());
+    };
 
-impl ImapCoroutine for ImapLogout {
-    type Yield = ImapYield;
-    type Return = Result<(), ImapLogoutError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if out.bye.is_none() {
-                    return ImapCoroutineState::Complete(Err(ImapLogoutError::MissingBye));
-                }
-
-                // NOTE: a server closing right after its BYE has logged out.
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    return ImapCoroutineState::Complete(Ok(()));
-                };
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(())),
-                    StatusKind::No => {
-                        let err = ImapLogoutError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapLogoutError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send logout"),
-        }
+    match tagged.body.kind {
+        StatusKind::Ok => Ok(()),
+        StatusKind::No => Err(ImapLogoutError::No(tagged.body.into())),
+        StatusKind::Bad => Err(ImapLogoutError::Bad(tagged.body.into())),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format, vec::Vec};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::logout::*,
+    };
 
-    use crate::rfc3501::logout::*;
+    fn logout(steps: &[Step<'_>]) -> Result<(), ImapLogoutError> {
+        script(imap_logout(Io::<Imap>::new(), HANDLE), steps)
+    }
 
     #[test]
     fn success_returns_ok() {
-        let mut logout = ImapLogout::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut logout, &mut frag);
-        let bytes = expect_wants_write(&mut logout, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("LOGOUT"));
-
-        expect_wants_read(&mut logout, &mut frag);
-
-        let reply = format!("* BYE bye\r\n{tag} OK LOGOUT completed\r\n");
-        expect_complete_ok(&mut logout, &mut frag, reply.as_bytes());
+        let reply = b"* BYE bye\r\nA1 OK LOGOUT completed\r\n";
+        logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap();
     }
 
     #[test]
     fn bye_and_completion_in_two_reads_return_ok() {
-        let mut logout = ImapLogout::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut logout, &mut frag);
-        let _ = expect_wants_write(&mut logout, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut logout, &mut frag);
-
-        match logout.resume(&mut frag, Some(b"* BYE bye\r\n")) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        expect_complete_ok(&mut logout, &mut frag, b"A1 OK LOGOUT completed\r\n");
+        let steps = [
+            Write(b"A1 LOGOUT\r\n"),
+            Read(b"* BYE bye\r\n"),
+            Read(b"A1 OK LOGOUT completed\r\n"),
+        ];
+        logout(&steps).unwrap();
     }
 
     #[test]
     fn bye_then_eof_returns_ok() {
-        let mut logout = ImapLogout::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut logout, &mut frag);
-        let _ = expect_wants_write(&mut logout, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut logout, &mut frag);
-
-        match logout.resume(&mut frag, Some(b"* BYE bye\r\n")) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        expect_complete_ok(&mut logout, &mut frag, b"");
+        logout(&[Write(b"A1 LOGOUT\r\n"), Read(b"* BYE bye\r\n"), Read(b"")]).unwrap();
     }
 
     #[test]
     fn missing_bye_returns_missing_bye_error() {
-        let mut logout = ImapLogout::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 OK LOGOUT completed\r\n";
+        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut logout, &mut frag);
-        let bytes = expect_wants_write(&mut logout, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut logout, &mut frag);
-
-        let reply = format!("{tag} OK LOGOUT completed\r\n");
-        let err = expect_complete_err(&mut logout, &mut frag, reply.as_bytes());
         assert!(matches!(err, ImapLogoutError::MissingBye));
     }
 
     #[test]
     fn tagged_bad_returns_bad_error() {
-        let mut logout = ImapLogout::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE bye\r\nA1 BAD LOGOUT not allowed\r\n";
+        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut logout, &mut frag);
-        let bytes = expect_wants_write(&mut logout, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut logout, &mut frag);
-
-        let reply = format!("* BYE bye\r\n{tag} BAD LOGOUT not allowed\r\n");
-        let err = expect_complete_err(&mut logout, &mut frag, reply.as_bytes());
         let ImapLogoutError::Bad(text) = err else {
             panic!("expected ImapLogoutError::Bad, got {err:?}");
         };
         assert_eq!(text.text, "LOGOUT not allowed");
     }
 
-    fn expect_wants_tag(cor: &mut ImapLogout, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
+    /// Without a BYE, the end of the stream fails the exchange.
+    #[test]
+    fn eof_before_bye_returns_eof_error() {
+        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(b"")]).unwrap_err();
 
-    fn expect_wants_write(
-        cor: &mut ImapLogout,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapLogout, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ImapLogout, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapLogout,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapLogoutError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
+        assert!(matches!(err, ImapLogoutError::Send(ImapSendError::Eof)));
     }
 }

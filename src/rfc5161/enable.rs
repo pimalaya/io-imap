@@ -1,4 +1,3 @@
-#![cfg(any())]
 //! IMAP ENABLE coroutine returning the server's ENABLED list.
 //!
 //! # Example
@@ -7,70 +6,62 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{
-//!         fragmentizer::Fragmentizer,
-//!         imap_types::core::{TagGenerator, Vec1},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc5161::enable::imap_extension_enable,
+//!     types::{
+//!         core::{TagGenerator, Vec1},
+//!         extensions::enable::CapabilityEnable,
 //!     },
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc5161::enable::ImapExtensionEnable,
-//!     types::extensions::enable::CapabilityEnable,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let capabilities =
-//!     Vec1::try_from(vec![CapabilityEnable::CondStore]).unwrap();
-//! let mut coroutine = ImapExtensionEnable::new(capabilities);
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! let enabled = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(enabled)) => break enabled,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let caps = Vec1::try_from(vec![CapabilityEnable::CondStore]).unwrap();
+//! let io = Io::<Imap>::new();
+//! let coroutine = pin!(imap_extension_enable(io, Handle(0), caps));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("ENABLE only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{enabled:?}");
+//! println!("{:?}", output.unwrap());
 //! ```
 
-use core::fmt;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{string::String, string::ToString, vec::Vec};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::Vec1,
-        extensions::enable::CapabilityEnable,
-        response::{Data, StatusKind, Tagged},
-    },
+use imap_codec::imap_types::{
+    command::CommandBody, core::Vec1, extensions::enable::CapabilityEnable, response::Data,
 };
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+};
 
 /// Failure causes during the IMAP ENABLE flow.
 #[derive(Clone, Debug, Error)]
@@ -92,143 +83,76 @@ pub enum ImapExtensionEnableError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP ENABLE coroutine.
-pub struct ImapExtensionEnable {
-    state: State,
-}
+imap_command_error!(ImapExtensionEnableError);
 
-impl ImapExtensionEnable {
-    /// Creates a coroutine that ENABLEs the given capabilities and
-    /// returns the server's ENABLED list.
-    pub fn new(capabilities: Vec1<CapabilityEnable<'static>>) -> Self {
-        let body = CommandBody::Enable { capabilities };
+/// Enables `capabilities` with `ENABLE`, returning the server's ENABLED
+/// list, `None` when it sent none.
+pub async fn imap_extension_enable<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    capabilities: Vec1<CapabilityEnable<'_>>,
+) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapExtensionEnableError> {
+    let body = CommandBody::Enable { capabilities };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let out = imap_send(io, handle, body).await?;
+    out.completed::<ImapExtensionEnableError>()?;
 
-        let state = State::Send(ImapSend::command(body));
+    let enabled = out.data.into_iter().rev().find_map(|data| match data {
+        Data::Enabled { capabilities } => Some(capabilities),
+        _ => None,
+    });
 
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapExtensionEnable {
-    type Yield = ImapYield;
-    type Return = Result<Option<Vec<CapabilityEnable<'static>>>, ImapExtensionEnableError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapExtensionEnableError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapExtensionEnableError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut enabled = None;
-                for data in out.data {
-                    if let Data::Enabled { capabilities } = data {
-                        enabled = Some(capabilities);
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(enabled)),
-                    StatusKind::No => {
-                        let err = ImapExtensionEnableError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapExtensionEnableError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send enable"),
-        }
-    }
+    Ok(enabled)
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use alloc::vec;
 
-    use alloc::{borrow::ToOwned, format, vec, vec::Vec};
+    use io_free::io::Io;
 
-    use crate::rfc5161::enable::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc5161::enable::*,
+    };
 
-    fn caps() -> Vec1<CapabilityEnable<'static>> {
-        Vec1::try_from(vec![CapabilityEnable::CondStore]).expect("one cap")
+    fn enable(
+        steps: &[Step<'_>],
+    ) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapExtensionEnableError> {
+        let caps = Vec1::try_from(vec![CapabilityEnable::CondStore]).expect("one cap");
+        script(
+            imap_extension_enable(Io::<Imap>::new(), HANDLE, caps),
+            steps,
+        )
     }
 
     #[test]
     fn success_returns_enabled_list() {
-        let mut enable = ImapExtensionEnable::new(caps());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut enable, &mut frag);
-        let bytes = expect_wants_write(&mut enable, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("ENABLE CONDSTORE"));
-
-        expect_wants_read(&mut enable, &mut frag);
-
-        let reply = format!("* ENABLED CONDSTORE\r\n{tag} OK ENABLE completed\r\n");
-        let enabled = expect_complete_ok(&mut enable, &mut frag, reply.as_bytes())
+        let reply = b"* ENABLED CONDSTORE\r\nA1 OK ENABLE completed\r\n";
+        let enabled = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)])
+            .unwrap()
             .expect("server returned ENABLED");
+
         assert_eq!(1, enabled.len());
     }
 
     #[test]
     fn success_without_enabled_returns_none() {
-        let mut enable = ImapExtensionEnable::new(caps());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 OK ENABLE completed\r\n";
+        let enabled = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut enable, &mut frag);
-        let bytes = expect_wants_write(&mut enable, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut enable, &mut frag);
-
-        let reply = format!("{tag} OK ENABLE completed\r\n");
-        let enabled = expect_complete_ok(&mut enable, &mut frag, reply.as_bytes());
         assert!(enabled.is_none());
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut enable = ImapExtensionEnable::new(caps());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO CONDSTORE not supported\r\n";
+        let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut enable, &mut frag);
-        let bytes = expect_wants_write(&mut enable, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut enable, &mut frag);
-
-        let reply = format!("{tag} NO CONDSTORE not supported\r\n");
-        let err = expect_complete_err(&mut enable, &mut frag, reply.as_bytes());
         let ImapExtensionEnableError::No(text) = err else {
             panic!("expected ImapExtensionEnableError::No, got {err:?}");
         };
@@ -237,70 +161,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut enable = ImapExtensionEnable::new(caps());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut enable, &mut frag);
-        let _ = expect_wants_write(&mut enable, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut enable, &mut frag);
-
-        let err = expect_complete_err(&mut enable, &mut frag, b"* BYE going down\r\n");
         let ImapExtensionEnableError::Bye(text) = err else {
             panic!("expected ImapExtensionEnableError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapExtensionEnable, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapExtensionEnable,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapExtensionEnable, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapExtensionEnable,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Option<Vec<CapabilityEnable<'static>>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapExtensionEnable,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapExtensionEnableError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

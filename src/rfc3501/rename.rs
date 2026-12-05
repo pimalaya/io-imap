@@ -1,4 +1,3 @@
-#![cfg(any())]
 //! IMAP RENAME coroutine renaming a mailbox.
 //!
 //! # Example
@@ -7,63 +6,59 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::rename::ImapMailboxRename,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::rename::imap_mailbox_rename,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let from = "Old".try_into().unwrap();
 //! let to = "New".try_into().unwrap();
-//! let mut coroutine = ImapMailboxRename::new(from, to);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let coroutine = pin!(imap_mailbox_rename(io, Handle(0), from, to));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("RENAME only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
-//! }
+//! };
+//!
+//! output.unwrap();
 //! ```
 
-use core::fmt;
+use alloc::string::String;
 
-use alloc::string::{String, ToString};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        mailbox::Mailbox,
-        response::{StatusKind, Tagged},
-    },
-};
+use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::mailbox::encode_inplace, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::{create::imap_send_ok, mailbox::encode_inplace},
+    send::{ImapSendError, ImapStatusError, imap_command_error},
+};
 
 /// Failure causes during the IMAP RENAME flow.
 #[derive(Clone, Debug, Error)]
@@ -85,122 +80,56 @@ pub enum ImapMailboxRenameError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP RENAME coroutine.
-pub struct ImapMailboxRename {
-    state: State,
-}
+imap_command_error!(ImapMailboxRenameError);
 
-impl ImapMailboxRename {
-    /// Builds a RENAME coroutine renaming mailbox `from` to `to`.
-    pub fn new(mut from: Mailbox<'static>, mut to: Mailbox<'static>) -> Self {
-        encode_inplace(&mut from);
-        encode_inplace(&mut to);
+/// Renames mailbox `from` to `to` with `RENAME`.
+pub async fn imap_mailbox_rename<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    mut from: Mailbox<'_>,
+    mut to: Mailbox<'_>,
+) -> Result<(), ImapMailboxRenameError> {
+    encode_inplace(&mut from);
+    encode_inplace(&mut to);
 
-        let body = CommandBody::Rename { from, to };
+    let body = CommandBody::Rename { from, to };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMailboxRename {
-    type Yield = ImapYield;
-    type Return = Result<(), ImapMailboxRenameError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxRenameError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxRenameError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(())),
-                    StatusKind::No => {
-                        let err = ImapMailboxRenameError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxRenameError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send rename"),
-        }
-    }
+    imap_send_ok(io, handle, body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format, vec::Vec};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::rename::*,
+    };
 
-    use crate::rfc3501::rename::*;
+    fn rename(steps: &[Step<'_>]) -> Result<(), ImapMailboxRenameError> {
+        let from = "Old".try_into().expect("valid mailbox");
+        let to = "New".try_into().expect("valid mailbox");
+        script(
+            imap_mailbox_rename(Io::<Imap>::new(), HANDLE, from, to),
+            steps,
+        )
+    }
 
     #[test]
     fn success_returns_ok() {
-        let mut rename = ImapMailboxRename::new(
-            "Old".try_into().expect("valid mailbox"),
-            "New".try_into().expect("valid mailbox"),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut rename, &mut frag);
-        let bytes = expect_wants_write(&mut rename, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("RENAME Old New"));
-
-        expect_wants_read(&mut rename, &mut frag);
-
-        let reply = format!("{tag} OK RENAME completed\r\n");
-        expect_complete_ok(&mut rename, &mut frag, reply.as_bytes());
+        let reply = b"A1 OK RENAME completed\r\n";
+        rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap();
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut rename = ImapMailboxRename::new(
-            "Old".try_into().expect("valid mailbox"),
-            "New".try_into().expect("valid mailbox"),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO target mailbox already exists\r\n";
+        let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut rename, &mut frag);
-        let bytes = expect_wants_write(&mut rename, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut rename, &mut frag);
-
-        let reply = format!("{tag} NO target mailbox already exists\r\n");
-        let err = expect_complete_err(&mut rename, &mut frag, reply.as_bytes());
         let ImapMailboxRenameError::No(text) = err else {
             panic!("expected ImapMailboxRenameError::No, got {err:?}");
         };
@@ -209,69 +138,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut rename = ImapMailboxRename::new(
-            "Old".try_into().expect("valid mailbox"),
-            "New".try_into().expect("valid mailbox"),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut rename, &mut frag);
-        let _ = expect_wants_write(&mut rename, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut rename, &mut frag);
-
-        let err = expect_complete_err(&mut rename, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxRenameError::Bye(text) = err else {
             panic!("expected ImapMailboxRenameError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxRename, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxRename,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxRename, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ImapMailboxRename, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxRename,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxRenameError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }
