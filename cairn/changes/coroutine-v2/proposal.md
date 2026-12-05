@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: coroutine-v2
-status: active
+status: landed
 created: 2026-12-05
 ---
 

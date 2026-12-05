@@ -7,28 +7,28 @@ capability: mailbox-watch
 
 ## Requirements
 
-### Requirement: IDLE reads what it is resumed with
+### Requirement: IDLE hands over what each read completes
 
-While idling, the IDLE coroutine SHALL take the bytes it is resumed with, and yield the responses they complete as an event, before it acts on its `done` flag or its refresh timer. It SHALL yield no event for a read that completed no response.
+While idling, the IDLE coroutine SHALL hand over the responses each read completes as an event, through `ImapIdleEmit`, before it reads again or acts on the host's interruption. It SHALL hand over no event for a read that completed no response, and a response an interruption split in two SHALL reach the event of DONE whole.
 
-#### Scenario: Notification arriving with the wakeup that ends the IDLE
+#### Scenario: Notification read before the interruption
 
-- **WHEN** `done` is set and the coroutine is resumed with `* 5 EXISTS`
-- **THEN** it yields an event holding the EXISTS, and writes `DONE` on the next resume
+- **WHEN** a read brings `* 5 EXISTS` and the host interrupts the next read
+- **THEN** the EXISTS is handed over as an event, then `DONE` is written
 
 #### Scenario: Read ending inside a line
 
-- **WHEN** the coroutine is resumed with `* 5 EXI`
-- **THEN** it asks for another read, and yields the EXISTS once `STS` and the line end arrive
+- **WHEN** a read brings `* 5 EXI` and the host interrupts the next read
+- **THEN** no event is handed over, and the EXISTS reaches the event of DONE once `STS` and the line end arrive
 
 ### Requirement: Data read while an IDLE ends is an event
 
-The untagged responses read between `DONE` and its tagged completion SHALL be yielded as an event before the coroutine completes or, on a timer refresh, re-issues IDLE. A refresh whose `done` flag was set meanwhile completes instead of idling again.
+The untagged responses read between `DONE` and its tagged completion SHALL be handed over as an event before the coroutine completes or, on a refresh, issues IDLE again. The host interrupting a read while a refresh waits for the completion of its `DONE` SHALL fail the IDLE, the exchange left mid-way.
 
 #### Scenario: Message delivered during a refresh
 
 - **WHEN** a refresh wrote `DONE` and reads `* 24 EXISTS`, then the tagged `OK`
-- **THEN** the coroutine yields an event holding the EXISTS before asking for the tag of the next IDLE
+- **THEN** the coroutine hands over an event holding the EXISTS before asking for the tag of the next IDLE
 
 ### Requirement: IDLE handles a BYE and an undecodable line as a send does
 
@@ -42,7 +42,7 @@ A BYE read while idling SHALL end the coroutine with `ImapIdleError::Bye` carryi
 #### Scenario: Undecodable untagged line
 
 - **WHEN** an idling coroutine reads `* FLAGS (OIB-Seen-[Gmail]/All Mail)`, then `* 5 EXISTS`
-- **THEN** it yields an event holding the EXISTS alone
+- **THEN** it hands over an event holding the EXISTS alone
 
 ### Requirement: The watch wakes on mailbox data only
 
@@ -102,22 +102,22 @@ A whole-mailbox re-read whose FETCH skipped a line for not decoding, or recovere
 
 ### Requirement: A watch tells when its mailbox is open
 
-`ImapMailboxWatch::opened` SHALL be false until an EXAMINE of the watch succeeds and passes the watch's checks (UIDVALIDITY present, HIGHESTMODSEQ present on the QRESYNC path, UIDVALIDITY unchanged on a resume), and true from then on. An ENABLE alone SHALL NOT open the watch.
+A watch SHALL ask `ImapMailboxWatchOpen` once, when an EXAMINE of the watch succeeds and passes its checks (UIDVALIDITY present, HIGHESTMODSEQ present on the QRESYNC path, UIDVALIDITY unchanged on a resume), and never before. An ENABLE alone SHALL NOT open the watch.
 
 #### Scenario: Examined
 
 - **WHEN** a watch reads the `OK` of its EXAMINE, with a UIDVALIDITY
-- **THEN** `opened` is true when it writes its baseline FETCH
+- **THEN** it asks `ImapMailboxWatchOpen` before it writes its baseline FETCH
 
 #### Scenario: Refused
 
 - **WHEN** a watch, new or resumed, with or without QRESYNC, reads `NO` to its EXAMINE
-- **THEN** it fails with `Examine` and `opened` stays false
+- **THEN** it fails with `Examine` without asking `ImapMailboxWatchOpen`
 
 #### Scenario: Recreated mailbox
 
 - **WHEN** a resumed watch reads an EXAMINE announcing another UIDVALIDITY
-- **THEN** it fails with `UidValidityChanged` and `opened` stays false
+- **THEN** it fails with `UidValidityChanged` without asking `ImapMailboxWatchOpen`
 
 ### Requirement: Only what ENABLED lists is enabled
 

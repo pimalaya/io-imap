@@ -36,15 +36,15 @@ Snapshot of master (8e37f78), all features: 457 tests (362 unit in src, 1 append
 
 ## F. Himalaya
 
-- [ ] Adapter on the new client, suite identical
-- [ ] Send-and-file through `pim_mail_send`, SMTP sender and IMAP store; `pim_mail_send_check` read before I/O
-- [ ] Tests for the rules at risk: copy failing after a send, `--no-save`, the copy's flags, the saved id, a store without the capability, error codes
-- [ ] Lines deleted against added
+- [x] Adapter on the new client, suite identical (Himalaya 0ae0c600: 900 tests as on f677c382; 57 commands against local Dovecot and Stalwart, `--json` and exit codes identical but for server-assigned values)
+- [-] Send-and-file through `pim_mail_send`: dropped, owner ruling A (2026-12-05), see "For step F"
+- [-] Tests for the rules at risk: dropped with it
+- [-] Lines deleted against added: measured by reading, none deleted, so the criterion would trip
 
 ## G. Close
 
-- [ ] Live on the Fastmail test account, on the owner's word
-- [ ] Fold into cairn/spec, log, CHANGELOG; report beside io-pim's
+- [x] Live, on the owner's word to push (2026-12-05): CI run 47557643408 ran the live suites green, Fastmail 1, Stalwart 2, Gmail 4, Outlook 3
+- [x] Fold into cairn/spec, log, CHANGELOG; report beside io-pim's
 
 ## Tests of master not kept as they were
 
@@ -110,4 +110,4 @@ Each test of master is kept under its name unless listed here.
 
 - The backend's id is the UID of APPENDUID only. Himalaya's IMAP `add_message` falls back, on a server without UIDPLUS, to a SELECT and a SEARCH by Message-ID; the backend selects nothing (decision 2), so on such a server the send-and-file path would report no id where Himalaya reports one today. Owner ruling (2026-12-05): Himalaya keeps its fallback (SELECT, then SEARCH by Message-ID) when `pim_mail_send` reports `Filed(None)`, so the `--json` output stays the same.
 - A refused APPEND (NO, BAD) is `PimError::Refused` and keeps the session; any other APPEND failure is `PimError::Failed` and closes it.
-- Step F stopped before send and file (2026-12-05): see Himalaya cairn/changes/imap-on-io-free/tasks.md, "Stopped before send and file" (one TLS and proxy per host, a second IMAP session per send, no line deleted).
+- Step F stopped before send and file (2026-12-05): see Himalaya cairn/changes/imap-on-io-free/tasks.md, "Stopped before send and file" (one TLS and proxy per host, a second IMAP session per send, no line deleted). Owner ruling A (2026-12-05): F ends at the adapter, the copy stays on the storage session; a host serving several backends, each with its own network settings, is the next io-pim round.

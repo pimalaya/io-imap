@@ -9,26 +9,17 @@ capability: coroutines
 
 ### Requirement: Command tags come from the caller
 
-A coroutine never generates a command tag. Before writing each tagged command, it yields `WantsTag` and builds the command from the tag the caller resumes it with. A composite starts each sub-coroutine with no input, so bytes answering one command are never read as the next command's tag.
-
-#### Scenario: Tag answered
-
-- **WHEN** a coroutine yields `WantsTag` and is resumed with `A1`
-- **THEN** it yields `WantsWrite` with a command tagged `A1`
-
-#### Scenario: Tag missing or invalid
-
-- **WHEN** a coroutine yields `WantsTag` and is resumed with nothing, or with bytes that are not a valid tag
-- **THEN** it completes with `MissingTag` or `InvalidTag`
+Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` and build the command from the tag the host replies, a typed `Tag` that can be neither missing nor invalid. The std clients SHALL answer it from a tag generator they own.
 
 #### Scenario: Chained command
 
-- **WHEN** a composite's command completes on the bytes the caller resumed it with, and the composite chains another command
-- **THEN** it yields `WantsTag` for that command instead of reading those bytes as its tag
+- **GIVEN** an AUTHENTICATE completing on the bytes it read, and a CAPABILITY chained after it
+- **WHEN** the exchange of the CAPABILITY starts
+- **THEN** it asks the tag request instead of reading those bytes as its tag
 
 ### Requirement: The bare core is no_std
 
-Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. Only the `std` feature pulls std, including the imap-types tag generator `ImapClientStd` answers `WantsTag` with; the rand dependency that draws a SCRAM nonce comes with the TLS features, which compile the only code using it.
+Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. Only the `std` feature pulls std, with pimalaya-stream, the imap-types tag generator the std client answers tags with, and the rand dependency that draws a SCRAM nonce.
 
 #### Scenario: Bare build
 
@@ -108,7 +99,7 @@ A send SHALL collect the untagged data and status responses read before its comp
 
 ### Requirement: The raw passthrough returns the responses as received
 
-`ImapRaw` SHALL return every response read until the tagged completion of every command sent, in the order received, one entry per response framed by the `Fragmentizer`, each holding its exact octets: its lines with their CRLF and its literals as sent. A line inside a literal SHALL NOT start a response. A response past the `Fragmentizer` size limit SHALL fail the exchange with `MessageTooLong`.
+`imap_raw` SHALL return every response read until the tagged completion of every command sent, in the order received, one entry per response framed as every exchange frames them, each holding its exact octets: its lines with their CRLF and its literals as sent. A line inside a literal SHALL NOT start a response. A response past `ImapRawOptions::max_message_len` octets (100 MiB by default) SHALL fail the exchange with `MessageTooLong`. `imap_raw_tags` SHALL refuse, without I/O, the batches `imap_raw` refuses before writing.
 
 #### Scenario: Latin-1 literal
 
@@ -122,12 +113,12 @@ A send SHALL collect the untagged data and status responses read before its comp
 
 #### Scenario: Response past the read limit
 
-- **WHEN** a raw exchange reads a response longer than the `Fragmentizer` size limit
+- **WHEN** a raw exchange reads a response past `max_message_len` octets
 - **THEN** it fails with `MessageTooLong`
 
 ### Requirement: A LOGOUT ends on its completion, not on its BYE
 
-An untagged BYE ends an exchange at once, the server closing the session, except for LOGOUT, whose BYE precedes its tagged completion (RFC 3501 section 6.1.3): a LOGOUT send SHALL read on to that completion, and the LOGOUT succeeds as well when the stream ends after the BYE.
+An untagged BYE ends an exchange at once, the server closing the session, except for LOGOUT, whose BYE precedes its tagged completion (RFC 3501 section 6.1.3): a LOGOUT send SHALL read on to that completion, and the LOGOUT succeeds as well when the stream ends or fails after the BYE.
 
 #### Scenario: BYE and completion in two reads
 
@@ -136,17 +127,29 @@ An untagged BYE ends an exchange at once, the server closing the session, except
 
 #### Scenario: Stream closed after the BYE
 
-- **WHEN** a LOGOUT reads `* BYE bye`, then the end of the stream
+- **WHEN** a LOGOUT reads `* BYE bye`, then the end of the stream or a failed read
 - **THEN** it completes with success
 
 ### Requirement: Bytes read past a completion stay with the connection
 
-A FETCH body stream SHALL hand the bytes it read past its tagged completion or BYE to the connection's fragmentizer, where the next exchange reads them.
+Every exchange SHALL consume the responses of its own command only, up to its tagged completion, a BYE (but for a LOGOUT) or a continuation request, leaving the bytes past it in the host's read buffer, where the next exchange on the stream reads them; a LOGOUT takes a BYE already read past its completion. Before writing a tagged command, an exchange SHALL take the whole responses already in the buffer: the untagged ones join it, while a completion or a continuation request, which cannot answer a command not yet sent, is skipped. STARTTLS SHALL discard the whole lines read past the greeting before its command.
 
 #### Scenario: BYE behind the completion
 
 - **WHEN** a FETCH body stream reads `A1 OK done` followed by `* BYE bye` in the same read
-- **THEN** it completes, and the fragmentizer holds `* BYE bye`
+- **THEN** it completes, and the host's buffer holds `* BYE bye`
+
+#### Scenario: A continuation request read early
+
+- **GIVEN** a NOOP whose completion came with `+ go` in the same read
+- **WHEN** an APPEND of a synchronising literal follows
+- **THEN** it writes its line and waits for a continuation request read after it before writing the literal
+
+#### Scenario: A completion read early
+
+- **GIVEN** a NOOP whose completion came with `A2 OK early` in the same read
+- **WHEN** the next command is tagged `A2`
+- **THEN** it reads on, and completes on the `A2` completion read after its line
 
 ### Requirement: A refused command reports its response code
 
@@ -238,7 +241,7 @@ FETCH over a sequence set, STORE, SEARCH, SORT, THREAD, STATUS, LIST, LSUB, EXPU
 
 ### Requirement: A literal is written uncopied
 
-A send SHALL drop the command once it is encoded, and yield each literal as the payload of a write of its own, moved out of the encoded command: a line is never appended to a literal, nor a literal to a line. A buffered APPEND given a message it owns SHALL add no more than one copy of it to the heap, the one its encoder makes.
+A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-free's `WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND given a message it owns SHALL add no more than one copy of it to the heap, the one its encoder makes.
 
 #### Scenario: Synchronising literal
 
@@ -257,21 +260,12 @@ A send SHALL drop the command once it is encoded, and yield each literal as the 
 
 ### Requirement: An error carries the first octets of a response
 
-The errors holding a response that did not decode, poisoned the fragmentizer or exceeded its size limit, in a send, the greeting and IDLE, SHALL carry its first 1024 octets at most.
+The errors holding a response that did not decode or exceeded its bound, in a send, the greeting and IDLE, SHALL carry its first 1024 octets at most.
 
 #### Scenario: Undecodable line of 64 KiB
 
 - **WHEN** a send reads a tagged line of 64 KiB that does not decode
 - **THEN** it fails with `DecodingFailure` holding the first 1024 octets of the line
-
-### Requirement: A write shows its length only
-
-The `Debug` of `ImapYield` and of `ImapSessionOpenYield` SHALL print the number of octets of a write, never the octets.
-
-#### Scenario: LOGIN command
-
-- **WHEN** the yield of the write `A1 LOGIN alice secret` is formatted for debugging
-- **THEN** it reads `WantsWrite(23 octets)`
 
 ### Requirement: URL errors show scheme, host and port only
 
@@ -284,16 +278,16 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 
 ### Requirement: A SCRAM exchange needs a client nonce
 
-`ImapAuthScramSha256::new` SHALL fail with `EmptyNonce` on credentials carrying an empty client nonce, as SHALL a session opened with them. A nonce shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail the first resume with the `InvalidNonce` error of the mechanism. Only `ImapClientStd::connect` draws a nonce for credentials left without one.
+`imap_auth_scram_sha256` SHALL fail with `EmptyNonce` on credentials carrying an empty client nonce, as SHALL a session opened with them. A nonce shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism. Both fail before anything is written. Only `ImapClientStd::connect` draws a nonce for credentials left without one.
 
 #### Scenario: Empty nonce
 
-- **WHEN** the coroutine is built from credentials whose nonce is empty
-- **THEN** the constructor fails with `EmptyNonce`, and nothing is written
+- **WHEN** the coroutine runs with credentials whose nonce is empty
+- **THEN** it fails with `EmptyNonce`, and nothing is written
 
 #### Scenario: Short nonce
 
-- **WHEN** the coroutine is built from credentials whose nonce holds 17 bytes and is resumed
+- **WHEN** the coroutine runs with credentials whose nonce holds 17 bytes
 - **THEN** it fails with `InvalidNonce`, and nothing is written
 
 ### Requirement: A SCRAM iteration count is bounded
@@ -318,3 +312,37 @@ AUTHENTICATE PLAIN and SCRAM-SHA-256 SHALL send, or derive from, the SASLprep fo
 
 - **WHEN** an AUTHENTICATE PLAIN is given a password holding a soft hyphen (U+00AD)
 - **THEN** the password goes out without it
+
+### Requirement: Coroutines on io-free
+
+Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, the tag request), with no transport of its own.
+
+#### Scenario: One host for IMAP and SMTP
+
+- **GIVEN** an application vocabulary embedding io-free's network group and IMAP's tag request
+- **WHEN** an IMAP and an SMTP coroutine run over it
+- **THEN** one host answers both
+
+### Requirement: STARTTLS refuses an injection itself
+
+The STARTTLS coroutine SHALL fail with `Injection` when bytes follow its tagged OK, leaving them unread, so that no caller upgrades the stream past them.
+
+#### Scenario: Plaintext behind the OK
+
+- **GIVEN** a server answering `A1 OK begin TLS` followed by `* injected` in the same read
+- **WHEN** the coroutine reads the answer
+- **THEN** it fails with `Injection`, and `* injected` stays unread in the host's buffer
+
+### Requirement: A response is bounded by the budget
+
+A response SHALL be framed in the host's read buffer, its literals included, and SHALL fail the exchange with `MessageTooLong` once it grows past the `message` bound of the exchange's budget, 100 MiB by default and 1 MiB before authentication. The greeting SHALL be bounded as the commands sent before authentication.
+
+#### Scenario: A literal announced past the bound
+
+- **GIVEN** a budget of 32 octets per response
+- **WHEN** a response announces a literal of 99999999999999999999 octets
+- **THEN** the exchange fails with `MessageTooLong` before holding more than the bound and a read
+
+### Requirement: STARTTLS needs a host name
+
+Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOverUnix` before connecting, as over TLS it fails with `StartTlsOverTls`.
