@@ -62,3 +62,8 @@ Each test of master is kept under its name unless listed here.
 - `rfc7677::auth_scram_sha_256::tests::short_nonce_fails_the_first_resume` → `short_nonce_fails_before_writing`, same reason.
 - `sasl::auth_cancel::tests::unanswered_cancellation_returns_the_given_error` → `sasl::exchange::tests::unanswered_cancellation_returns_the_given_error`: the cancellation is part of the AUTHENTICATE exchange shared by every mechanism.
 - `session::tests::tcp_transport_yields_tcp_connect_then_greeting` → `tcp_transport_connects_then_reads_the_greeting`.
+- `rfc2177::idle::tests::bytes_read_once_done_is_set_yield_event` → `bytes_read_before_the_interruption_yield_event`: the `done` flag is gone, the host stops an IDLE by interrupting its read. Master's other IDLE tests keep their names; `data_read_before_refresh_completion_yields_event`, std-only in master (a zero timeout on the wall clock), now runs everywhere on the host's clock.
+
+## Behaviour changed on purpose
+
+- IDLE (C4): the coroutine owns no clock nor stop flag. `imap_idle_wait` returns `Interrupted` when the host interrupts its read, the IDLE still running; an interruption during the IDLE or DONE exchange, a refresh's DONE included, fails the exchange (`Send(Net(Interrupted))`), the stream to close, where master completed a refresh cleanly when its flag was set meanwhile: a host cannot tell which read it interrupts. To fold into cairn/spec/mailbox-watch.md, which still speaks of the `done` flag.
