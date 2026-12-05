@@ -1,75 +1,79 @@
-#![cfg(any())]
 //! IMAP COPY coroutine surfacing the optional COPYUID code.
 //!
 //! # Example
+//!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering tags, reads and writes.
+//!
+//! [`Imap`]: crate::coroutine::Imap
 //!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::copy::{ImapMessageCopy, ImapMessageCopyOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::copy::{ImapMessageCopyOptions, imap_message_copy},
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
+//! let mut tags = TagGenerator::new();
 //!
 //! let sequence_set = "1:3".try_into().unwrap();
 //! let mailbox = "Archive".try_into().unwrap();
 //! let opts = ImapMessageCopyOptions::default();
-//! let mut coroutine = ImapMessageCopy::new(sequence_set, mailbox, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let coroutine = pin!(imap_message_copy(io, Handle(0), sequence_set, mailbox, opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let copyuid = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(copyuid)) => break copyuid,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("COPY only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{copyuid:?}");
+//! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{fmt, num::NonZeroU32, ops::RangeInclusive};
+use core::{num::NonZeroU32, ops::RangeInclusive};
 
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::Vec1,
-        extensions::uidplus::{UidElement, UidSet},
-        mailbox::Mailbox,
-        response::{Code, StatusKind, Tagged},
-        sequence::SequenceSet,
-    },
+use imap_codec::imap_types::{
+    command::CommandBody,
+    core::Vec1,
+    extensions::uidplus::{UidElement, UidSet},
+    mailbox::Mailbox,
+    response::Code,
+    sequence::SequenceSet,
 };
+use io_free::{io::Io, net::Handle};
 use log::{debug, trace};
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, rfc3501::mailbox::encode_inplace, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::mailbox::encode_inplace,
+    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+};
 
 /// COPYUID response code of COPY and MOVE: the UIDs of the copied
 /// messages, source and destination paired in the order of the code.
@@ -136,94 +140,38 @@ pub enum ImapMessageCopyError {
     Send(#[from] ImapSendError),
 }
 
-/// Options for [`ImapMessageCopy::new`].
+imap_command_error!(ImapMessageCopyError);
+
+/// Options for [`imap_message_copy`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMessageCopyOptions {
     /// When `true`, send `UID COPY` and treat `sequence_set` as UIDs.
     pub uid: bool,
 }
 
-/// I/O-free IMAP COPY coroutine.
-pub struct ImapMessageCopy {
-    state: State,
-}
+/// Copies the `sequence_set` messages to `mailbox`, returning the
+/// COPYUID code of the completion when present.
+pub async fn imap_message_copy<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    sequence_set: SequenceSet,
+    mut mailbox: Mailbox<'_>,
+    opts: ImapMessageCopyOptions,
+) -> Result<Option<ImapCopyUid>, ImapMessageCopyError> {
+    encode_inplace(&mut mailbox);
 
-impl ImapMessageCopy {
-    /// Builds a COPY coroutine copying the `sequence_set` messages to
-    /// `mailbox`.
-    pub fn new(
-        sequence_set: SequenceSet,
-        mut mailbox: Mailbox<'static>,
-        opts: ImapMessageCopyOptions,
-    ) -> Self {
-        encode_inplace(&mut mailbox);
+    let body = CommandBody::Copy {
+        sequence_set,
+        mailbox,
+        uid: opts.uid,
+    };
 
-        let body = CommandBody::Copy {
-            sequence_set,
-            mailbox,
-            uid: opts.uid,
-        };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let out = imap_send(io, handle, body).await?;
+    let completion = out.completed::<ImapMessageCopyError>()?;
 
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMessageCopy {
-    type Yield = ImapYield;
-    type Return = Result<Option<ImapCopyUid>, ImapMessageCopyError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMessageCopyError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMessageCopyError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                match body.kind {
-                    StatusKind::Ok => {
-                        let copyuid = copyuid_from_code(body.code);
-                        ImapCoroutineState::Complete(Ok(copyuid))
-                    }
-                    StatusKind::No => {
-                        let err = ImapMessageCopyError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMessageCopyError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send copy"),
-        }
-    }
+    Ok(copyuid_from_code(completion.code.clone()))
 }
 
 /// Extracts the COPYUID from a response code, whether it rode a tagged
@@ -335,78 +283,67 @@ fn uids(ranges: &[RangeInclusive<NonZeroU32>]) -> impl Iterator<Item = NonZeroU3
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use alloc::vec;
 
-    use alloc::{borrow::ToOwned, format, vec};
+    use io_free::io::Io;
 
-    use crate::rfc3501::copy::*;
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::copy::*,
+    };
+
+    fn copy(
+        sequence_set: &str,
+        uid: bool,
+        steps: &[Step<'_>],
+    ) -> Result<Option<ImapCopyUid>, ImapMessageCopyError> {
+        let sequence_set = sequence_set.try_into().expect("valid sequence set");
+        let mailbox = "Archive".try_into().expect("valid mailbox");
+        let opts = ImapMessageCopyOptions { uid };
+        let copy = imap_message_copy(Io::<Imap>::new(), HANDLE, sequence_set, mailbox, opts);
+        script(copy, steps)
+    }
 
     #[test]
     fn success_with_copyuid_returns_uids() {
-        let mut copy = ImapMessageCopy::new(
-            "1:3".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("COPY 1:3 Archive"));
-
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = format!("{tag} OK [COPYUID 1700 1:3 10:12] COPY completed\r\n");
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply.as_bytes())
+        let steps = [
+            Write(b"A1 COPY 1:3 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 1700 1:3 10:12] COPY completed\r\n"),
+        ];
+        let copyuid = copy("1:3", false, &steps)
+            .unwrap()
             .expect("server returned COPYUID");
+
         assert_eq!(1700, copyuid.uid_validity);
         assert_eq!(vec![(1, 10), (2, 11), (3, 12)], pairs(&copyuid));
     }
 
+    /// Mailo's answer (pimalaya/himalaya#781): RFC 4315 forbids the
+    /// UIDVALIDITY 0, so imap-codec leaves the code unparsed.
     #[test]
     fn success_with_uidvalidity_zero_returns_uids() {
-        let mut copy = ImapMessageCopy::new(
-            "1582".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions { uid: true },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut copy, &mut frag);
-
-        // NOTE: Mailo's answer (pimalaya/himalaya#781): RFC 4315 forbids
-        // the UIDVALIDITY 0, so imap-codec leaves the code unparsed.
-        let reply = format!("{tag} OK [COPYUID 0 1582 22704] UID COPY done\r\n");
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply.as_bytes())
+        let steps = [
+            Write(b"A1 UID COPY 1582 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 0 1582 22704] UID COPY done\r\n"),
+        ];
+        let copyuid = copy("1582", true, &steps)
+            .unwrap()
             .expect("UIDVALIDITY 0 COPYUID read");
+
         assert_eq!(0, copyuid.uid_validity);
         assert_eq!(vec![(1582, 22704)], pairs(&copyuid));
     }
 
     #[test]
     fn success_with_garbage_copyuid_returns_none() {
-        let mut copy = ImapMessageCopy::new(
-            "1".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions { uid: true },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = format!("{tag} OK [COPYUID 0 0 22704] UID COPY done\r\n");
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply.as_bytes());
-        assert!(copyuid.is_none());
+        let steps = [
+            Write(b"A1 UID COPY 1 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 0 0 22704] UID COPY done\r\n"),
+        ];
+        assert!(copy("1", true, &steps).unwrap().is_none());
     }
 
     #[test]
@@ -453,19 +390,12 @@ mod tests {
 
     #[test]
     fn copyuid_ranges_stay_unexpanded() {
-        let mut copy = ImapMessageCopy::new(
-            "1".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 COPY 1 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 1 1:4294967295 4294967295:1] done\r\n"),
+        ];
+        let copyuid = copy("1", false, &steps).unwrap().expect("COPYUID");
 
-        expect_wants_tag(&mut copy, &mut frag);
-        let _ = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = b"A1 OK [COPYUID 1 1:4294967295 4294967295:1] done\r\n";
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply).expect("COPYUID");
         let whole = NonZeroU32::MIN..=NonZeroU32::MAX;
         assert_eq!(vec![whole.clone()], copyuid.source);
         assert_eq!(vec![whole], copyuid.destination);
@@ -474,92 +404,51 @@ mod tests {
 
     #[test]
     fn copyuid_pairs_follow_wire_order() {
-        let mut copy = ImapMessageCopy::new(
-            "5,3".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions { uid: true },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 UID COPY 3,5 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 7 5,3 10:11] done\r\n"),
+        ];
+        let copyuid = copy("5,3", true, &steps).unwrap().expect("COPYUID");
 
-        expect_wants_tag(&mut copy, &mut frag);
-        let _ = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = b"A1 OK [COPYUID 7 5,3 10:11] done\r\n";
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply).expect("COPYUID");
         assert_eq!(vec![(5, 10), (3, 11)], pairs(&copyuid));
     }
 
     #[test]
     fn copyuid_sets_of_different_lengths_give_none() {
-        let mut copy = ImapMessageCopy::new(
-            "1:3".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions { uid: true },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let _ = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = b"A1 OK [COPYUID 7 1:3 10:11] done\r\n";
-        assert_eq!(None, expect_complete_ok(&mut copy, &mut frag, reply));
+        let steps = [
+            Write(b"A1 UID COPY 1:3 Archive\r\n"),
+            Read(b"A1 OK [COPYUID 7 1:3 10:11] done\r\n"),
+        ];
+        assert_eq!(None, copy("1:3", true, &steps).unwrap());
         assert_eq!(None, copyuid_from_other(b"COPYUID 0 1:3 10:11"));
     }
 
     #[test]
     fn uid_variant_sends_uid_copy() {
-        let mut copy = ImapMessageCopy::new(
-            "42".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions { uid: true },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        assert!(line.contains("UID COPY 42 Archive"));
+        let steps = [
+            Write(b"A1 UID COPY 42 Archive\r\n"),
+            Read(b"A1 OK COPY completed\r\n"),
+        ];
+        assert!(copy("42", true, &steps).unwrap().is_none());
     }
 
     #[test]
     fn success_without_copyuid_returns_none() {
-        let mut copy = ImapMessageCopy::new(
-            "1".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = format!("{tag} OK COPY completed\r\n");
-        let copyuid = expect_complete_ok(&mut copy, &mut frag, reply.as_bytes());
-        assert!(copyuid.is_none());
+        let steps = [
+            Write(b"A1 COPY 1 Archive\r\n"),
+            Read(b"A1 OK COPY completed\r\n"),
+        ];
+        assert!(copy("1", false, &steps).unwrap().is_none());
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut copy = ImapMessageCopy::new(
-            "1".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 COPY 1 Archive\r\n"),
+            Read(b"A1 NO destination mailbox does not exist\r\n"),
+        ];
+        let err = copy("1", false, &steps).unwrap_err();
 
-        expect_wants_tag(&mut copy, &mut frag);
-        let bytes = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut copy, &mut frag);
-
-        let reply = format!("{tag} NO destination mailbox does not exist\r\n");
-        let err = expect_complete_err(&mut copy, &mut frag, reply.as_bytes());
         let ImapMessageCopyError::No(text) = err else {
             panic!("expected ImapMessageCopyError::No, got {err:?}");
         };
@@ -568,79 +457,20 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut copy = ImapMessageCopy::new(
-            "1".try_into().expect("valid sequence set"),
-            "Archive".try_into().expect("valid mailbox"),
-            ImapMessageCopyOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 COPY 1 Archive\r\n"),
+            Read(b"* BYE going down\r\n"),
+        ];
+        let err = copy("1", false, &steps).unwrap_err();
 
-        expect_wants_tag(&mut copy, &mut frag);
-        let _ = expect_wants_write(&mut copy, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut copy, &mut frag);
-
-        let err = expect_complete_err(&mut copy, &mut frag, b"* BYE going down\r\n");
         let ImapMessageCopyError::Bye(text) = err else {
             panic!("expected ImapMessageCopyError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }
 
-    fn expect_wants_tag(cor: &mut ImapMessageCopy, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMessageCopy,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMessageCopy, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMessageCopy,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Option<ImapCopyUid> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
     fn pairs(copyuid: &ImapCopyUid) -> Vec<(u32, u32)> {
         let pairs = copyuid.pairs();
         pairs.map(|(src, dst)| (src.get(), dst.get())).collect()
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMessageCopy,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMessageCopyError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

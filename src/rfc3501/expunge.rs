@@ -1,68 +1,70 @@
-#![cfg(any())]
 //! IMAP EXPUNGE coroutine returning the expunged sequence numbers.
 //!
 //! # Example
+//!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering tags, reads and writes.
+//!
+//! [`Imap`]: crate::coroutine::Imap
 //!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::expunge::ImapMailboxExpunge,
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::expunge::imap_mailbox_expunge,
+//!     types::core::TagGenerator,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ImapMailboxExpunge::new();
 //! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! let expunged = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let coroutine = pin!(imap_mailbox_expunge(Io::<Imap>::new(), Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("EXPUNGE only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{expunged:?}");
+//! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{fmt, num::NonZeroU32};
+use core::num::NonZeroU32;
 
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        response::{Data, StatusKind, Tagged},
-    },
-};
+use imap_codec::imap_types::{command::CommandBody, response::Data};
+use io_free::{io::Io, net::Handle};
 use log::trace;
 use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{
+        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
+        imap_send,
+    },
+};
 
 /// Failure causes during the IMAP EXPUNGE flow.
 #[derive(Clone, Debug, Error)]
@@ -84,119 +86,56 @@ pub enum ImapMailboxExpungeError {
     Send(#[from] ImapSendError),
 }
 
-/// I/O-free IMAP EXPUNGE coroutine.
-pub struct ImapMailboxExpunge {
-    state: State,
+imap_command_error!(ImapMailboxExpungeError);
+
+/// Removes the `\Deleted` messages from the selected mailbox.
+pub async fn imap_mailbox_expunge<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMailboxExpungeError> {
+    let body = CommandBody::Expunge;
+
+    trace!("send IMAP command {body:?}");
+
+    let mut out = imap_send(io, handle, body).await?;
+    out.completed::<ImapMailboxExpungeError>()?;
+    let expunged = expunged(&mut out);
+
+    Ok(out.output(expunged))
 }
 
-impl ImapMailboxExpunge {
-    /// Builds an EXPUNGE coroutine removing `\Deleted` messages from the
-    /// selected mailbox.
-    pub fn new() -> Self {
-        let body = CommandBody::Expunge;
+/// Takes the expunged sequence numbers off an exchange, in the order
+/// sent; shared with UID EXPUNGE.
+pub(crate) fn expunged(out: &mut ImapSendOutput) -> Vec<NonZeroU32> {
+    let seqs = out.data.drain(..).filter_map(|data| match data {
+        Data::Expunge(seq) => Some(seq),
+        _ => None,
+    });
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl Default for ImapMailboxExpunge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ImapCoroutine for ImapMailboxExpunge {
-    type Yield = ImapYield;
-    type Return = Result<ImapOutput<Vec<NonZeroU32>>, ImapMailboxExpungeError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-                let alerts = out.alerts();
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMailboxExpungeError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMailboxExpungeError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut expunged = Vec::new();
-                for data in out.data {
-                    if let Data::Expunge(seq) = data {
-                        expunged.push(seq);
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(ImapOutput {
-                        data: expunged,
-                        alerts,
-                        skipped: out.skipped,
-                        partial: out.partial,
-                    })),
-                    StatusKind::No => {
-                        let err = ImapMailboxExpungeError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMailboxExpungeError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send expunge"),
-        }
-    }
+    seqs.collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
+    use io_free::io::Io;
 
-    use alloc::{borrow::ToOwned, format};
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc3501::expunge::*,
+    };
 
-    use crate::rfc3501::expunge::*;
+    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapMailboxExpungeError> {
+        Ok(script(imap_mailbox_expunge(Io::<Imap>::new(), HANDLE), steps)?.data)
+    }
 
     #[test]
     fn success_collects_expunged_seqs() {
-        let mut expunge = ImapMailboxExpunge::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 7 EXPUNGE\r\nA1 OK EXPUNGE completed\r\n";
+        let seqs = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap();
 
-        expect_wants_tag(&mut expunge, &mut frag);
-        let bytes = expect_wants_write(&mut expunge, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("EXPUNGE"));
-
-        expect_wants_read(&mut expunge, &mut frag);
-
-        let reply =
-            format!("* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 7 EXPUNGE\r\n{tag} OK EXPUNGE completed\r\n",);
-        let seqs = expect_complete_ok(&mut expunge, &mut frag, reply.as_bytes()).data;
         assert_eq!(3, seqs.len());
         assert_eq!(3, seqs[0].get());
         assert_eq!(3, seqs[1].get());
@@ -205,33 +144,16 @@ mod tests {
 
     #[test]
     fn empty_returns_empty_vec() {
-        let mut expunge = ImapMailboxExpunge::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut expunge, &mut frag);
-        let bytes = expect_wants_write(&mut expunge, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut expunge, &mut frag);
-
-        let reply = format!("{tag} OK EXPUNGE completed\r\n");
-        let seqs = expect_complete_ok(&mut expunge, &mut frag, reply.as_bytes()).data;
+        let reply = b"A1 OK EXPUNGE completed\r\n";
+        let seqs = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap();
         assert!(seqs.is_empty());
     }
 
     #[test]
     fn tagged_no_returns_no_error() {
-        let mut expunge = ImapMailboxExpunge::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"A1 NO mailbox is read-only\r\n";
+        let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut expunge, &mut frag);
-        let bytes = expect_wants_write(&mut expunge, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut expunge, &mut frag);
-
-        let reply = format!("{tag} NO mailbox is read-only\r\n");
-        let err = expect_complete_err(&mut expunge, &mut frag, reply.as_bytes());
         let ImapMailboxExpungeError::No(text) = err else {
             panic!("expected ImapMailboxExpungeError::No, got {err:?}");
         };
@@ -240,70 +162,12 @@ mod tests {
 
     #[test]
     fn bye_returns_bye_error() {
-        let mut expunge = ImapMailboxExpunge::new();
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let reply = b"* BYE going down\r\n";
+        let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
 
-        expect_wants_tag(&mut expunge, &mut frag);
-        let _ = expect_wants_write(&mut expunge, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut expunge, &mut frag);
-
-        let err = expect_complete_err(&mut expunge, &mut frag, b"* BYE going down\r\n");
         let ImapMailboxExpungeError::Bye(text) = err else {
             panic!("expected ImapMailboxExpungeError::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMailboxExpunge, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMailboxExpunge,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMailboxExpunge, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMailboxExpunge,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapOutput<Vec<NonZeroU32>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMailboxExpunge,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMailboxExpungeError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
     }
 }

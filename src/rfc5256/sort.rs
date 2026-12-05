@@ -1,5 +1,4 @@
-#![cfg(any())]
-//! IMAP SORT coroutine ([`ImapMessageSort`]) with a client-side
+//! IMAP SORT coroutine ([`imap_message_sort`]) with a client-side
 //! fallback.
 //!
 //! Runs the RFC 5256 SORT command, or, when the server lacks the SORT
@@ -14,99 +13,96 @@
 //!
 //! # Example
 //!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering tags, reads and writes.
+//!
+//! [`Imap`]: crate::coroutine::Imap
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{buffer::ReadBuffer, io::Io, net::Handle, pump::{Pump, PumpState}};
 //! use io_imap::{
-//!     codec::{
-//!         fragmentizer::Fragmentizer,
-//!         imap_types::core::{TagGenerator, Vec1},
-//!     },
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc5256::sort::{ImapMessageSort, ImapMessageSortOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc5256::sort::{ImapMessageSortOptions, imap_message_sort},
 //!     types::{
+//!         core::{TagGenerator, Vec1},
 //!         extensions::sort::{SortCriterion, SortKey},
 //!         search::SearchKey,
 //!     },
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
+//! let mut tags = TagGenerator::new();
 //!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let sort_criteria = Vec1::try_from(vec![SortCriterion {
+//! let sort_criteria = Vec1::from(SortCriterion {
 //!     reverse: true,
 //!     key: SortKey::Date,
-//! }])
-//! .unwrap();
-//! let search_criteria = Vec1::try_from(vec![SearchKey::All]).unwrap();
+//! });
+//! let search_criteria = Vec1::from(SearchKey::All);
 //! let opts = ImapMessageSortOptions::default();
-//! let mut coroutine =
-//!     ImapMessageSort::new(sort_criteria, search_criteria, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let sort = imap_message_sort(io, Handle(0), sort_criteria, search_criteria, opts);
+//! let coroutine = pin!(sort);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let ids = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+//!             ImapYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!             }
+//!             ImapYield::Read((handle, _)) => {
+//!                 let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("SORT only asks tags, reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{ids:?}");
+//! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{cmp::Ordering, fmt, mem, num::NonZeroU32, str::from_utf8};
+use core::{cmp::Ordering, num::NonZeroU32, str::from_utf8};
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
-    string::ToString,
     vec::Vec,
 };
 
 use chrono::{DateTime, FixedOffset};
-
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::{Charset, Vec1},
-        envelope::Address,
-        extensions::sort::{SortCriterion, SortKey},
-        fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
-        response::{Data, StatusKind, Tagged},
-        search::SearchKey,
-        sequence::SequenceSet,
-    },
+use imap_codec::imap_types::{
+    command::CommandBody,
+    core::{Charset, Vec1},
+    envelope::Address,
+    extensions::sort::{SortCriterion, SortKey},
+    fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
+    response::Data,
+    search::SearchKey,
+    sequence::SequenceSet,
 };
-use log::{debug, trace};
+use io_free::{io::Io, net::Handle};
+use log::trace;
 use mime::codec::rfc2047;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    imap_try,
-    rfc3501::{fetch::*, search::*},
-    send::*,
+    coroutine::ImapIo,
+    rfc3501::{
+        fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
+        search::{ImapMessageSearchError, ImapMessageSearchOptions, imap_message_search},
+    },
+    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
 };
 
 /// FETCH chunk size for the fallback, matching the legacy imap-client.
@@ -144,7 +140,9 @@ pub enum ImapMessageSortError {
     Fetch(#[from] ImapMessageFetchError),
 }
 
-/// Options for [`ImapMessageSort::new`].
+imap_command_error!(ImapMessageSortError);
+
+/// Options for [`imap_message_sort`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMessageSortOptions {
     /// When `true`, sort UIDs; returned ids are UIDs.
@@ -157,263 +155,156 @@ pub struct ImapMessageSortOptions {
     pub fallback: bool,
 }
 
-/// I/O-free IMAP SORT coroutine with a SEARCH + FETCH client-side fallback.
+/// Sorts the messages matching `search_criteria` by `sort_criteria`,
+/// server-side or locally.
 ///
-/// With `fallback == false` it sends a plain server `SORT`. With `fallback ==
-/// true` it SEARCHes the candidates, FETCHes the sort keys, and sorts locally,
-/// returning the same `Vec<NonZeroU32>` either way.
-pub struct ImapMessageSort {
-    state: State,
-    uid: bool,
+/// With `opts.fallback` unset it sends a plain server `SORT`. Set, it
+/// SEARCHes the candidates, FETCHes the sort keys in chunks of 255 ids,
+/// and sorts locally, returning the same `Vec<NonZeroU32>` either way,
+/// and the alerts, skipped responses and FETCH responses recovered in
+/// part of every command it sent. `opts.uid` selects the UID variant of
+/// every command involved.
+pub async fn imap_message_sort<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
     sort_criteria: Vec1<SortCriterion>,
-    items: Vec<MessageDataItemName<'static>>,
-    remaining: Vec<NonZeroU32>,
-    searched: BTreeSet<NonZeroU32>,
-    fetched: BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>,
-    output: ImapOutput<Vec<NonZeroU32>>,
+    search_criteria: Vec1<SearchKey<'_>>,
+    opts: ImapMessageSortOptions,
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageSortError> {
+    if opts.fallback {
+        trace!("using IMAP SORT fallback");
+        return sort_locally(io, handle, sort_criteria, search_criteria, opts.uid).await;
+    }
+
+    let body = CommandBody::Sort {
+        sort_criteria,
+        charset: Charset::try_from("UTF-8").expect("UTF-8 is a valid charset"),
+        search_criteria,
+        uid: opts.uid,
+    };
+
+    trace!("send IMAP command {body:?}");
+
+    let mut out = imap_send(io, handle, body).await?;
+    out.completed::<ImapMessageSortError>()?;
+
+    let ids = out.data.drain(..).fold(None, |ids, data| match data {
+        Data::Sort(found, _) => Some(found),
+        _ => ids,
+    });
+
+    let ids = ids.ok_or(ImapMessageSortError::MissingData)?;
+    Ok(out.output(ids))
 }
 
-impl ImapMessageSort {
-    /// Creates a coroutine that sorts the messages matching
-    /// `search_criteria` by `sort_criteria`, server-side or locally.
-    ///
-    /// `opts.fallback` selects the SEARCH + FETCH client-side path and
-    /// `opts.uid` the UID variant of every command involved.
-    pub fn new(
-        sort_criteria: Vec1<SortCriterion>,
-        search_criteria: Vec1<SearchKey<'static>>,
-        opts: ImapMessageSortOptions,
-    ) -> Self {
-        let items = fetch_items(&sort_criteria, opts.uid);
+/// The client-side SORT: a SEARCH, the FETCH of the sort keys, a local
+/// sort; its output adds up those of every command.
+async fn sort_locally<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    sort_criteria: Vec1<SortCriterion>,
+    search_criteria: Vec1<SearchKey<'_>>,
+    uid: bool,
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageSortError> {
+    let opts = ImapMessageSearchOptions { uid };
+    let search = imap_message_search(io, handle, search_criteria, opts).await?;
 
-        let state = if opts.fallback {
-            trace!("using IMAP SORT fallback");
-            let search =
-                ImapMessageSearch::new(search_criteria, ImapMessageSearchOptions { uid: opts.uid });
-            State::Search(search)
-        } else {
-            let body = CommandBody::Sort {
-                sort_criteria: sort_criteria.clone(),
-                charset: Charset::try_from("UTF-8").unwrap(),
-                search_criteria,
-                uid: opts.uid,
-            };
+    let mut output = ImapCommandOutput {
+        data: Vec::new(),
+        alerts: search.alerts,
+        skipped: search.skipped,
+        partial: search.partial,
+    };
 
-            trace!("send IMAP command {body:?}");
+    if search.data.is_empty() {
+        return Ok(output);
+    }
 
-            State::Sort(ImapSend::command(body))
+    let items = fetch_items(&sort_criteria, uid);
+    let mut fetched = BTreeMap::new();
+
+    for chunk in search.data.chunks(MAX_CHUNK) {
+        let sequence_set = SequenceSet::try_from(chunk.to_vec())
+            .map_err(|_| ImapMessageSortError::InvalidSequenceSet)?;
+        let items = MacroOrMessageDataItemNames::MessageDataItemNames(items.clone());
+        let opts = ImapMessageFetchOptions {
+            uid,
+            ..Default::default()
         };
 
-        Self {
-            state,
-            uid: opts.uid,
-            sort_criteria,
-            items,
-            remaining: Vec::new(),
-            searched: BTreeSet::new(),
-            fetched: BTreeMap::new(),
-            output: ImapOutput::default(),
-        }
+        let fetch = imap_message_fetch(io, handle, sequence_set, items, opts).await?;
+        fetched.extend(fetch.data);
+        output.alerts.extend(fetch.alerts);
+        output.skipped.extend(fetch.skipped);
+        output.partial.extend(fetch.partial);
     }
 
-    /// Builds the next chunked FETCH sub-coroutine, or `None` once every
-    /// searched id has been fetched.
-    fn next_fetch(&mut self) -> Result<Option<ImapMessageFetch>, ImapMessageSortError> {
-        if self.remaining.is_empty() {
-            return Ok(None);
-        }
-
-        let take = self.remaining.len().min(MAX_CHUNK);
-        let chunk: Vec<NonZeroU32> = self.remaining.drain(..take).collect();
-        let sequence_set =
-            SequenceSet::try_from(chunk).map_err(|_| ImapMessageSortError::InvalidSequenceSet)?;
-        let items = MacroOrMessageDataItemNames::MessageDataItemNames(self.items.clone());
-
-        Ok(Some(ImapMessageFetch::new(
-            sequence_set,
-            items,
-            ImapMessageFetchOptions {
-                uid: self.uid,
-                ..Default::default()
-            },
-        )))
-    }
-
-    /// Sorts the fetched messages locally and returns their ids in order.
-    ///
-    /// Messages equal on every criterion keep their sequence order, the
-    /// implicit last criterion of RFC 5256 section 3, which `REVERSE`
-    /// does not flip: the map iterates by sequence number and the sort
-    /// is stable.
-    fn local_sort(&mut self) -> Vec<NonZeroU32> {
-        let uid = self.uid;
-        let criteria = &self.sort_criteria;
-        let mut entries: Vec<(Option<NonZeroU32>, Vec<SortValue>)> = mem::take(&mut self.fetched)
-            .into_iter()
-            .map(|(seq, items)| {
-                let id = if uid {
-                    items.as_ref().iter().find_map(|item| match item {
-                        MessageDataItem::Uid(uid) => Some(*uid),
-                        _ => None,
-                    })
-                } else {
-                    Some(seq)
-                };
-                let values = criteria
-                    .as_ref()
-                    .iter()
-                    .map(|criterion| sort_value(&criterion.key, &items))
-                    .collect();
-                (id, values)
-            })
-            .collect();
-
-        entries.sort_by(|(_, a), (_, b)| {
-            for ((criterion, a), b) in criteria.as_ref().iter().zip(a).zip(b) {
-                let cmp = if criterion.reverse {
-                    b.cmp(a)
-                } else {
-                    a.cmp(b)
-                };
-
-                if cmp.is_ne() {
-                    return cmp;
-                }
-            }
-
-            Ordering::Equal
-        });
-
-        // NOTE: a server may add the FETCH of a message the search did
-        // not match (RFC 3501 §7.4.2).
-        let searched = &self.searched;
-        let ids = entries.into_iter().filter_map(|(id, _)| id);
-
-        ids.filter(|id| searched.contains(id)).collect()
-    }
+    let searched = search.data.into_iter().collect();
+    output.data = local_sort(fetched, &sort_criteria, uid, &searched);
+    Ok(output)
 }
 
-impl ImapCoroutine for ImapMessageSort {
-    type Yield = ImapYield;
-    type Return = Result<ImapOutput<Vec<NonZeroU32>>, ImapMessageSortError>;
+/// Sorts the fetched messages locally and returns their ids in order.
+///
+/// Messages equal on every criterion keep their sequence order, the
+/// implicit last criterion of RFC 5256 section 3, which `REVERSE` does
+/// not flip: the map iterates by sequence number and the sort is stable.
+///
+/// Only the `searched` ids are returned: a server may add the FETCH of a
+/// message the search did not match (RFC 3501 §7.4.2).
+fn local_sort(
+    fetched: BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>,
+    criteria: &Vec1<SortCriterion>,
+    uid: bool,
+    searched: &BTreeSet<NonZeroU32>,
+) -> Vec<NonZeroU32> {
+    let mut entries: Vec<(Option<NonZeroU32>, Vec<SortValue>)> = fetched
+        .into_iter()
+        .map(|(seq, items)| {
+            let id = if uid {
+                items.as_ref().iter().find_map(|item| match item {
+                    MessageDataItem::Uid(uid) => Some(*uid),
+                    _ => None,
+                })
+            } else {
+                Some(seq)
+            };
+            let values = criteria
+                .as_ref()
+                .iter()
+                .map(|criterion| sort_value(&criterion.key, &items))
+                .collect();
+            (id, values)
+        })
+        .collect();
 
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::Sort(send) => {
-                    let out = imap_try!(send, fragmentizer, arg.take());
-                    let alerts = out.alerts();
+    entries.sort_by(|(_, a), (_, b)| {
+        for ((criterion, a), b) in criteria.as_ref().iter().zip(a).zip(b) {
+            let cmp = if criterion.reverse {
+                b.cmp(a)
+            } else {
+                a.cmp(b)
+            };
 
-                    if let Some(bye) = out.bye {
-                        let err = ImapMessageSortError::Bye(bye.text.to_string());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-
-                    let Some(Tagged { body, .. }) = out.tagged else {
-                        let err = ImapMessageSortError::MissingTagged;
-                        return ImapCoroutineState::Complete(Err(err));
-                    };
-
-                    let mut ids = None;
-
-                    for data in out.data {
-                        if let Data::Sort(sort_ids, _) = data {
-                            ids = Some(sort_ids);
-                        }
-                    }
-
-                    return match body.kind {
-                        StatusKind::Ok => match ids {
-                            Some(ids) => ImapCoroutineState::Complete(Ok(ImapOutput {
-                                data: ids,
-                                alerts,
-                                skipped: out.skipped,
-                                partial: out.partial,
-                            })),
-                            None => {
-                                ImapCoroutineState::Complete(Err(ImapMessageSortError::MissingData))
-                            }
-                        },
-                        StatusKind::No => {
-                            let err = ImapMessageSortError::No(body.into());
-                            ImapCoroutineState::Complete(Err(err))
-                        }
-                        StatusKind::Bad => {
-                            let err = ImapMessageSortError::Bad(body.into());
-                            ImapCoroutineState::Complete(Err(err))
-                        }
-                    };
-                }
-                State::Search(search) => {
-                    let out = imap_try!(search, fragmentizer, arg.take());
-                    self.remaining = out.data;
-                    self.searched = self.remaining.iter().copied().collect();
-                    self.output.alerts.extend(out.alerts);
-                    self.output.skipped.extend(out.skipped);
-                    self.output.partial.extend(out.partial);
-
-                    match self.next_fetch() {
-                        Ok(Some(fetch)) => {
-                            self.state = State::Fetch(fetch);
-                            debug!("{}", self.state);
-                        }
-                        Ok(None) => {
-                            let output = mem::take(&mut self.output);
-                            return ImapCoroutineState::Complete(Ok(output));
-                        }
-                        Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                    }
-                }
-                State::Fetch(fetch) => {
-                    let out = imap_try!(fetch, fragmentizer, arg.take());
-                    self.fetched.extend(out.data);
-                    self.output.alerts.extend(out.alerts);
-                    self.output.skipped.extend(out.skipped);
-                    self.output.partial.extend(out.partial);
-
-                    match self.next_fetch() {
-                        Ok(Some(fetch)) => {
-                            self.state = State::Fetch(fetch);
-                            debug!("{}", self.state);
-                        }
-                        Ok(None) => {
-                            let mut output = mem::take(&mut self.output);
-                            output.data = self.local_sort();
-                            return ImapCoroutineState::Complete(Ok(output));
-                        }
-                        Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                    }
-                }
+            if cmp.is_ne() {
+                return cmp;
             }
         }
-    }
-}
 
-enum State {
-    Sort(ImapSend<CommandCodec>),
-    Search(ImapMessageSearch),
-    Fetch(ImapMessageFetch),
-}
+        Ordering::Equal
+    });
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Sort(_) => f.write_str("send sort command"),
-            Self::Search(_) => f.write_str("search for candidates"),
-            Self::Fetch(_) => f.write_str("fetch sort keys"),
-        }
-    }
+    let ids = entries.into_iter().filter_map(|(id, _)| id);
+
+    ids.filter(|id| searched.contains(id)).collect()
 }
 
 /// The FETCH items needed to sort by `sort_criteria` locally.
 ///
 /// Display keys have no comparable data and are skipped; Date also
 /// fetches the internal date it falls back to; UID is added in UID mode
-/// to recover the sorted ids.
+/// to recover the sorted ids. A FETCH needs at least one item, so a sort
+/// by display keys alone fetches the size, keeping the sequence order.
 fn fetch_items(
     sort_criteria: &Vec1<SortCriterion>,
     uid: bool,
@@ -445,8 +336,6 @@ fn fetch_items(
         items.push(MessageDataItemName::Uid);
     }
 
-    // NOTE: a FETCH needs at least one item; a sort by display keys
-    // alone keeps the sequence order.
     if items.is_empty() {
         items.push(MessageDataItemName::Rfc822Size);
     }
@@ -545,7 +434,10 @@ fn date_sort_key(raw: Option<&[u8]>) -> Option<DateTime<FixedOffset>> {
 /// Encoded words are decoded, blanks collapsed to one space, then the
 /// reply and forward leaders, the `(fwd)` trailers, the leading
 /// `[blob]`s and the `[fwd: ...]` wrapper are stripped until none is
-/// left.
+/// left: each round strips the trailers (step 2), the leaders, then the
+/// blobs leaving a non-empty base (steps 3 to 5), then the wrapper (step
+/// 6). The blobs go in one pass, a leader search per blob being
+/// quadratic.
 fn base_subject(raw: &[u8]) -> String {
     let decoded = rfc2047::decode_text(raw);
     let mut text = String::with_capacity(decoded.len());
@@ -565,7 +457,6 @@ fn base_subject(raw: &[u8]) -> String {
     let mut subject = text.as_str();
 
     loop {
-        // Step 2: the trailers.
         loop {
             let bytes = subject.as_bytes();
 
@@ -578,14 +469,12 @@ fn base_subject(raw: &[u8]) -> String {
             }
         }
 
-        // Steps 3 to 5: the leaders, then the blobs leaving a non-empty base.
         loop {
             if let Some(rest) = subject.strip_prefix(' ') {
                 subject = rest;
             } else if let Some(rest) = strip_leader(subject) {
                 subject = rest;
             } else {
-                // NOTE: one pass, a leader search per blob being quadratic.
                 while let Some(rest) = strip_blob(subject)
                     && !rest.is_empty()
                 {
@@ -596,7 +485,6 @@ fn base_subject(raw: &[u8]) -> String {
             }
         }
 
-        // Step 6: the `[fwd: ...]` wrapper.
         let bytes = subject.as_bytes();
 
         if bytes.len() >= 6 && bytes[..5].eq_ignore_ascii_case(b"[fwd:") && bytes.ends_with(b"]") {
@@ -659,53 +547,62 @@ mod tests {
 
     use core::{cell::Cell, str};
 
-    use alloc::{borrow::ToOwned, format, vec, vec::Vec};
+    use alloc::{format, string::ToString, vec, vec::Vec};
 
-    use crate::rfc5256::sort::*;
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Imap,
+            script::{HANDLE, Step, Step::*, script},
+        },
+        rfc5256::sort::*,
+    };
 
     std::thread_local! {
         /// Calls to `strip_blob` made by the current test.
         pub(crate) static STRIP_BLOB_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn arrival() -> Vec1<SortCriterion> {
-        Vec1::try_from(vec![SortCriterion {
-            reverse: false,
+    type SortOutput = ImapCommandOutput<Vec<NonZeroU32>>;
+
+    fn arrival(reverse: bool) -> Vec1<SortCriterion> {
+        Vec1::from(SortCriterion {
+            reverse,
             key: SortKey::Arrival,
-        }])
-        .expect("one sort criterion")
+        })
     }
 
-    fn search_criteria() -> Vec1<SearchKey<'static>> {
-        Vec1::try_from(vec![SearchKey::All]).expect("one search criterion")
+    fn sort(
+        sort_criteria: Vec1<SortCriterion>,
+        opts: ImapMessageSortOptions,
+        steps: &[Step<'_>],
+    ) -> Result<SortOutput, ImapMessageSortError> {
+        let search_criteria = Vec1::from(SearchKey::All);
+        let io = Io::<Imap>::new();
+        let sort = imap_message_sort(io, HANDLE, sort_criteria, search_criteria, opts);
+        script(sort, steps)
     }
 
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
+    /// The fallback in UID mode, by arrival.
+    fn fallback(reverse: bool, steps: &[Step<'_>]) -> Result<SortOutput, ImapMessageSortError> {
+        let opts = ImapMessageSortOptions {
+            uid: true,
+            fallback: true,
+        };
+        sort(arrival(reverse), opts, steps)
     }
 
     #[test]
     fn sort_success_returns_ids() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
+            Read(b"* SORT 3 1 2\r\nA1 OK SORT completed\r\n"),
+        ];
+        let ids = sort(arrival(false), Default::default(), &steps)
+            .unwrap()
+            .data;
 
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("SORT "));
-        assert!(!line.contains("SEARCH"));
-
-        wants_read(&mut sort, &mut frag, None);
-
-        let reply = format!("* SORT 3 1 2\r\n{tag} OK SORT completed\r\n");
-        let ids = complete_ok(&mut sort, &mut frag, Some(reply.as_bytes()));
         assert_eq!(
             vec![nz(3), nz(1), nz(2)],
             ids,
@@ -715,132 +612,91 @@ mod tests {
 
     #[test]
     fn sort_uid_variant_sends_uid_sort() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions {
-                uid: true,
-                ..Default::default()
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        assert!(line.contains("UID SORT "));
+        let opts = ImapMessageSortOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let steps = [
+            Write(b"A1 UID SORT (ARRIVAL) UTF-8 ALL\r\n"),
+            Read(b"* SORT\r\nA1 OK SORT completed\r\n"),
+        ];
+        assert!(sort(arrival(false), opts, &steps).unwrap().data.is_empty());
     }
 
     #[test]
     fn sort_missing_data_returns_missing_data_error() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        wants_read(&mut sort, &mut frag, None);
-
-        let reply = format!("{tag} OK SORT completed\r\n");
-        let err = complete_err(&mut sort, &mut frag, reply.as_bytes());
+        let steps = [
+            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
+            Read(b"A1 OK SORT completed\r\n"),
+        ];
+        let err = sort(arrival(false), Default::default(), &steps).unwrap_err();
         assert!(matches!(err, ImapMessageSortError::MissingData));
     }
 
     #[test]
     fn sort_tagged_no_returns_no_error() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        let steps = [
+            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
+            Read(b"A1 NO no mailbox selected\r\n"),
+        ];
+        let err = sort(arrival(false), Default::default(), &steps).unwrap_err();
 
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        wants_read(&mut sort, &mut frag, None);
-
-        let reply = format!("{tag} NO no mailbox selected\r\n");
-        let err = complete_err(&mut sort, &mut frag, reply.as_bytes());
         let ImapMessageSortError::No(text) = err else {
             panic!("expected ImapMessageSortError::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
 
+    /// UID 1 arrived later than UID 2, so arrival-ascending sorts to
+    /// [2, 1].
     #[test]
     fn fallback_searches_then_fetches_then_sorts() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions {
-                uid: true,
-                fallback: true,
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let search_tag = first_word(line).to_owned();
-        assert!(line.contains("UID SEARCH"));
-
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = format!("* SEARCH 1 2\r\n{search_tag} OK SEARCH completed\r\n");
-        wants_tag(&mut sort, &mut frag, Some(search_reply.as_bytes()));
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A2"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let fetch_tag = first_word(line).to_owned();
-        assert!(line.contains("UID FETCH"));
-        assert!(line.contains("INTERNALDATE"));
-        assert!(line.contains("UID"));
-
-        wants_read(&mut sort, &mut frag, None);
-
-        // NOTE: UID 1 arrived later than UID 2, so arrival-ascending
-        // sorts to [2, 1].
-        let fetch_reply = format!(
-            "* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-             * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-             {fetch_tag} OK FETCH completed\r\n"
-        );
-        let ids = complete_ok(&mut sort, &mut frag, Some(fetch_reply.as_bytes()));
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let ids = fallback(false, &steps).unwrap().data;
         assert_eq!(vec![nz(2), nz(1)], ids);
+    }
+
+    /// The SEARCH completion and an untagged response arrive in one read:
+    /// the response is left for the FETCH, which reads it as its own.
+    #[test]
+    fn fallback_leaves_bytes_past_the_search_to_the_fetch() {
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1\r\nA1 OK SEARCH completed\r\n* OK [ALERT] late\r\n"),
+            Write(b"A2 UID FETCH 1 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let out = fallback(false, &steps).unwrap();
+
+        assert_eq!(vec![nz(1)], out.data);
+        assert_eq!(["late"], *out.alerts);
     }
 
     #[test]
     fn fallback_returns_lines_skipped_by_search_and_fetch() {
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let mut sort = ImapMessageSort::new(arrival(), search_criteria(), opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        wants_write(&mut sort, &mut frag, Some(b"A1"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = b"* SEARCH 1 2\r\n* SEARCH x\r\nA1 OK SEARCH completed\r\n";
-        wants_tag(&mut sort, &mut frag, Some(search_reply));
-        wants_write(&mut sort, &mut frag, Some(b"A2"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let fetch_reply = b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-            * 2 FETCH (UID 2 INTERNALDATE oops)\r\n\
-            A2 OK FETCH completed\r\n";
-        let out = match sort.resume(&mut frag, Some(fetch_reply)) {
-            ImapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1 2\r\n* SEARCH x\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                * 2 FETCH (UID 2 INTERNALDATE oops)\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let out = fallback(false, &steps).unwrap();
 
         assert_eq!(vec![nz(1)], out.data);
         assert_eq!(2, out.skipped.len());
@@ -848,35 +704,41 @@ mod tests {
 
     #[test]
     fn fallback_returns_fetch_lines_recovered_in_part() {
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let mut sort = ImapMessageSort::new(arrival(), search_criteria(), opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        wants_write(&mut sort, &mut frag, Some(b"A1"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n";
-        wants_tag(&mut sort, &mut frag, Some(search_reply));
-        wants_write(&mut sort, &mut frag, Some(b"A2"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let fetch_reply = b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-            * 2 FETCH (UID 2 INTERNALDATE \"oops\")\r\n\
-            A2 OK FETCH completed\r\n";
-        let out = match sort.resume(&mut frag, Some(fetch_reply)) {
-            ImapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                * 2 FETCH (UID 2 INTERNALDATE \"oops\")\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let out = fallback(false, &steps).unwrap();
 
         assert_eq!(2, out.data.len());
         assert!(out.skipped.is_empty());
         assert_eq!(1, out.partial.len());
         assert_eq!(Some(nz(2)), out.partial[0].uid);
         assert_eq!("INTERNALDATE", out.partial[0].failed[0].name);
+    }
+
+    /// A refused FETCH fails the sort with the FETCH error, its response
+    /// code kept.
+    #[test]
+    fn fallback_refused_fetch_returns_fetch_error() {
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1 (INTERNALDATE UID)\r\n"),
+            Read(b"A2 NO [UNAVAILABLE] try later\r\n"),
+        ];
+        let err = fallback(false, &steps).unwrap_err();
+
+        let ImapMessageSortError::Fetch(ImapMessageFetchError::No(status)) = err else {
+            panic!("expected ImapMessageFetchError::No, got {err:?}");
+        };
+        assert_eq!(status.code_bytes().as_deref(), Some(&b"UNAVAILABLE"[..]));
     }
 
     #[test]
@@ -935,6 +797,7 @@ mod tests {
         assert_eq!(ids, [5, 1, 4, 2, 3, 6].map(nz));
     }
 
+    /// The third list opens with a group, whose marker carries no host.
     #[test]
     fn fallback_sorts_addresses_by_first_mailbox() {
         let from = |from: &str| format!("(NIL NIL {from} NIL NIL NIL NIL NIL NIL NIL)");
@@ -944,7 +807,6 @@ mod tests {
             &[
                 from("((\"Zed\" NIL \"fx\" \"example.org\"))"),
                 from("((\"Ann\" NIL \"Eve\" \"a.example\"))"),
-                // A group opens the list: its marker carries no host.
                 from("((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"z.example\")(NIL NIL NIL NIL))"),
                 from("((NIL NIL \"alice\" \"z.example\")(NIL NIL \"aaron\" \"example.org\"))"),
                 from("NIL"),
@@ -971,6 +833,7 @@ mod tests {
         assert_eq!(ids, [2, 4, 1, 3].map(nz));
     }
 
+    /// The undated 2 and 4 take their internal dates, 2 and 4 Jan.
     #[test]
     fn fallback_date_falls_back_to_the_internal_date() {
         let date = |date: &str| format!("({date} NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
@@ -985,10 +848,10 @@ mod tests {
             ],
         );
 
-        // The undated 2 and 4 take their internal dates, 2 and 4 Jan.
         assert_eq!(ids, [3, 2, 1, 4].map(nz));
     }
 
+    /// 3 sorts by its date, not by its internal date, 3 Jan.
     #[test]
     fn fallback_date_ignores_a_wrong_weekday() {
         let date = |date: &str| format!("(\"{date}\" NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
@@ -1002,7 +865,6 @@ mod tests {
             ],
         );
 
-        // 3 sorts by its date, not by its internal date, 3 Jan.
         assert_eq!(ids, [3, 1, 2].map(nz));
     }
 
@@ -1010,28 +872,14 @@ mod tests {
     /// sequence order, UID `n` and internal date `n` Jan 2026 for the
     /// `n`th one.
     fn sort_fetched(key: SortKey, reverse: bool, envelopes: &[impl AsRef<str>]) -> Vec<NonZeroU32> {
-        let criteria = Vec1::try_from(vec![SortCriterion { reverse, key }]).expect("criterion");
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let mut sort = ImapMessageSort::new(criteria, search_criteria(), opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let search_tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-        wants_read(&mut sort, &mut frag, None);
-
         let ids: Vec<String> = (1..=envelopes.len()).map(|n| n.to_string()).collect();
-        let search_reply = format!(
-            "* SEARCH {}\r\n{search_tag} OK SEARCH completed\r\n",
-            ids.join(" ")
-        );
-        wants_tag(&mut sort, &mut frag, Some(search_reply.as_bytes()));
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A2"));
-        let fetch_tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-        wants_read(&mut sort, &mut frag, None);
+        let search_reply = format!("* SEARCH {}\r\nA1 OK SEARCH completed\r\n", ids.join(" "));
+
+        let items = match key {
+            SortKey::Date => "ENVELOPE INTERNALDATE UID",
+            _ => "ENVELOPE UID",
+        };
+        let fetch = format!("A2 UID FETCH 1:{} ({items})\r\n", envelopes.len());
 
         let mut fetch_reply = String::new();
         for (i, envelope) in envelopes.iter().enumerate() {
@@ -1042,124 +890,89 @@ mod tests {
                 envelope.as_ref()
             ));
         }
-        fetch_reply.push_str(&format!("{fetch_tag} OK FETCH completed\r\n"));
+        fetch_reply.push_str("A2 OK FETCH completed\r\n");
 
-        complete_ok(&mut sort, &mut frag, Some(fetch_reply.as_bytes()))
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(search_reply.as_bytes()),
+            Write(fetch.as_bytes()),
+            Read(fetch_reply.as_bytes()),
+        ];
+        let opts = ImapMessageSortOptions {
+            uid: true,
+            fallback: true,
+        };
+        let criteria = Vec1::from(SortCriterion { reverse, key });
+        sort(criteria, opts, &steps).unwrap().data
     }
 
     #[test]
     fn fallback_reverse_flips_order() {
-        let criteria = Vec1::try_from(vec![SortCriterion {
-            reverse: true,
-            key: SortKey::Arrival,
-        }])
-        .expect("one criterion");
-        let mut sort = ImapMessageSort::new(
-            criteria,
-            search_criteria(),
-            ImapMessageSortOptions {
-                uid: true,
-                fallback: true,
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let search_tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = format!("* SEARCH 1 2\r\n{search_tag} OK SEARCH completed\r\n");
-        wants_tag(&mut sort, &mut frag, Some(search_reply.as_bytes()));
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A2"));
-        let fetch_tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-        wants_read(&mut sort, &mut frag, None);
-
-        let fetch_reply = format!(
-            "* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-             * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-             {fetch_tag} OK FETCH completed\r\n"
-        );
-        let ids = complete_ok(&mut sort, &mut frag, Some(fetch_reply.as_bytes()));
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let ids = fallback(true, &steps).unwrap().data;
         assert_eq!(vec![nz(1), nz(2)], ids);
     }
 
     #[test]
     fn fallback_leaves_out_messages_the_search_did_not_match() {
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let mut sort = ImapMessageSort::new(arrival(), search_criteria(), opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let _ = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n";
-        wants_tag(&mut sort, &mut frag, Some(search_reply));
-        let _ = wants_write(&mut sort, &mut frag, Some(b"A2"));
-        wants_read(&mut sort, &mut frag, None);
-
-        let fetch_reply = b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-             * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-             * 3 FETCH (UID 3 FLAGS (\\Seen))\r\n\
-             A2 OK FETCH completed\r\n";
-        let ids = complete_ok(&mut sort, &mut frag, Some(fetch_reply));
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
+            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
+            Read(
+                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
+                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
+                * 3 FETCH (UID 3 FLAGS (\\Seen))\r\n\
+                A2 OK FETCH completed\r\n",
+            ),
+        ];
+        let ids = fallback(false, &steps).unwrap().data;
         assert_eq!(vec![nz(2), nz(1)], ids);
     }
 
     #[test]
     fn fallback_empty_search_returns_empty_without_fetch() {
-        let mut sort = ImapMessageSort::new(
-            arrival(),
-            search_criteria(),
-            ImapMessageSortOptions {
-                uid: true,
-                fallback: true,
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        wants_tag(&mut sort, &mut frag, None);
-        let bytes = wants_write(&mut sort, &mut frag, Some(b"A1"));
-        let search_tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-        wants_read(&mut sort, &mut frag, None);
-
-        let search_reply = format!("* SEARCH\r\n{search_tag} OK SEARCH completed\r\n");
-        let ids = complete_ok(&mut sort, &mut frag, Some(search_reply.as_bytes()));
-        assert!(ids.is_empty());
+        let steps = [
+            Write(b"A1 UID SEARCH ALL\r\n"),
+            Read(b"* SEARCH\r\nA1 OK SEARCH completed\r\n"),
+        ];
+        assert!(fallback(false, &steps).unwrap().data.is_empty());
     }
 
+    /// The format iCloud fixtures use: the weekday leads the string, so a
+    /// lexical compare orders by weekday name, not by instant. Absent or
+    /// unparsable dates fall to the bottom, deterministically.
     #[test]
     fn date_sort_key_is_chronological_not_lexical() {
-        // Same format iCloud fixtures use: the weekday leads the string,
-        // so a lexical compare orders by weekday name, not by instant.
         let mon = date_sort_key(Some(b"Mon, 13 Jul 2026 09:00:00 +0200"));
         let fri = date_sort_key(Some(b"Fri, 17 Jul 2026 16:20:00 +0200"));
 
-        // Chronologically 13 Jul precedes 17 Jul...
         assert!(mon < fri, "13 Jul must sort before 17 Jul");
-        // ...even though lexically the raw headers compare the other way.
         assert!(*b"Fri, 17 Jul 2026 16:20:00 +0200" < *b"Mon, 13 Jul 2026 09:00:00 +0200");
 
-        // Offsets are honoured: 10:00 +0000 is after 11:00 +0200 (09:00Z).
         let utc = date_sort_key(Some(b"Mon, 13 Jul 2026 10:00:00 +0000"));
         let cest = date_sort_key(Some(b"Mon, 13 Jul 2026 11:00:00 +0200"));
         assert!(cest < utc, "09:00Z must sort before 10:00Z");
 
-        // Absent or unparsable dates fall to the bottom, deterministically.
         assert_eq!(date_sort_key(None), None);
         assert_eq!(date_sort_key(Some(b"not a date")), None);
         assert!(date_sort_key(None) < mon);
     }
 
+    /// 11 Nov 2026 is a Wednesday.
     #[test]
     fn date_sort_key_ignores_a_wrong_weekday() {
         let expected = DateTime::parse_from_rfc3339("2026-11-11T06:00:00Z").expect("rfc3339");
 
-        // 11 Nov 2026 is a Wednesday.
         let date = date_sort_key(Some(b"Mon, 11 Nov 2026 06:00:00 +0000"));
         assert_eq!(date, Some(expected));
 
@@ -1169,52 +982,5 @@ mod tests {
 
     fn nz(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).expect("non-zero")
-    }
-
-    fn wants_tag(cor: &mut ImapMessageSort, frag: &mut Fragmentizer, arg: Option<&[u8]>) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn wants_write(
-        cor: &mut ImapMessageSort,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn wants_read(cor: &mut ImapMessageSort, frag: &mut Fragmentizer, arg: Option<&[u8]>) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn complete_ok(
-        cor: &mut ImapMessageSort,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<NonZeroU32> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Complete(Ok(value)) => value.data,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn complete_err(
-        cor: &mut ImapMessageSort,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMessageSortError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }
