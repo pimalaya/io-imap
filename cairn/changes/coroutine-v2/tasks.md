@@ -110,3 +110,4 @@ Each test of master is kept under its name unless listed here.
 
 - The backend's id is the UID of APPENDUID only. Himalaya's IMAP `add_message` falls back, on a server without UIDPLUS, to a SELECT and a SEARCH by Message-ID; the backend selects nothing (decision 2), so on such a server the send-and-file path would report no id where Himalaya reports one today. Owner ruling (2026-12-05): Himalaya keeps its fallback (SELECT, then SEARCH by Message-ID) when `pim_mail_send` reports `Filed(None)`, so the `--json` output stays the same.
 - A refused APPEND (NO, BAD) is `PimError::Refused` and keeps the session; any other APPEND failure is `PimError::Failed` and closes it.
+- Step F stopped before send and file (2026-12-05): see Himalaya cairn/changes/imap-on-io-free/tasks.md, "Stopped before send and file" (one TLS and proxy per host, a second IMAP session per send, no line deleted).
