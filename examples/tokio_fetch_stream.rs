@@ -131,7 +131,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
 
         match request {
-            AppYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
+            AppYield::Connect(NetConnectTo {
+                endpoint: NetEndpoint::Tls { host, port, alpn },
+                ..
+            }) => {
                 let mut config = config.clone();
                 config.alpn_protocols = alpn.into_iter().map(String::into_bytes).collect();
                 let connector = TlsConnector::from(Arc::new(config));

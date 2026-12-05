@@ -346,3 +346,13 @@ A response SHALL be framed in the host's read buffer, its literals included, and
 ### Requirement: STARTTLS needs a host name
 
 Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOverUnix` before connecting, as over TLS it fails with `StartTlsOverTls`.
+
+### Requirement: The session connects with its network profile
+
+`imap_session_connect` SHALL ask the connection with a `NetConnectTo` holding the endpoint of its transport and the `NetProfile` of its options, `NetProfile(0)` by default.
+
+#### Scenario: A profile of its own
+
+- **GIVEN** session options naming profile 3
+- **WHEN** the session connects
+- **THEN** the connect request names profile 3

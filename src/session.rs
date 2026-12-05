@@ -58,8 +58,8 @@
 //! let (handle, data) = loop {
 //!     match pump.resume() {
 //!         PumpState::Yielded { request, answer } => match request {
-//!             ImapYield::Connect(endpoint) => {
-//!                 todo!("open {endpoint:?}, reply its handle")
+//!             ImapYield::Connect(connect) => {
+//!                 todo!("open {connect:?}, reply its handle")
 //!             }
 //!             ImapYield::TlsUpgrade(_) => todo!("upgrade the stream"),
 //!             ImapYield::Tag(()) => todo!("reply the next tag"),
@@ -85,7 +85,7 @@ use imap_codec::imap_types::{
 };
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError},
+    net::{Handle, NetEndpoint, NetError, NetProfile},
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
@@ -299,6 +299,9 @@ pub struct ImapSessionOpenOptions {
     /// session, implicit or after STARTTLS, none skipping ALPN (see
     /// [`default_alpn`] for the IMAP one).
     pub alpn: Vec<String>,
+    /// The network settings the connection opens with, as the
+    /// application numbers them; the host maps it to its TLS and proxy.
+    pub profile: NetProfile,
 }
 
 /// An opened IMAP session.
@@ -355,7 +358,7 @@ pub async fn imap_session_connect<V: ImapSessionIo>(
     };
 
     debug!("open connection");
-    Ok(io.connect(endpoint).await?)
+    Ok(io.connect(endpoint, opts.profile).await?)
 }
 
 /// Starts the session on the connection `handle`: STARTTLS and the
@@ -640,6 +643,26 @@ mod tests {
         let (_, data) = open(transport, Some(sasl.into()), Default::default(), &steps).unwrap();
 
         assert!(data.pre_authenticated);
+    }
+
+    /// The connection asks the profile of the options, so the host opens
+    /// it with the network settings of this session's own configuration.
+    #[test]
+    fn the_connect_names_the_profile_of_the_options() {
+        let transport = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
+        let opts = ImapSessionOpenOptions {
+            profile: NetProfile(3),
+            ..Default::default()
+        };
+        let steps = [
+            ConnectWith(
+                NetEndpoint::Unix("/run/sirup.sock".to_string()),
+                NetProfile(3),
+            ),
+            Read(b"* PREAUTH [CAPABILITY IMAP4REV1] already authenticated\r\n"),
+        ];
+
+        open(transport, None, opts, &steps).unwrap();
     }
 
     #[test]

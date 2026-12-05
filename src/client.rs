@@ -64,7 +64,7 @@ use imap_codec::imap_types::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetConnect, NetError, NetRead, NetTlsUpgrade},
+    net::{Handle, NetConnect, NetConnectTo, NetError, NetRead, NetTlsUpgrade},
     pump::{Pump, PumpState},
     time::TimeInterrupted,
 };
@@ -1215,10 +1215,12 @@ impl ImapClientStd {
                     mut answer,
                 } => match request {
                     ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
-                    ImapYield::Connect(endpoint) => match host.connect(endpoint) {
-                        Ok(handle) => answer.reply(ImapOutput::Connect(Ok(handle))),
-                        Err(err) => answer.fail::<NetConnect>(err),
-                    },
+                    ImapYield::Connect(NetConnectTo { endpoint, profile }) => {
+                        match host.connect(endpoint, profile) {
+                            Ok(handle) => answer.reply(ImapOutput::Connect(Ok(handle))),
+                            Err(err) => answer.fail::<NetConnect>(err),
+                        }
+                    }
                     ImapYield::TlsUpgrade((handle, name, alpn)) => {
                         match host.tls_upgrade(handle, &name, alpn) {
                             Ok(()) => answer.reply(ImapOutput::TlsUpgrade(Ok(()))),

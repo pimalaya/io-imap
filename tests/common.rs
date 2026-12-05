@@ -26,7 +26,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetRead, NetWrite},
+    net::{Handle, NetEndpoint, NetError, NetProfile, NetRead, NetWrite},
     pump::{Pump, PumpState},
     vocab,
 };
@@ -103,7 +103,9 @@ impl RawSession {
     /// Connects to `endpoint` through the proxy the environment names.
     fn connect(endpoint: NetEndpoint) -> Self {
         let mut host = NetHost::new(Tls::default(), Proxy::default());
-        let handle = host.connect(endpoint).expect("connect");
+        let handle = host
+            .connect(endpoint, NetProfile::default())
+            .expect("connect");
 
         Self {
             host,

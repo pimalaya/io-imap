@@ -10,7 +10,10 @@ use alloc::{format, string::String, vec::Vec};
 use imap_codec::imap_types::core::Tag;
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
-    net::{Handle, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite},
+    net::{
+        Handle, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
+        NetTlsUpgrade, NetWrite,
+    },
     pump::{Pump, PumpState},
 };
 
@@ -30,9 +33,12 @@ pub(crate) enum Step<'a> {
     /// The coroutine reads, every time from now on; the host hands these
     /// bytes each time. Ends the script.
     ReadForever(&'a [u8]),
-    /// The coroutine connects to this endpoint; the host replies with
-    /// [`HANDLE`].
+    /// The coroutine connects to this endpoint with the default profile;
+    /// the host replies with [`HANDLE`].
     Connect(NetEndpoint),
+    /// The coroutine connects to this endpoint with this profile; the
+    /// host replies with [`HANDLE`].
+    ConnectWith(NetEndpoint, NetProfile),
     /// The coroutine upgrades its stream to TLS, naming this certificate
     /// host and offering these ALPN protocols.
     TlsUpgrade(&'a str, &'a [&'a str]),
@@ -113,7 +119,19 @@ pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output>
                         spare[..bytes.len()].copy_from_slice(bytes);
                         answer.filled(handle, bytes.len());
                     }
-                    (ImapYield::Connect(endpoint), Some(Step::Connect(expected))) => {
+                    (
+                        ImapYield::Connect(NetConnectTo { endpoint, profile }),
+                        Some(Step::ConnectWith(expected, expected_profile)),
+                    ) => {
+                        assert_eq!(endpoint, expected, "unexpected endpoint");
+                        assert_eq!(profile, expected_profile, "unexpected profile");
+                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                    }
+                    (
+                        ImapYield::Connect(NetConnectTo { endpoint, profile }),
+                        Some(Step::Connect(expected)),
+                    ) => {
+                        assert_eq!(profile, NetProfile::default(), "unexpected profile");
                         assert_eq!(endpoint, expected, "unexpected endpoint");
                         answer.reply(ImapOutput::Connect(Ok(HANDLE)));
                     }
@@ -152,7 +170,7 @@ fn describe(ask: ImapYield) -> String {
     match ask {
         ImapYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
         ImapYield::Read(_) => String::from("Read"),
-        ImapYield::Connect(endpoint) => format!("Connect({endpoint:?})"),
+        ImapYield::Connect(connect) => format!("Connect({connect:?})"),
         ImapYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
         ImapYield::Tag(()) => String::from("Tag"),
     }

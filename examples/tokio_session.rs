@@ -129,12 +129,18 @@ impl ImapClientTokio {
                     request,
                     mut answer,
                 } => match request {
-                    ImapYield::Connect(NetEndpoint::Tcp { host, port }) => {
+                    ImapYield::Connect(NetConnectTo {
+                        endpoint: NetEndpoint::Tcp { host, port },
+                        ..
+                    }) => {
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
                         stream = Some(TokioStream::Tcp(sock));
                         answer.reply(ImapOutput::Connect(Ok(HANDLE)));
                     }
-                    ImapYield::Connect(NetEndpoint::Tls { host, port, alpn }) => {
+                    ImapYield::Connect(NetConnectTo {
+                        endpoint: NetEndpoint::Tls { host, port, alpn },
+                        ..
+                    }) => {
                         let connector = connector(config, alpn);
                         let name = ServerName::try_from(host.clone())?;
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
@@ -142,7 +148,10 @@ impl ImapClientTokio {
                         stream = Some(TokioStream::Tls(Box::new(tls)));
                         answer.reply(ImapOutput::Connect(Ok(HANDLE)));
                     }
-                    ImapYield::Connect(NetEndpoint::Unix(path)) => {
+                    ImapYield::Connect(NetConnectTo {
+                        endpoint: NetEndpoint::Unix(path),
+                        ..
+                    }) => {
                         let sock = UnixStream::connect(path).await?;
                         stream = Some(TokioStream::Unix(sock));
                         answer.reply(ImapOutput::Connect(Ok(HANDLE)));
