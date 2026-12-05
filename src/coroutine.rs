@@ -17,8 +17,8 @@
 //! fraction of that cost. [`ImapTagNext`] forwards as is, so such a layer
 //! is the one io-free shows.
 //!
-//! The server session ([`server`](crate::server)) keeps a hand-written
-//! state machine of its own.
+//! The server session (the `server` module) keeps a hand-written state
+//! machine of its own.
 
 #[cfg(test)]
 pub(crate) mod script;

@@ -180,7 +180,7 @@ pub async fn imap_raw<V: Yields<NetRead> + Yields<NetWrite>>(
     command: Vec<u8>,
     opts: ImapRawOptions,
 ) -> Result<Vec<Vec<u8>>, ImapRawError> {
-    let mut pending = raw_tags(&command)?;
+    let mut pending = imap_raw_tags(&command)?;
     trace!("build raw batch ({} command(s))", pending.len());
 
     io.write_owned(handle, command).await?;
@@ -238,7 +238,10 @@ pub async fn imap_raw<V: Yields<NetRead> + Yields<NetWrite>>(
 
 /// The tags of the commands of `command`, each framed as a response is,
 /// a line inside a literal never starting a command.
-fn raw_tags(command: &[u8]) -> Result<BTreeSet<Vec<u8>>, ImapRawError> {
+///
+/// Fails as [`imap_raw`] does before writing anything, so a caller can
+/// refuse a batch without opening a session.
+pub fn imap_raw_tags(command: &[u8]) -> Result<BTreeSet<Vec<u8>>, ImapRawError> {
     let mut tags = BTreeSet::new();
     let mut rest = command;
 
@@ -431,7 +434,7 @@ mod tests {
     /// must still be extracted so exactly one completion is awaited.
     #[test]
     fn command_with_literal_is_parsed_for_its_tag() {
-        let tags = raw_tags(b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n").unwrap();
+        let tags = imap_raw_tags(b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n").unwrap();
 
         assert_eq!(tags.len(), 1);
         assert!(tags.contains(b"a1".as_slice()));

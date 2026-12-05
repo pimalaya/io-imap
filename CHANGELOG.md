@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Feature `pim`: `pim::ImapPimBackend`, an io-pim backend serving `mail.message.add` with APPEND, its id the UID of APPENDUID, its session kept between additions and checked with NOOP, ended with LOGOUT, its handle closed when a session fails to start and its secret forgotten when the server refuses it.
 - `ImapClientStdConnectOptions::read_timeout`, 60 s by default (`client::IMAP_READ_TIMEOUT`): a command against a silent server fails, its connection lost.
+- `rfc3501::raw::imap_raw_tags`, the tags of a raw batch, failing as `imap_raw` does before writing: the check `ImapRaw::new` made without I/O.
 - `ImapClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ.
 
 ### Fixed
