@@ -31,8 +31,8 @@ Snapshot of master (8e37f78), all features: 457 tests (362 unit in src, 1 append
 
 ## E. io-pim backend
 
-- [ ] Feature `pim`, `ImapPimBackend` serving `mail.message.add`, kept session, `NOOP`, `LOGOUT`, failed start closed, refused secret forgotten
-- [ ] Tests against a loopback server
+- [x] Feature `pim`, `ImapPimBackend` serving `mail.message.add`, kept session, `NOOP`, `LOGOUT`, failed start closed, refused secret forgotten
+- [x] Tests against a loopback server (tests/pim.rs, nine tests: shared session, reopened session, failed start, refused APPEND keeping the session, flag refused before any I/O, the copy of `pim_mail_send` filed, three pooled instances on three threads, a first refusal stopping the batch)
 
 ## F. Himalaya
 
@@ -105,3 +105,8 @@ Each test of master is kept under its name unless listed here.
 - Over rustls an abrupt close surfaces as `Net(Failed)`, not `Eof` (pimalaya-stream's `rustls_read`); `is_connection_lost` holds either way.
 - Spurious `WouldBlock` and `Interrupted` reads, which master's pimalaya-stream retried, fail the command through `NetHost::read`.
 - Doc example lines run past 80 columns where they call a coroutine with its arguments on one line (rustfmt does not format them); naming nits: `ImapIdling`, `ImapIdleWake`, `ImapMessageBodyChunk`, the unprefixed private body helpers of the std client.
+
+## For step F
+
+- The backend's id is the UID of APPENDUID only. Himalaya's IMAP `add_message` falls back, on a server without UIDPLUS, to a SELECT and a SEARCH by Message-ID; the backend selects nothing (decision 2), so on such a server the send-and-file path would report no id where Himalaya reports one today. A `--json` difference to settle before the switch: keep Himalaya's fallback after `pim_mail_send` reports `Filed(None)`, or accept the loss.
+- A refused APPEND (NO, BAD) is `PimError::Refused` and keeps the session; any other APPEND failure is `PimError::Failed` and closes it.

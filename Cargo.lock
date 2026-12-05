@@ -667,6 +667,7 @@ dependencies = [
  "imap-codec",
  "io-free",
  "io-oauth",
+ "io-pim",
  "io-sasl",
  "log",
  "mime-rs",
@@ -705,6 +706,16 @@ dependencies = [
  "sha2",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "io-pim"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-pim#5b4ed70485f309cd3e83fb6e580a45f0d5b1685e"
+dependencies = [
+ "io-free",
+ "log",
+ "secrecy",
 ]
 
 [[package]]
