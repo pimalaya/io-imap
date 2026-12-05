@@ -20,7 +20,7 @@ jobs:
           name: soywod
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
-      - run: nix develop -c cargo test --features rustls-ring --test fastmail -- --ignored
+      - run: nix develop -c cargo test --test fastmail -- --ignored
         env:
           RUST_LOG: trace
           FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
@@ -38,14 +38,14 @@ jobs:
           name: soywod
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
-      - run: nix develop -c cargo test --features rustls-ring --test gmail gmail -- --ignored
+      - run: nix develop -c cargo test --test gmail gmail -- --ignored
         env:
           RUST_LOG: trace
           GMAIL_EMAIL: ${{ secrets.GMAIL_EMAIL }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
       # NOTE: debug, not trace: io-http traces the token request, whose
       # body carries the client secret or the signed assertion.
-      - run: nix develop -c cargo test --features rustls-ring --test gmail oauth -- --ignored
+      - run: nix develop -c cargo test --test gmail oauth -- --ignored
         env:
           RUST_LOG: debug
           IMAP_GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
@@ -66,7 +66,7 @@ jobs:
           extraPullNames: nix-community
       # NOTE: debug, not trace: io-http traces the token request, whose
       # body carries the client secret or the signed assertion.
-      - run: nix develop -c cargo test --features rustls-ring --test outlook -- --ignored
+      - run: nix develop -c cargo test --test outlook -- --ignored
         env:
           RUST_LOG: debug
           IMAP_MICROSOFT_TENANT_ID: ${{ secrets.MICROSOFT_TENANT_ID }}
@@ -86,6 +86,6 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
       - run: ./tests/stalwart.sh
-      - run: nix develop -c cargo test --features rustls-ring --test stalwart -- --ignored
+      - run: nix develop -c cargo test --test stalwart -- --ignored
         env:
           RUST_LOG: trace

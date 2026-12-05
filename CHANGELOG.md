@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking requests of a vocabulary (network reads and writes, `coroutine::ImapTagNext` for command tags) that a host answers, in place of `ImapCoroutine::resume` with a `Fragmentizer` and the `WantsTag`, `WantsRead`, `WantsWrite` yields. `ImapFooBar::new(..)` becomes `imap_foo_bar(io, handle, ..)` (`ImapNoop` is `imap_noop`, `ImapMessageFetch` is `imap_message_fetch`, `ImapSessionOpen` is `imap_session_open`, and so on); errors, options and outputs keep their names. `coroutine::Imap` is the vocabulary of the commands, `ImapIo` and `ImapSessionIo` the bounds a host's own vocabulary meets.
+- **BREAKING**: Renamed `send::ImapOutput<T>` to `send::ImapCommandOutput<T>`: `coroutine::ImapOutput` is now the output sum of the `Imap` vocabulary. `ImapSend::command`, `new` and `receive` became `send::imap_send` (and `imap_send_with` taking a budget), `imap_send_message` and `imap_receive`.
+- **BREAKING**: Tags are typed: the host answers `ImapTagNext` with a `Tag`, so `MissingTag` and `InvalidTag` are gone from every error. `MessageIsPoisoned` is gone too.
+- **BREAKING**: Responses are framed in the host's read buffer: the bytes past a completion stay there for the next command, which takes the untagged data among them; a completion or a continuation request read before a command was written answers nothing. `ImapSendBudget` gains `message`, the bound on one response (100 MiB, 1 MiB before authentication), failing with `MessageTooLong` as soon as a response reaches it.
+- **BREAKING**: The std client runs on pimalaya-stream's `NetHost`: `ImapClientStd::new(stream)`, `set_stream`, the `ImapStream` trait and the public `stream`, `fragmentizer`, `tags` and `auto_id` fields are gone, a client is built by `ImapClientStd::connect`. `ImapClient::run` and `ImapClientAsync::run` take the coroutine future; the commands run on `handle()`.
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, and the `anyhow` dependency: an application picks its TLS provider on pimalaya-stream. `std` now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`["client", "scram", "std"]`). Without a provider, a TLS connect or upgrade fails at run time.
+- **BREAKING**: STARTTLS fails with `ImapStartTlsError::Injection` itself when bytes follow its tagged OK, leaving them unread, instead of returning them; `ImapSessionOpenError::StartTls` is built through `From`, an injection still being `StartTlsInjection`.
+- **BREAKING**: `imap_session_open` runs `imap_session_connect`, then `imap_session_start` on the handle it gave; `ImapSessionOpenOptions` gains `alpn`; STARTTLS over a local socket fails with `StartTlsOverUnix`; a host failure is `ImapSessionOpenError::Net`; `InvalidLoginCredentials` is now `Login(ImapLoginError::InvalidCredentials)`.
+- **BREAKING**: IDLE comes in steps, `imap_idle_start`, `imap_idle_wait` and `imap_idle_done`, and `imap_idle` handing events through `ImapIdleEmit`; the coroutine owns no clock nor stop flag, a host ends it by interrupting its read.
+- **BREAKING**: `imap_mailbox_watch` borrows its state (`&mut Option<ImapMailboxWatchState>`) in place of `resume_from` and `state()`, hands events through `ImapMailboxWatchEmit`, tells the mailbox open through `ImapMailboxWatchOpen`, and polls on the host's clock (`ImapMailboxWatchOptions::poll` is the interval).
+- **BREAKING**: The streamed APPEND and FETCHes ask the host to move bodies through `ImapMessageBodyWrite`, `ImapMessageBodyStream`, `ImapMessageBodyChunk`, `ImapMessageBodyStart` and `ImapMessageBodyEnd`. RAW ends on the completion of its last command, bounded by `ImapRawOptions`.
+- **BREAKING**: `rfc4315::appenduid::ImapAppendUidError` is an alias of `ImapMessageAppendError`, of identical variants.
+
+### Added
+
+- `ImapClientStdConnectOptions::read_timeout`, 60 s by default (`client::IMAP_READ_TIMEOUT`): a command against a silent server fails, its connection lost.
+- `ImapClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ.
+
+### Fixed
+
+- `ImapClientError::is_connection_lost` is true after an error leaving the stream inside a response: `MessageTooLong`, `ResponseTooLong`, the failures of a FETCH body stream other than NO and BAD, a streamed APPEND whose source ran short, or any network failure of the host.
+- A LOGOUT takes a BYE read past its completion, and completes when the stream fails after its BYE.
+
 ## [0.12.0] - 2026-11-19
 
 ### Changed

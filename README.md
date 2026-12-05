@@ -2,11 +2,10 @@
 
 IMAP client and server library for Rust
 
-This library is composed of 3 feature-gated client layers and an I/O-free server session:
+This library is composed of 2 feature-gated client layers and an I/O-free server session:
 
-- Low-level **I/O-free** coroutines (`client`): no_std-compatible state machines containing the whole IMAP logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself (`std`)
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you (`rustls-ring`, `rustls-aws`, `native-tls`)
+- Low-level **I/O-free** coroutines (`client`): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole IMAP logic, run by any host, blocking or async
+- High-level **std client** (`std`): a blocking client opening TCP, TLS and unix connections and authenticating for you, on pimalaya-stream; the TLS provider (`rustls-ring`, `rustls-aws` or `native-tls`) is the one your application enables on pimalaya-stream
 - **I/O-free server session** (`server`): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
 
 ## Table of contents
@@ -23,13 +22,13 @@ This library is composed of 3 feature-gated client layers and an I/O-free server
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s on io-free, run by any blocking or async host.
 - **IMAP4rev1 command set**: mailboxes, messages, flags and searches over a full session.
 - **Push notifications**: watch a mailbox with IDLE and receive live change events.
 - **Incremental resync**: pull only what changed since the last sync with CONDSTORE and QRESYNC.
 - **Streaming transfers**: message bodies flow between socket and storage, never held in memory whole.
 - **SASL authentication**: PLAIN, LOGIN, XOAUTH2, OAUTHBEARER, SCRAM-SHA-256 and ANONYMOUS.
-- **Full client**: blocking client with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **Std client**: blocking client on pimalaya-stream, TLS through the provider your application enables on it (Rustls with ring or aws-lc, or Native TLS).
 
 > [!TIP]
 > I/O IMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate backend support. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-imap/latest/features).
