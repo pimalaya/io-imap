@@ -75,9 +75,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-/// A buffered APPEND of 8 MiB peaks under 12 MiB: the message, allocated
-/// before the count starts as a caller owning its message hands it over,
-/// is written uncopied, and the host counts the bytes it is given then
+/// A buffered APPEND of 8 MiB peaks under 12 MiB while its caller keeps
+/// the message: allocated before the count starts and lent, it is copied
+/// once, by the encoder, and the host counts the bytes it is given then
 /// drops them.
 #[test]
 fn buffered_append_adds_one_copy_of_the_message() {
@@ -94,7 +94,7 @@ fn buffered_append_adds_one_copy_of_the_message() {
 
     let io = Io::<Imap>::new();
     let opts = ImapMessageAppendOptions::default();
-    let append = pin!(imap_message_append(io, Handle(0), mailbox, message, opts));
+    let append = pin!(imap_message_append(io, Handle(0), mailbox, &message, opts));
     let mut pump = Pump::<Imap, _, _>::new(append, &mut buffer);
     let mut tag = Some(tag);
     let mut written = 0;
@@ -129,7 +129,7 @@ fn buffered_append_adds_one_copy_of_the_message() {
 
     let peak = PEAK.load(Ordering::SeqCst) - before;
 
-    assert!(written > LEN, "wrote {written} octets");
+    assert!(written > message.len(), "wrote {written} octets");
     assert!(
         peak < LEN + LEN / 2,
         "a message of {LEN} octets added a peak of {peak} octets"

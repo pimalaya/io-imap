@@ -213,10 +213,14 @@ fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecre
     }
 }
 
-fn message(n: usize) -> PimMailMessageAddParams {
+fn body(n: usize) -> Vec<u8> {
+    format!("Subject: {n}\r\n\r\nHello.\r\n").into_bytes()
+}
+
+fn message(body: &[u8]) -> PimMailMessageAddParams<'_> {
     PimMailMessageAddParams {
         collection: String::from("Sent"),
-        message: format!("Subject: {n}\r\n\r\nHello.\r\n").into_bytes(),
+        message: body,
         flags: vec![String::from("\\Seen")],
     }
 }
@@ -277,7 +281,7 @@ impl Host {
         backend: &mut AppBackend,
         n: usize,
     ) -> Result<PimMailMessageAddOutput, PimError> {
-        self.run(backend.mail_message_add(&message(n)))
+        self.run(backend.mail_message_add(&message(&body(n))))
     }
 }
 
@@ -299,7 +303,7 @@ fn two_additions_share_one_session_and_one_password_run() {
     let mut backend = backend(addr, &memo);
     let mut host = Host::new();
 
-    let added = host.run(assert_send(backend.mail_message_add(&message(1))));
+    let added = host.run(assert_send(backend.mail_message_add(&message(&body(1)))));
     assert_eq!(added.unwrap().id.as_deref(), Some("42"));
     assert_eq!(host.add(&mut backend, 2).unwrap().id.as_deref(), Some("43"));
     host.run(backend.close());
@@ -310,7 +314,7 @@ fn two_additions_share_one_session_and_one_password_run() {
     assert_eq!(host.closed, 1);
 
     let received = received.lock().unwrap();
-    let append = format!(" APPEND Sent (\\Seen) {{{}}}", message(1).message.len());
+    let append = format!(" APPEND Sent (\\Seen) {{{}}}", body(1).len());
     assert!(received[0][1].ends_with(&append), "{}", received[0][1]);
 }
 
@@ -371,9 +375,10 @@ fn a_refused_append_keeps_the_session() {
     let mut backend = backend(addr, &memo);
     let mut host = Host::new();
 
+    let body = body(1);
     let missing = PimMailMessageAddParams {
         collection: String::from("Missing"),
-        ..message(1)
+        ..message(&body)
     };
     let refused = host.run(backend.mail_message_add(&missing));
     assert!(matches!(refused, Err(PimError::Refused(_))));
@@ -391,9 +396,10 @@ fn a_flag_imap_cannot_carry_is_refused_before_any_io() {
     let mut backend = backend("127.0.0.1:1".parse().unwrap(), &memo);
     let mut host = Host::new();
 
+    let body = body(1);
     let params = PimMailMessageAddParams {
         flags: vec![String::from("two words")],
-        ..message(1)
+        ..message(&body)
     };
     let refused = host.run(backend.mail_message_add(&params));
 
@@ -412,7 +418,7 @@ pim_impl! {
 
 async fn sender_submit(
     _: &mut Sender,
-    _: &PimMailSubmitParams,
+    _: &PimMailSubmitParams<'_>,
 ) -> Result<PimMailSubmitOutput, PimError> {
     Ok(PimMailSubmitOutput::default())
 }
@@ -432,7 +438,7 @@ fn a_sent_copy_is_filed_through_pim_mail_send() {
     let params = PimMailSendParams {
         from: String::from("alice@localhost"),
         rcpts: vec![String::from("bob@localhost")],
-        message: b"Subject: hi\r\n\r\nHello.\r\n".to_vec(),
+        message: b"Subject: hi\r\n\r\nHello.\r\n",
         copy: Some(PimMailSendCopy {
             collection: String::from("Sent"),
             flags: vec![String::from("\\Seen")],

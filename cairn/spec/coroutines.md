@@ -241,7 +241,7 @@ FETCH over a sequence set, STORE, SEARCH, SORT, THREAD, STATUS, LIST, LSUB, EXPU
 
 ### Requirement: A literal is written uncopied
 
-A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-free's `WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND given a message it owns SHALL add no more than one copy of it to the heap, the one its encoder makes.
+A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-free's `WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND SHALL borrow its message (`&[u8]`) and SHALL add no more than one copy of it to the heap, the one its encoder makes, its caller keeping the message.
 
 #### Scenario: Synchronising literal
 
@@ -255,7 +255,7 @@ A send SHALL drop the command once it is encoded, and write each literal in writ
 
 #### Scenario: Peak of a buffered APPEND
 
-- **WHEN** a buffered APPEND of 8 MiB runs to its completion
+- **WHEN** a buffered APPEND of 8 MiB, lent by a caller keeping it, runs to its completion
 - **THEN** the heap grows by less than 12 MiB at its peak
 
 ### Requirement: An error carries the first octets of a response

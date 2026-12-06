@@ -189,7 +189,7 @@ pim_impl! {
 /// APPEND failing otherwise closes it, the next addition opening another.
 async fn imap_pim_message_add<S: PimSecret<V>, V: ImapPimVocab>(
     backend: &mut ImapPimBackend<S, V>,
-    params: &PimMailMessageAddParams,
+    params: &PimMailMessageAddParams<'_>,
 ) -> Result<PimMailMessageAddOutput, PimError> {
     let mailbox = Mailbox::try_from(params.collection.as_str()).map_err(|err| {
         PimError::refused(ImapPimInputError::Mailbox(
@@ -215,7 +215,7 @@ async fn imap_pim_message_add<S: PimSecret<V>, V: ImapPimVocab>(
     };
 
     debug!("append message");
-    let appended = imap_message_append(io, session.handle, mailbox, params.message.clone(), opts);
+    let appended = imap_message_append(io, session.handle, mailbox, params.message, opts);
 
     match appended.await {
         Ok((_, appenduid)) => {

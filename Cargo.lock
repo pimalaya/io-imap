@@ -710,7 +710,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#0068b18d1bcfccdd9d6267274cf99b498dbf2d86"
+source = "git+https://github.com/pimalaya/io-pim#93f65f166fbdeac418171c1d84e768a50881375f"
 dependencies = [
  "io-free",
  "log",

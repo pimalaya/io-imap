@@ -27,7 +27,7 @@
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //! let mut tags = TagGenerator::new();
 //!
-//! let message = b"From: a@b\r\nSubject: hi\r\n\r\nhello".to_vec();
+//! let message = b"From: a@b\r\nSubject: hi\r\n\r\nhello";
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMessageAppendOptions::default();
 //! let append = imap_message_append(
@@ -161,13 +161,13 @@ pub struct ImapMessageAppendOptions {
 
 /// Appends the whole `message` to `mailbox` with `APPEND`.
 ///
-/// The message is moved into the command, so the encoder's copy is the
+/// The message is lent to the command, so the encoder's copy is the
 /// only one added to the heap; the command is logged by name only.
 pub async fn imap_message_append<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     mut mailbox: Mailbox<'_>,
-    message: Vec<u8>,
+    message: &[u8],
     opts: ImapMessageAppendOptions,
 ) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
     encode_inplace(&mut mailbox);
@@ -223,7 +223,7 @@ mod tests {
         steps: &[Step<'_>],
     ) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
         let io = Io::<Imap>::new();
-        let append = imap_message_append(io, HANDLE, Mailbox::Inbox, b"hi".to_vec(), opts);
+        let append = imap_message_append(io, HANDLE, Mailbox::Inbox, b"hi", opts);
         script(append, steps)
     }
 

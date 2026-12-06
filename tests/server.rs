@@ -687,7 +687,7 @@ fn client_coroutines_against_the_server() {
     let fetched = client.run(&mut link, fetch);
     assert_eq!(1, fetched.data.len());
 
-    let message = b"Subject: hi\r\n\r\nhello\r\n".to_vec();
+    let message = b"Subject: hi\r\n\r\nhello\r\n";
     let append = imap_message_append(IO, H, Mailbox::Inbox, message, Default::default());
     let appended = client.run(&mut link, append);
     assert_eq!(Some((38505, 3955)), appended.1);
@@ -696,7 +696,7 @@ fn client_coroutines_against_the_server() {
         non_sync: true,
         ..Default::default()
     };
-    let append = imap_message_append(IO, H, Mailbox::Inbox, b"x\r\n".to_vec(), opts);
+    let append = imap_message_append(IO, H, Mailbox::Inbox, b"x\r\n", opts);
     client.run(&mut link, append);
 
     client.run(&mut link, imap_logout(IO, H));

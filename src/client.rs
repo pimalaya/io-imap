@@ -1145,7 +1145,7 @@ imap_client_commands! {
         message: &[u8],
         opts: ImapMessageAppendOptions,
     ) -> ImapMessageAppendOutput {
-        imap_message_append(IO, handle, mailbox, message.to_vec(), opts)
+        imap_message_append(IO, handle, mailbox, message, opts)
     }
 
     /// `SORT` with a client-side fallback.

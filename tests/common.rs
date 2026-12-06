@@ -280,7 +280,7 @@ fn run(mut session: RawSession, username: &str, password: &str) {
         flags: vec![Flag::Seen],
         ..Default::default()
     };
-    let append = imap_message_append(IO, h, inbox(), message.into_bytes(), opts);
+    let append = imap_message_append(IO, h, inbox(), message.as_bytes(), opts);
     let (exists, appenduid) = session.run("APPEND", append);
 
     let (id, uid) = match appenduid {
