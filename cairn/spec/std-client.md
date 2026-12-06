@@ -51,7 +51,7 @@ The worker of `ImapClientStd::watch_mailbox` SHALL signal the opening of its wat
 
 ### Requirement: The std client bounds its reads
 
-The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptions::read_timeout` (60 s by default) passed without a byte, when the command asked no deadline of its own, the connection then lost. The same timeout SHALL bound, as the connect and write timeouts of the client's `NetHost`, the connect (through a proxy or not), the TLS handshake of the connect and of STARTTLS, and each socket write, a timeout passing failing with `TimedOut`, the connection lost. The timeout SHALL apply to each socket operation (the TCP connect to each resolved address, each read or write of a proxy or TLS handshake, each write), not to the connect or the command as a whole. The name resolution and the connect of a Unix-domain socket wait for ever.
+The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptions::read_timeout` (60 s by default), the read timeout of its `NetHost` (`set_read_timeout`), passed without a byte, when the command asked no deadline of its own, the connection then lost; the reads of a streamed body SHALL wait the same. The same timeout SHALL bound, as the connect and write timeouts of the client's `NetHost`, the connect (through a proxy or not), the TLS handshake of the connect and of STARTTLS, and each socket write, a timeout passing failing with `TimedOut`, the connection lost. The timeout SHALL apply to each socket operation (the TCP connect to each resolved address, each read or write of a proxy or TLS handshake, each write), not to the connect or the command as a whole. The name resolution and the connect of a Unix-domain socket wait for ever.
 
 #### Scenario: A silent server
 
@@ -70,3 +70,13 @@ The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptio
 - **GIVEN** a server answering the APPEND continuation request then reading nothing, and a read timeout of 200 ms
 - **WHEN** a 64 MiB message is appended
 - **THEN** the APPEND fails with `Net(TimedOut)` within 2 s, the connection lost
+
+### Requirement: Only the network profile the std client holds
+
+`ImapClientStd::connect` SHALL fail with `ImapClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
+
+#### Scenario: Profile 3
+
+- **GIVEN** session options naming `NetProfile(3)`
+- **WHEN** `connect` runs against a listening socket
+- **THEN** it fails with `ProfileUnsupported(NetProfile(3))`, reading `IMAP network profile 3 unsupported: the std client connects with profile 0 only`, and the socket accepted no connection

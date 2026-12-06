@@ -19,7 +19,7 @@ Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` 
 
 ### Requirement: The bare core is no_std
 
-Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. Only the `std` feature pulls std, with pimalaya-stream, the imap-types tag generator the std client answers tags with, and the rand dependency that draws a SCRAM nonce.
+Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. The `client` feature SHALL gate the client traits, `ImapClientError`, `IO` and `HANDLE` as well, so that a host of its own implements them without std. Only the `std` feature pulls std, with pimalaya-stream, the imap-types tag generator the std client answers tags with, the rand dependency that draws a SCRAM nonce, the std client and its own methods, and the `Io` variant of `ImapClientError`, which carries a std `io::Error` of the caller's sinks and sources.
 
 #### Scenario: Bare build
 
@@ -356,3 +356,23 @@ Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOve
 - **GIVEN** session options naming profile 3
 - **WHEN** the session connects
 - **THEN** the connect request names profile 3
+
+### Requirement: One vocabulary over io-free's network group
+
+`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request, so that pimalaya-stream's `NetHost::answer` answers the network requests whole, and `ImapClientStd` SHALL answer them with it, but the reads of the mailbox watch, which it answers itself to look at its shutdown flag. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`. The `run` docs of `ImapClient` and `ImapClientAsync` SHALL say that the commands read with no deadline of their own, a host setting its own.
+
+#### Scenario: A close asked through run
+
+- **GIVEN** an `ImapClientStd` connected to a server
+- **WHEN** a coroutine closing its stream runs through `run`
+- **THEN** the server reads the end of the stream, and the next command fails with an error telling a lost connection
+
+### Requirement: One AUTHENTICATE over every framed mechanism
+
+`rfc3501::authenticate::imap_authenticate` SHALL run the AUTHENTICATE coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `ImapAuthenticateOptions`, LOGIN credentials running `AUTHENTICATE LOGIN`, and SHALL fail with `ImapAuthenticateError::UnsupportedMechanism`, naming it, before anything is written, for a mechanism this crate does not frame. It SHALL be the only SASL method of the client traits, `authenticate(sasl, opts)`, beside the LOGIN command, `login(user, password, opts)`, whose password is a `SecretString`. `imap_session_open` SHALL send the LOGIN command for LOGIN credentials and run `imap_authenticate` for the others, lifting its errors to its own variants.
+
+#### Scenario: LOGIN credentials
+
+- **GIVEN** LOGIN credentials for `alice`
+- **WHEN** `imap_authenticate` runs without an initial response
+- **THEN** it writes `A1 AUTHENTICATE LOGIN`, then the user name and the password each in answer to its challenge

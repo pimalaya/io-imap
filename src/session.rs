@@ -25,6 +25,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
+//!     net::NetYield,
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -58,15 +59,22 @@
 //! let (handle, data) = loop {
 //!     match pump.resume() {
 //!         PumpState::Yielded { request, answer } => match request {
-//!             ImapYield::Connect(connect) => {
+//!             ImapYield::Net(NetYield::Connect(connect)) => {
 //!                 todo!("open {connect:?}, reply its handle")
 //!             }
-//!             ImapYield::TlsUpgrade(_) => todo!("upgrade the stream"),
+//!             ImapYield::Net(NetYield::TlsUpgrade(_)) => {
+//!                 todo!("upgrade the stream")
+//!             }
 //!             ImapYield::Tag(()) => todo!("reply the next tag"),
-//!             ImapYield::Read(_) => {
+//!             ImapYield::Net(NetYield::Read(_)) => {
 //!                 todo!("read into the answer's spare bytes")
 //!             }
-//!             ImapYield::Write(_) => todo!("write the bytes"),
+//!             ImapYield::Net(NetYield::Write(_)) => {
+//!                 todo!("write the bytes")
+//!             }
+//!             ImapYield::Net(NetYield::Close(_)) => {
+//!                 todo!("close the stream")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
@@ -92,10 +100,6 @@ use io_sasl::rfc5802::SaslScramOptions;
 use io_sasl::{
     login::SaslLoginCreds,
     mechanism::{Sasl, SaslMechanism},
-    rfc4505::anonymous::SaslAnonymousCreds,
-    rfc4616::plain::SaslPlainCreds,
-    rfc7628::oauthbearer::SaslOauthbearerCreds,
-    xoauth2::SaslXoauth2Creds,
 };
 use log::debug;
 use secrecy::ExposeSecret;
@@ -107,7 +111,7 @@ use url::Url;
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
     coroutine::ImapSessionIo,
-    rfc3501::{capability::*, greeting::*, login::*, starttls::*},
+    rfc3501::{authenticate::*, capability::*, greeting::*, login::*, starttls::*},
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
 };
@@ -187,6 +191,25 @@ impl From<ImapStartTlsError> for ImapSessionOpenError {
         match err {
             ImapStartTlsError::Injection => Self::StartTlsInjection,
             err => Self::StartTls(err),
+        }
+    }
+}
+
+/// Lifts the failure of the mechanism to the session, each to its own
+/// variant.
+impl From<ImapAuthenticateError> for ImapSessionOpenError {
+    fn from(err: ImapAuthenticateError) -> Self {
+        match err {
+            ImapAuthenticateError::UnsupportedMechanism(mechanism) => {
+                Self::UnsupportedMechanism(mechanism)
+            }
+            ImapAuthenticateError::Anonymous(err) => Self::AuthAnonymous(err),
+            ImapAuthenticateError::Login(err) => Self::AuthLogin(err),
+            ImapAuthenticateError::Plain(err) => Self::AuthPlain(err),
+            ImapAuthenticateError::Oauthbearer(err) => Self::AuthOauthbearer(err),
+            ImapAuthenticateError::Xoauth2(err) => Self::AuthXoauth2(err),
+            #[cfg(feature = "scram")]
+            ImapAuthenticateError::ScramSha256(err) => Self::AuthScramSha256(err),
         }
     }
 }
@@ -440,10 +463,9 @@ fn starttls_host<'a>(
 /// Runs the exchange of the mechanism the credentials name, returning
 /// the capabilities observed.
 ///
-/// RFC 4422 frames any mechanism, but each one still needs its own
-/// coroutine here: the others fail with `UnsupportedMechanism`, which
-/// also catches whatever io-sasl gains under a feature this crate does
-/// not enable but another crate in the build does.
+/// LOGIN credentials send the LOGIN command, every other mechanism its
+/// AUTHENTICATE exchange through [`imap_authenticate`], which refuses
+/// the mechanisms this crate does not frame.
 async fn auth<V: ImapSessionIo>(
     io: Io<V>,
     handle: Handle,
@@ -457,19 +479,10 @@ async fn auth<V: ImapSessionIo>(
     let ensure_capabilities = true;
     let auto_id = opts.auto_id;
 
-    debug!("authenticate with {}", sasl.mechanism().as_str());
-
     let capability = match sasl {
-        Sasl::Anonymous(SaslAnonymousCreds { message }) => {
-            let opts = ImapAuthAnonymousOptions {
-                initial_request,
-                ensure_capabilities,
-                auto_id,
-            };
-
-            imap_auth_anonymous(io, handle, message.as_deref(), opts).await?
-        }
         Sasl::Login(SaslLoginCreds { username, password }) => {
+            debug!("authenticate with LOGIN");
+
             let opts = ImapLoginOptions {
                 ensure_capabilities,
                 auto_id,
@@ -477,59 +490,16 @@ async fn auth<V: ImapSessionIo>(
 
             imap_login(io, handle, &username, password.expose_secret(), opts).await?
         }
-        Sasl::Plain(SaslPlainCreds {
-            authzid,
-            authcid,
-            passwd,
-        }) => {
-            let opts = ImapAuthPlainOptions {
+        sasl => {
+            let opts = ImapAuthenticateOptions {
                 initial_request,
                 ensure_capabilities,
                 auto_id,
-            };
-
-            let authzid = authzid.as_deref();
-            let passwd = passwd.expose_secret();
-            imap_auth_plain(io, handle, authzid, &authcid, passwd, opts).await?
-        }
-        Sasl::Oauthbearer(SaslOauthbearerCreds {
-            username,
-            host,
-            port,
-            token,
-        }) => {
-            let opts = ImapAuthOauthbearerOptions {
-                initial_request,
-                ensure_capabilities,
-                auto_id,
-            };
-
-            let token = token.expose_secret();
-            imap_auth_oauthbearer(io, handle, &username, &host, port, token, opts).await?
-        }
-        Sasl::Xoauth2(SaslXoauth2Creds { username, token }) => {
-            let opts = ImapAuthXoauth2Options {
-                initial_request,
-                ensure_capabilities,
-                auto_id,
-            };
-
-            imap_auth_xoauth2(io, handle, &username, token.expose_secret(), opts).await?
-        }
-        #[cfg(feature = "scram")]
-        Sasl::ScramSha256(creds) => {
-            let opts = ImapAuthScramSha256Options {
-                initial_request,
-                ensure_capabilities,
-                auto_id,
+                #[cfg(feature = "scram")]
                 scram: opts.scram,
             };
 
-            imap_auth_scram_sha256(io, handle, creds, opts).await?
-        }
-        sasl => {
-            let mechanism = sasl.mechanism();
-            return Err(ImapSessionOpenError::UnsupportedMechanism(mechanism));
+            imap_authenticate(io, handle, sasl, opts).await?
         }
     };
 
@@ -557,6 +527,7 @@ mod tests {
     use alloc::string::ToString;
 
     use io_free::io::Io;
+    use io_sasl::rfc4616::plain::SaslPlainCreds;
 
     use crate::{
         coroutine::{

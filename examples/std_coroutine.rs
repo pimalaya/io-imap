@@ -57,15 +57,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 mut answer,
             } => match request {
                 ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
-                ImapYield::Read((handle, _)) => {
+                ImapYield::Net(NetYield::Read((handle, _))) => {
                     let n = stream.read(answer.spare(handle)?)?;
                     answer.filled(handle, n);
                 }
-                ImapYield::Write((_, bytes)) => {
+                ImapYield::Net(NetYield::Write((_, bytes))) => {
                     stream.write_all(&bytes)?;
                     stream.flush()?;
 
-                    answer.reply(ImapOutput::Write(Ok(())));
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
                 _ => return Err("unexpected transport request".into()),
             },

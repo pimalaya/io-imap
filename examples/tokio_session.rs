@@ -129,51 +129,55 @@ impl ImapClientTokio {
                     request,
                     mut answer,
                 } => match request {
-                    ImapYield::Connect(NetConnectTo {
+                    ImapYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Tcp { host, port },
                         ..
-                    }) => {
+                    })) => {
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
                         stream = Some(TokioStream::Tcp(sock));
-                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                        answer.reply(ImapOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    ImapYield::Connect(NetConnectTo {
+                    ImapYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Tls { host, port, alpn },
                         ..
-                    }) => {
+                    })) => {
                         let connector = connector(config, alpn);
                         let name = ServerName::try_from(host.clone())?;
                         let sock = TcpStream::connect((host.as_str(), port)).await?;
                         let tls = connector.connect(name, sock).await?;
                         stream = Some(TokioStream::Tls(Box::new(tls)));
-                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                        answer.reply(ImapOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    ImapYield::Connect(NetConnectTo {
+                    ImapYield::Net(NetYield::Connect(NetConnectTo {
                         endpoint: NetEndpoint::Unix(path),
                         ..
-                    }) => {
+                    })) => {
                         let sock = UnixStream::connect(path).await?;
                         stream = Some(TokioStream::Unix(sock));
-                        answer.reply(ImapOutput::Connect(Ok(HANDLE)));
+                        answer.reply(ImapOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                     }
-                    ImapYield::TlsUpgrade((_, host, alpn)) => {
+                    ImapYield::Net(NetYield::TlsUpgrade((_, host, alpn))) => {
                         let connector = connector(config, alpn);
                         let plain = stream.take().ok_or_else(missing)?;
                         stream = Some(plain.upgrade_tls(&connector, host).await?);
-                        answer.reply(ImapOutput::TlsUpgrade(Ok(())));
+                        answer.reply(ImapOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
                     }
                     ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
-                    ImapYield::Read((handle, _)) => {
+                    ImapYield::Net(NetYield::Read((handle, _))) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
                         let n = stream.read(answer.spare(handle)?).await?;
                         answer.filled(handle, n);
                     }
-                    ImapYield::Write((_, bytes)) => {
+                    ImapYield::Net(NetYield::Write((_, bytes))) => {
                         let stream = stream.as_mut().ok_or_else(missing)?;
 
                         stream.write_all(&bytes).await?;
 
-                        answer.reply(ImapOutput::Write(Ok(())));
+                        answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+                    }
+                    ImapYield::Net(NetYield::Close(_)) => {
+                        stream = None;
+                        answer.reply(ImapOutput::Net(NetOutput::Close(Ok(()))));
                     }
                 },
                 PumpState::Complete(output) => break output,
@@ -218,7 +222,7 @@ impl ImapClientAsync for ImapClientTokio {
                         mut answer,
                     } => match request {
                         ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(self.tags.generate())),
-                        ImapYield::Read((handle, _)) => {
+                        ImapYield::Net(NetYield::Read((handle, _))) => {
                             let spare = match answer.spare(handle) {
                                 Ok(spare) => spare,
                                 Err(err) => {
@@ -232,12 +236,21 @@ impl ImapClientAsync for ImapClientTokio {
                                 Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                             }
                         }
-                        ImapYield::Write((_, bytes)) => {
+                        ImapYield::Net(NetYield::Write((_, bytes))) => {
                             let written = self.stream.write_all(&bytes).await;
-                            answer.reply(ImapOutput::Write(written.map_err(NetError::failed)));
+                            answer.reply(ImapOutput::Net(NetOutput::Write(
+                                written.map_err(NetError::failed),
+                            )));
                         }
-                        ImapYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                        ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                        ImapYield::Net(NetYield::Connect(_)) => {
+                            answer.fail::<NetConnect>(other_transport())
+                        }
+                        ImapYield::Net(NetYield::TlsUpgrade(_)) => {
+                            answer.fail::<NetTlsUpgrade>(other_transport())
+                        }
+                        ImapYield::Net(NetYield::Close(_)) => {
+                            answer.fail::<NetClose>(other_transport())
+                        }
                     },
                     PumpState::Complete(output) => break output,
                 }

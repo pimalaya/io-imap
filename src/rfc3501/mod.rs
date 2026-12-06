@@ -4,6 +4,7 @@
 
 pub mod append;
 pub mod append_stream;
+pub mod authenticate;
 pub mod capability;
 pub mod check;
 pub mod close;

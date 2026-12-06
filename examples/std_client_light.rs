@@ -85,7 +85,7 @@ impl ImapClient for ImapClientLight {
                     mut answer,
                 } => match request {
                     ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(self.tags.generate())),
-                    ImapYield::Read((handle, timeout)) => {
+                    ImapYield::Net(NetYield::Read((handle, timeout))) => {
                         let read = match answer.spare(handle) {
                             Ok(spare) => {
                                 let sock = self.stream.get_ref();
@@ -103,16 +103,25 @@ impl ImapClient for ImapClientLight {
                             Err(err) => answer.fail::<NetRead>(err),
                         }
                     }
-                    ImapYield::Write((_, bytes)) => {
+                    ImapYield::Net(NetYield::Write((_, bytes))) => {
                         let written = self
                             .stream
                             .write_all(&bytes)
                             .and_then(|()| self.stream.flush());
 
-                        answer.reply(ImapOutput::Write(written.map_err(NetError::failed)));
+                        answer.reply(ImapOutput::Net(NetOutput::Write(
+                            written.map_err(NetError::failed),
+                        )));
                     }
-                    ImapYield::Connect(_) => answer.fail::<NetConnect>(other_transport()),
-                    ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(other_transport()),
+                    ImapYield::Net(NetYield::Connect(_)) => {
+                        answer.fail::<NetConnect>(other_transport())
+                    }
+                    ImapYield::Net(NetYield::TlsUpgrade(_)) => {
+                        answer.fail::<NetTlsUpgrade>(other_transport())
+                    }
+                    ImapYield::Net(NetYield::Close(_)) => {
+                        answer.fail::<NetClose>(other_transport())
+                    }
                 },
                 PumpState::Complete(output) => break output,
             }

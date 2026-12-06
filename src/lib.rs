@@ -128,11 +128,12 @@
 //!
 //! ## The clients
 //!
-//! The command surface is two traits, [`client::ImapClient`] for
-//! blocking callers and [`client::ImapClientAsync`] for async ones.
-//! Implement the single `run` method over your own transport, answering
-//! the [`coroutine::Imap`] vocabulary, and the forty-odd commands come
-//! with it. The coroutines asking more than that vocabulary (the mailbox
+//! The command surface (`client` feature) is two traits,
+//! [`client::ImapClient`] for blocking callers and
+//! [`client::ImapClientAsync`] for async ones. Implement the single
+//! `run` method over your own transport, answering the
+//! [`coroutine::Imap`] vocabulary, and the forty-odd commands come with
+//! it. The coroutines asking more than that vocabulary (the mailbox
 //! watch, the streamed APPEND and FETCHes) are not defaulted: they are
 //! where implementations are expected to differ.
 //!
@@ -163,8 +164,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

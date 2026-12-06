@@ -16,7 +16,7 @@ use std::{collections::VecDeque, future::Future, io, pin::pin};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
-    net::{Handle, NetConnect, NetError, NetTlsUpgrade},
+    net::{Handle, NetClose, NetConnect, NetError, NetOutput, NetTlsUpgrade, NetYield},
     pump::{Pump, PumpState},
 };
 #[cfg(feature = "std")]
@@ -79,11 +79,11 @@ impl Host {
                     let tag = Tag::try_from(format!("A{}", self.tags)).unwrap();
                     answer.reply(ImapOutput::Tag(tag));
                 }
-                ImapYield::Write((_, bytes)) => {
+                ImapYield::Net(NetYield::Write((_, bytes))) => {
                     self.writes.push(bytes);
-                    answer.reply(ImapOutput::Write(Ok(())));
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                ImapYield::Read((handle, _)) => {
+                ImapYield::Net(NetYield::Read((handle, _))) => {
                     self.read_count += 1;
                     let spare = answer.spare(handle).expect("read buffer full");
                     let n = match self.reads.pop_front() {
@@ -101,8 +101,11 @@ impl Host {
                     };
                     answer.filled(handle, n);
                 }
-                ImapYield::Connect(_) => answer.fail::<NetConnect>(no_transport()),
-                ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(no_transport()),
+                ImapYield::Net(NetYield::Connect(_)) => answer.fail::<NetConnect>(no_transport()),
+                ImapYield::Net(NetYield::TlsUpgrade(_)) => {
+                    answer.fail::<NetTlsUpgrade>(no_transport())
+                }
+                ImapYield::Net(NetYield::Close(_)) => answer.fail::<NetClose>(no_transport()),
             }
         }
     }

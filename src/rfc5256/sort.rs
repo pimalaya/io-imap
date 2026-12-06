@@ -28,7 +28,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::Handle,
+//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -71,11 +71,11 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Write((_, bytes)) => {
+//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
 //!                 stream.write_all(&bytes).unwrap();
-//!                 answer.reply(ImapOutput::Write(Ok(())));
+//!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Read((handle, _)) => {
+//!             ImapYield::Net(NetYield::Read((handle, _))) => {
 //!                 let n =
 //!                     stream.read(answer.spare(handle).unwrap()).unwrap();
 //!                 answer.filled(handle, n);

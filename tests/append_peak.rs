@@ -15,7 +15,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_imap::{
@@ -109,12 +109,12 @@ fn buffered_append_adds_one_copy_of_the_message() {
                     let tag = tag.take().expect("one command, one tag");
                     answer.reply(ImapOutput::Tag(tag));
                 }
-                ImapYield::Write((_, bytes)) => {
+                ImapYield::Net(NetYield::Write((_, bytes))) => {
                     written += bytes.len();
                     drop(bytes);
-                    answer.reply(ImapOutput::Write(Ok(())));
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                ImapYield::Read((handle, _)) => {
+                ImapYield::Net(NetYield::Read((handle, _))) => {
                     let reply = replies.pop_front().unwrap_or_default();
                     let spare = answer.spare(handle).expect("read buffer full");
                     spare[..reply.len()].copy_from_slice(reply);

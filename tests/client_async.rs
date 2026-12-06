@@ -14,7 +14,7 @@ use std::{collections::VecDeque, pin::pin};
 
 use io_free::{
     buffer::ReadBuffer,
-    net::{NetConnect, NetError, NetTlsUpgrade},
+    net::{NetClose, NetConnect, NetError, NetOutput, NetTlsUpgrade, NetYield},
     pump::{Pump, PumpState},
 };
 use io_imap::{
@@ -22,6 +22,7 @@ use io_imap::{
     coroutine::{Imap, ImapOutput, ImapYield},
     types::core::Tag,
 };
+use secrecy::SecretString;
 
 /// Minimal async client over a canned exchange, standing in for the
 /// tokio, JNI or proxy transports a real consumer would bring.
@@ -78,8 +79,10 @@ impl ImapClientAsync for FakeClientAsync {
                         let tag = Tag::try_from(format!("A{}", self.tags)).unwrap();
                         answer.reply(ImapOutput::Tag(tag));
                     }
-                    ImapYield::Write(_) => answer.reply(ImapOutput::Write(Ok(()))),
-                    ImapYield::Read((handle, _)) => {
+                    ImapYield::Net(NetYield::Write(_)) => {
+                        answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))))
+                    }
+                    ImapYield::Net(NetYield::Read((handle, _))) => {
                         tokio::task::yield_now().await;
 
                         let reply = self.replies.pop_front().unwrap_or_default();
@@ -88,8 +91,15 @@ impl ImapClientAsync for FakeClientAsync {
                         spare[..reply.len()].copy_from_slice(reply.as_bytes());
                         answer.filled(handle, reply.len());
                     }
-                    ImapYield::Connect(_) => answer.fail::<NetConnect>(NetError::Interrupted),
-                    ImapYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::Interrupted),
+                    ImapYield::Net(NetYield::Connect(_)) => {
+                        answer.fail::<NetConnect>(NetError::Interrupted)
+                    }
+                    ImapYield::Net(NetYield::TlsUpgrade(_)) => {
+                        answer.fail::<NetTlsUpgrade>(NetError::Interrupted)
+                    }
+                    ImapYield::Net(NetYield::Close(_)) => {
+                        answer.fail::<NetClose>(NetError::Interrupted)
+                    }
                 }
             };
 
@@ -130,8 +140,10 @@ async fn hand_written_bodies_are_spawnable_too() {
     let mut client = FakeClientAsync::new(["{tag} OK LOGIN completed\r\n"]);
 
     let handle = tokio::spawn(async move {
+        let password = SecretString::from("secret");
+
         client
-            .login("alice", "secret", Default::default())
+            .login("alice", &password, Default::default())
             .await
             .map(|capability| capability.len())
     });

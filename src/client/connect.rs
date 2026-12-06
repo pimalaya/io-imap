@@ -9,6 +9,7 @@ use core::time::Duration;
 use alloc::vec::Vec;
 
 use imap_codec::imap_types::response::Capability;
+use io_free::net::NetProfile;
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;
@@ -58,17 +59,18 @@ pub struct ImapClientStdConnectOptions {
     /// How long a read waits for the server when the command asked no
     /// deadline of its own, `None` waiting for ever.
     ///
-    /// Defaults to [`IMAP_READ_TIMEOUT`]: a server gone silent, or a
-    /// connection a middle-box dropped, fails the command as lost rather
-    /// than blocking it. An IDLE waits on its own deadline.
+    /// Defaults to [`IMAP_READ_TIMEOUT`], the read timeout of the client's
+    /// [`NetHost`]: a server gone silent, or a connection a middle-box
+    /// dropped, fails the command as lost rather than blocking it. An IDLE
+    /// waits on its own deadline.
     ///
     /// It bounds the connect too, through a proxy or not, the TLS
     /// handshake of the connect or of STARTTLS, and each write to a server
-    /// not reading, as the connect and write timeouts of pimalaya-stream's
-    /// [`NetHost`]. Each socket operation has the whole timeout (the TCP
-    /// connect to each resolved address, each handshake read or write),
-    /// not the connect as a whole. The name resolution and the connect of
-    /// a Unix-domain socket wait for ever.
+    /// not reading, as the connect and write timeouts of the host. Each
+    /// socket operation has the whole timeout (the TCP connect to each
+    /// resolved address, each handshake read or write), not the connect as
+    /// a whole. The name resolution and the connect of a Unix-domain socket
+    /// wait for ever.
     pub read_timeout: Option<Duration>,
 }
 
@@ -99,6 +101,10 @@ impl ImapClientStd {
     /// session opened. A caller on another runtime pumps the same
     /// coroutine with its own sockets.
     ///
+    /// The host holds the TLS and proxy options as network profile 0,
+    /// its only one: session options naming another fail with
+    /// [`ImapClientError::ProfileUnsupported`] before any connection.
+    ///
     /// Returns the client and the capabilities of the session.
     pub fn connect(
         url: &Url,
@@ -112,6 +118,10 @@ impl ImapClientStd {
             read_timeout,
         } = opts;
 
+        if session.profile != NetProfile::default() {
+            return Err(ImapClientError::ProfileUnsupported(session.profile));
+        }
+
         if session.alpn.is_empty() {
             session.alpn = tls.rustls.alpn.clone();
         } else if !tls.rustls.alpn.is_empty() && tls.rustls.alpn != session.alpn {
@@ -124,10 +134,10 @@ impl ImapClientStd {
         let transport = ImapSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
         let mut host = NetHost::new(tls, proxy);
+        host.set_read_timeout(read_timeout);
         host.set_connect_timeout(read_timeout);
         host.set_write_timeout(read_timeout);
         let mut client = Self::with_host(host, HANDLE);
-        client.read_timeout = read_timeout;
         let open = imap_session_open(IO, &transport, sasl, session);
         let (handle, data) = client.run(open)?;
         client.handle = handle;
