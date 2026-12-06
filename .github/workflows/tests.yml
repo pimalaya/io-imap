@@ -22,7 +22,7 @@ jobs:
           extraPullNames: nix-community
       - run: nix develop -c cargo test --test fastmail -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
           FASTMAIL_APP_PASSWORD: ${{ secrets.FASTMAIL_APP_PASSWORD }}
 
@@ -40,7 +40,7 @@ jobs:
           extraPullNames: nix-community
       - run: nix develop -c cargo test --test gmail gmail -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           GMAIL_EMAIL: ${{ secrets.GMAIL_EMAIL }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
       # NOTE: debug, not trace: io-http traces the token request, whose
@@ -88,4 +88,4 @@ jobs:
       - run: ./tests/stalwart.sh
       - run: nix develop -c cargo test --test stalwart -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
