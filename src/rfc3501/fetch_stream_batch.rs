@@ -285,6 +285,39 @@ impl Error for ImapMessageFetchStreamBatchError {
     }
 }
 
+impl ImapMessageFetchStreamBatchError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::No(status) | Self::Bad(status) => Some(status),
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UidMissing
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::UidRepeated(_)
+            | Self::Net(_) => None,
+        }
+    }
+
+    /// Whether the stream is left closed or inside a response: every
+    /// failure but a NO or a BAD.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::No(_) | Self::Bad(_) => false,
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UidMissing
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::UidRepeated(_)
+            | Self::Net(_) => true,
+        }
+    }
+}
+
 impl From<ImapFetchBodyError> for ImapMessageFetchStreamBatchError {
     fn from(err: ImapFetchBodyError) -> Self {
         match err {

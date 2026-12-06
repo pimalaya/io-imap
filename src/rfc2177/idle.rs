@@ -252,6 +252,24 @@ impl From<ImapSendError> for ImapIdleError {
 
 imap_command_error!(ImapIdleError);
 
+impl ImapIdleError {
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended while idling.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::Eof => true,
+            Self::No(_)
+            | Self::Bad(_)
+            | Self::UnexpectedTagged
+            | Self::ExpectedContinuationRequest
+            | Self::MissingTagged
+            | Self::DecodingFailure(_)
+            | Self::MessageTooLong(_)
+            | Self::Send(_) => false,
+        }
+    }
+}
+
 /// Batch of unilateral untagged responses received during an IDLE.
 #[derive(Clone, Debug, Default)]
 pub struct ImapIdleEvent {

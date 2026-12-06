@@ -228,7 +228,7 @@ use crate::{
         select::ImapMailboxSelectData,
     },
     rfc5161::enable::{ImapExtensionEnableError, imap_extension_enable},
-    send::{ImapCommandOutput, ImapFetchPartial},
+    send::{ImapCommandError, ImapCommandOutput, ImapFetchPartial, ImapStatusError},
 };
 
 /// Hands a mailbox change to the host; the watch goes on.
@@ -402,6 +402,35 @@ impl From<ImapIdleError> for ImapMailboxWatchError {
 impl From<ImapExtensionEnableError> for ImapMailboxWatchError {
     fn from(err: ImapExtensionEnableError) -> Self {
         Self::Enable(err)
+    }
+}
+
+impl ImapMailboxWatchError {
+    /// The status of the NO or BAD that refused a command of the watch.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Examine(err) => err.status(),
+            Self::Fetch(err) => err.status(),
+            Self::Idle(err) => err.status(),
+            Self::Enable(err) => err.status(),
+            Self::MissingUidValidity
+            | Self::MissingHighestModSeq
+            | Self::UidValidityChanged { .. } => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended while idling.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Examine(err) => err.is_bye(),
+            Self::Fetch(err) => err.is_bye(),
+            Self::Idle(err) => err.ends_session(),
+            Self::Enable(err) => err.is_bye(),
+            Self::MissingUidValidity
+            | Self::MissingHighestModSeq
+            | Self::UidValidityChanged { .. } => false,
+        }
     }
 }
 

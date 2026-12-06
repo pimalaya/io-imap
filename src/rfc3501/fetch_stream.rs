@@ -298,6 +298,37 @@ impl Error for ImapMessageFetchStreamError {
     }
 }
 
+impl ImapMessageFetchStreamError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::No(status) | Self::Bad(status) => Some(status),
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UnexpectedLiteral
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::Net(_) => None,
+        }
+    }
+
+    /// Whether the stream is left closed or inside a response: every
+    /// failure but a NO or a BAD.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::No(_) | Self::Bad(_) => false,
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UnexpectedLiteral
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::Net(_) => true,
+        }
+    }
+}
+
 /// Options for [`imap_message_fetch_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImapMessageFetchStreamOptions {

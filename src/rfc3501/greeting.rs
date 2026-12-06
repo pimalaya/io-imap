@@ -147,6 +147,20 @@ impl From<NetError> for ImapGreetingGetError {
     }
 }
 
+impl ImapGreetingGetError {
+    /// Whether the server refused the connection with BYE, or the stream
+    /// ended before the greeting.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::Eof => true,
+            Self::DecodingFailure(_)
+            | Self::MessageTooLong(_)
+            | Self::Capability(_)
+            | Self::Net(_) => false,
+        }
+    }
+}
+
 /// Decoded greeting outcome.
 #[derive(Debug)]
 pub struct ImapGreetingOk {

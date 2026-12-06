@@ -103,6 +103,7 @@ use crate::{
     coroutine::ImapIo,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
+    send::{ImapCommandError, ImapStatusError},
 };
 
 /// Options for [`imap_authenticate`], handed to the coroutine of the
@@ -217,6 +218,36 @@ impl From<ImapAuthXoauth2Error> for ImapAuthenticateError {
 impl From<ImapAuthScramSha256Error> for ImapAuthenticateError {
     fn from(err: ImapAuthScramSha256Error) -> Self {
         Self::ScramSha256(err)
+    }
+}
+
+impl ImapAuthenticateError {
+    /// The status of the NO or BAD that refused the mechanism.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::UnsupportedMechanism(_) => None,
+            Self::Anonymous(err) => err.status(),
+            Self::Login(err) => err.status(),
+            Self::Plain(err) => err.status(),
+            Self::Oauthbearer(err) => err.status(),
+            Self::Xoauth2(err) => err.status(),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => err.status(),
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::UnsupportedMechanism(_) => false,
+            Self::Anonymous(err) => err.is_bye(),
+            Self::Login(err) => err.is_bye(),
+            Self::Plain(err) => err.is_bye(),
+            Self::Oauthbearer(err) => err.is_bye(),
+            Self::Xoauth2(err) => err.is_bye(),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => err.is_bye(),
+        }
     }
 }
 

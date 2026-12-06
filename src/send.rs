@@ -740,7 +740,8 @@ pub(crate) enum ImapCompletion {
 }
 
 /// How the error of a command tells a refusal, a BYE and a missing
-/// completion apart, for [`ImapSendOutput::completed`].
+/// completion apart, for [`ImapSendOutput::completed`], and tells them
+/// back to the client error asked for its status or its lost connection.
 ///
 /// `imap_command_error!` implements it for an error holding the variants
 /// `No`, `Bad`, `Bye` and `MissingTagged`.
@@ -753,6 +754,10 @@ pub(crate) trait ImapCommandError: From<ImapSendError> {
     fn bye(text: String) -> Self;
     /// The exchange ended without a tagged completion.
     fn missing_tagged() -> Self;
+    /// The status of the NO or BAD that refused the command.
+    fn status(&self) -> Option<&ImapStatusError>;
+    /// Whether the server closed the session with BYE.
+    fn is_bye(&self) -> bool;
 }
 
 /// Implements [`ImapCommandError`] for errors holding the variants `No`,
@@ -775,6 +780,17 @@ macro_rules! imap_command_error {
 
                 fn missing_tagged() -> Self {
                     Self::MissingTagged
+                }
+
+                fn status(&self) -> Option<&$crate::send::ImapStatusError> {
+                    match self {
+                        Self::No(status) | Self::Bad(status) => Some(status),
+                        _ => None,
+                    }
+                }
+
+                fn is_bye(&self) -> bool {
+                    matches!(self, Self::Bye(_))
                 }
             }
         )*

@@ -214,6 +214,17 @@ impl From<ImapSendError> for ImapMessageAppendStreamError {
 
 imap_command_error!(ImapMessageAppendStreamError);
 
+impl ImapMessageAppendStreamError {
+    /// Whether the server closed the session with BYE, or the source
+    /// ran short, leaving the literal half sent.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::ShortMessage => true,
+            Self::No(_) | Self::Bad(_) | Self::MissingTagged | Self::Send(_) => false,
+        }
+    }
+}
+
 /// The empty literal imap-codec announces in place of the message.
 const EMPTY_LITERAL: &[u8] = b"{0+}\r\n";
 

@@ -118,7 +118,7 @@ use crate::{
         fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
         search::{ImapMessageSearchError, ImapMessageSearchOptions, imap_message_search},
     },
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, ImapSendError, ImapStatusError, imap_send},
 };
 
 /// FETCH chunk size for the fallback, matching the legacy imap-client.
@@ -196,7 +196,52 @@ impl From<ImapMessageFetchError> for ImapMessageSortError {
     }
 }
 
-imap_command_error!(ImapMessageSortError);
+impl ImapCommandError for ImapMessageSortError {
+    fn no(status: ImapStatusError) -> Self {
+        Self::No(status)
+    }
+
+    fn bad(status: ImapStatusError) -> Self {
+        Self::Bad(status)
+    }
+
+    fn bye(text: String) -> Self {
+        Self::Bye(text)
+    }
+
+    fn missing_tagged() -> Self {
+        Self::MissingTagged
+    }
+
+    /// The status of the NO or BAD that refused the SORT, or the SEARCH
+    /// or FETCH of its fallback.
+    fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::No(status) | Self::Bad(status) => Some(status),
+            Self::Search(err) => err.status(),
+            Self::Fetch(err) => err.status(),
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::MissingData
+            | Self::InvalidSequenceSet
+            | Self::Send(_) => None,
+        }
+    }
+
+    fn is_bye(&self) -> bool {
+        match self {
+            Self::Bye(_) => true,
+            Self::Search(err) => err.is_bye(),
+            Self::Fetch(err) => err.is_bye(),
+            Self::No(_)
+            | Self::Bad(_)
+            | Self::MissingTagged
+            | Self::MissingData
+            | Self::InvalidSequenceSet
+            | Self::Send(_) => false,
+        }
+    }
+}
 
 /// Options for [`imap_message_sort`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

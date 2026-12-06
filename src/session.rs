@@ -115,6 +115,7 @@ use crate::{
     rfc3501::{authenticate::*, capability::*, greeting::*, login::*, starttls::*},
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
+    send::{ImapCommandError, ImapStatusError},
 };
 
 /// Failure causes while opening an IMAP session.
@@ -288,6 +289,58 @@ impl From<ImapAuthXoauth2Error> for ImapSessionOpenError {
 impl From<ImapAuthScramSha256Error> for ImapSessionOpenError {
     fn from(err: ImapAuthScramSha256Error) -> Self {
         Self::AuthScramSha256(err)
+    }
+}
+
+impl ImapSessionOpenError {
+    /// The status of the NO or BAD that refused the CAPABILITY, the
+    /// LOGIN or the mechanism.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Capability(err) => err.status(),
+            Self::Login(err) => err.status(),
+            Self::AuthAnonymous(err) => err.status(),
+            Self::AuthLogin(err) => err.status(),
+            Self::AuthPlain(err) => err.status(),
+            Self::AuthOauthbearer(err) => err.status(),
+            Self::AuthXoauth2(err) => err.status(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.status(),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => None,
+            Self::StartTlsOverTls
+            | Self::StartTlsOverUnix
+            | Self::StartTlsInjection
+            | Self::UnsupportedMechanism(_)
+            | Self::Net(_)
+            | Self::StartTls(_)
+            | Self::Greeting(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended on the greeting or the STARTTLS.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::StartTls(err) => err.ends_session(),
+            Self::Greeting(err) => err.ends_session(),
+            Self::Capability(err) => err.is_bye(),
+            Self::Login(err) => err.is_bye(),
+            Self::AuthAnonymous(err) => err.is_bye(),
+            Self::AuthLogin(err) => err.is_bye(),
+            Self::AuthPlain(err) => err.is_bye(),
+            Self::AuthOauthbearer(err) => err.is_bye(),
+            Self::AuthXoauth2(err) => err.is_bye(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.is_bye(),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => false,
+            Self::StartTlsOverTls
+            | Self::StartTlsOverUnix
+            | Self::StartTlsInjection
+            | Self::UnsupportedMechanism(_)
+            | Self::Net(_) => false,
+        }
     }
 }
 

@@ -136,6 +136,19 @@ impl From<NetError> for ImapStartTlsError {
     }
 }
 
+impl ImapStartTlsError {
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended during the exchange.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::Eof => true,
+            Self::No(_) | Self::Bad(_) | Self::LineTooLong(_) | Self::Injection | Self::Net(_) => {
+                false
+            }
+        }
+    }
+}
+
 /// Longest response line accepted before the upgrade, in octets.
 const MAX_LINE_LEN: usize = 64 * 1024;
 

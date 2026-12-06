@@ -166,6 +166,22 @@ impl From<NetError> for ImapRawError {
     }
 }
 
+impl ImapRawError {
+    /// Whether the stream ended before every completion arrived.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Eof => true,
+            Self::NoCommand
+            | Self::MissingTag
+            | Self::DuplicateTag(_)
+            | Self::IncompleteCommand
+            | Self::ResponseTooLong(_)
+            | Self::MessageTooLong
+            | Self::Net(_) => false,
+        }
+    }
+}
+
 /// Default [`ImapRawOptions::max_response_len`], in octets.
 pub const DEFAULT_MAX_RESPONSE_LEN: usize = 1024 * 1024 * 1024;
 

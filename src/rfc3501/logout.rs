@@ -109,6 +109,16 @@ impl From<ImapSendError> for ImapLogoutError {
     }
 }
 
+impl ImapLogoutError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::No(status) | Self::Bad(status) => Some(status),
+            Self::MissingBye | Self::Send(_) => None,
+        }
+    }
+}
+
 /// Terminates the session with `LOGOUT`.
 ///
 /// The BYE of the server precedes the completion (RFC 3501 §6.1.3): the
