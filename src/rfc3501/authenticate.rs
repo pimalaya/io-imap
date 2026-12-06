@@ -75,6 +75,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
@@ -94,7 +96,6 @@ use io_sasl::{
 };
 use log::debug;
 use secrecy::ExposeSecret;
-use thiserror::Error;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
@@ -124,7 +125,7 @@ pub struct ImapAuthenticateOptions {
 
 /// Failure causes of the AUTHENTICATE exchange, the mechanism's own
 /// error.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapAuthenticateError {
     /// Credentials were given for a mechanism this crate does not
     /// frame.
@@ -132,27 +133,91 @@ pub enum ImapAuthenticateError {
     /// io-sasl computes more mechanisms than IMAP wires up here; the
     /// ones left out are named rather than silently skipped, so a
     /// caller learns which of its credentials this crate cannot use.
-    #[error("{} SASL mechanism is not supported by this crate", .0.as_str())]
     UnsupportedMechanism(SaslMechanism),
     /// The SASL ANONYMOUS coroutine failed.
-    #[error(transparent)]
-    Anonymous(#[from] ImapAuthAnonymousError),
+    Anonymous(ImapAuthAnonymousError),
     /// The SASL LOGIN coroutine failed.
-    #[error(transparent)]
-    Login(#[from] ImapAuthLoginError),
+    Login(ImapAuthLoginError),
     /// The SASL PLAIN coroutine failed.
-    #[error(transparent)]
-    Plain(#[from] ImapAuthPlainError),
+    Plain(ImapAuthPlainError),
     /// The SASL OAUTHBEARER coroutine failed.
-    #[error(transparent)]
-    Oauthbearer(#[from] ImapAuthOauthbearerError),
+    Oauthbearer(ImapAuthOauthbearerError),
     /// The SASL XOAUTH2 coroutine failed.
-    #[error(transparent)]
-    Xoauth2(#[from] ImapAuthXoauth2Error),
+    Xoauth2(ImapAuthXoauth2Error),
     /// The SASL SCRAM-SHA-256 coroutine failed.
     #[cfg(feature = "scram")]
-    #[error(transparent)]
-    ScramSha256(#[from] ImapAuthScramSha256Error),
+    ScramSha256(ImapAuthScramSha256Error),
+}
+
+impl fmt::Display for ImapAuthenticateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedMechanism(mechanism) => write!(
+                f,
+                "{} SASL mechanism is not supported by this crate",
+                mechanism.as_str()
+            ),
+            Self::Anonymous(err) => fmt::Display::fmt(err, f),
+            Self::Login(err) => fmt::Display::fmt(err, f),
+            Self::Plain(err) => fmt::Display::fmt(err, f),
+            Self::Oauthbearer(err) => fmt::Display::fmt(err, f),
+            Self::Xoauth2(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for ImapAuthenticateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Anonymous(err) => err.source(),
+            Self::Login(err) => err.source(),
+            Self::Plain(err) => err.source(),
+            Self::Oauthbearer(err) => err.source(),
+            Self::Xoauth2(err) => err.source(),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapAuthAnonymousError> for ImapAuthenticateError {
+    fn from(err: ImapAuthAnonymousError) -> Self {
+        Self::Anonymous(err)
+    }
+}
+
+impl From<ImapAuthLoginError> for ImapAuthenticateError {
+    fn from(err: ImapAuthLoginError) -> Self {
+        Self::Login(err)
+    }
+}
+
+impl From<ImapAuthPlainError> for ImapAuthenticateError {
+    fn from(err: ImapAuthPlainError) -> Self {
+        Self::Plain(err)
+    }
+}
+
+impl From<ImapAuthOauthbearerError> for ImapAuthenticateError {
+    fn from(err: ImapAuthOauthbearerError) -> Self {
+        Self::Oauthbearer(err)
+    }
+}
+
+impl From<ImapAuthXoauth2Error> for ImapAuthenticateError {
+    fn from(err: ImapAuthXoauth2Error) -> Self {
+        Self::Xoauth2(err)
+    }
+}
+
+#[cfg(feature = "scram")]
+impl From<ImapAuthScramSha256Error> for ImapAuthenticateError {
+    fn from(err: ImapAuthScramSha256Error) -> Self {
+        Self::ScramSha256(err)
+    }
 }
 
 /// Runs `AUTHENTICATE` with the mechanism `sasl` names, returning the

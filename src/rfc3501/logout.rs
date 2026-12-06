@@ -57,10 +57,11 @@
 //! output.unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use imap_codec::imap_types::{command::CommandBody, response::StatusKind};
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -68,20 +69,44 @@ use crate::{
 };
 
 /// Failure causes during the IMAP LOGOUT flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapLogoutError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP LOGOUT failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP LOGOUT failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server completed LOGOUT without the mandatory untagged BYE.
-    #[error("IMAP LOGOUT failed: server did not send the expected BYE")]
     MissingBye,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP LOGOUT failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapLogoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP LOGOUT failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP LOGOUT failed: BAD {status}"),
+            Self::MissingBye => {
+                f.write_str("IMAP LOGOUT failed: server did not send the expected BYE")
+            }
+            Self::Send(_) => f.write_str("IMAP LOGOUT failed"),
+        }
+    }
+}
+
+impl Error for ImapLogoutError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapLogoutError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Terminates the session with `LOGOUT`.

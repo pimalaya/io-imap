@@ -58,12 +58,13 @@
 //! output.unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use imap_codec::imap_types::command::CommandBody;
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -72,23 +73,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP UNSELECT flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMailboxUnselectError {
     /// The server rejected the UNSELECT command with a NO response.
-    #[error("IMAP UNSELECT failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the UNSELECT command with a BAD response.
-    #[error("IMAP UNSELECT failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with a BYE response.
-    #[error("IMAP UNSELECT failed: BYE {0}")]
     Bye(String),
     /// The server never answered with a tagged response.
-    #[error("IMAP UNSELECT failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying exchange failed.
-    #[error("IMAP UNSELECT failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMailboxUnselectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP UNSELECT failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP UNSELECT failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP UNSELECT failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP UNSELECT failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP UNSELECT failed"),
+        }
+    }
+}
+
+impl Error for ImapMailboxUnselectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMailboxUnselectError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMailboxUnselectError);

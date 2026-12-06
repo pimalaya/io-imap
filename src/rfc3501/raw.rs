@@ -80,6 +80,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
 use imap_codec::imap_types::{core::Tag, utils::escape_byte_string};
@@ -89,43 +91,70 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::send::{IMAP_MAX_MESSAGE_LEN, ImapMessageEnd};
 
 /// Failure causes during the IMAP raw passthrough flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapRawError {
     /// The input carried no complete, tagged command.
-    #[error("IMAP raw command failed: no tagged command in input")]
     NoCommand,
     /// A command line carried no valid tag (untagged `*`/`+` line, a bare
     /// word with no command, or otherwise malformed).
-    #[error("IMAP raw command failed: a command line carries no valid tag")]
     MissingTag,
     /// The same tag was reused by more than one command in the batch,
     /// which would make its completion ambiguous.
-    #[error("IMAP raw command failed: tag `{0}` is used by more than one command")]
     DuplicateTag(String),
     /// The final command was not terminated by CRLF (or a literal was
     /// truncated), so it would reach the server incomplete.
-    #[error("IMAP raw command failed: the last command is not terminated")]
     IncompleteCommand,
     /// The stream reached EOF before every tagged completion line arrived.
-    #[error("IMAP raw command failed: reached unexpected EOF on stream")]
     Eof,
     /// The captured responses ran past the given number of octets.
-    #[error("IMAP raw command failed: response longer than {0} octets")]
     ResponseTooLong(usize),
     /// A response ran past
     /// [`max_message_len`](ImapRawOptions::max_message_len) octets.
-    #[error("IMAP raw command failed: a response is longer than the read limit")]
     MessageTooLong,
     /// The host failed a network request.
     ///
     /// The stream is then mid-exchange: close it.
-    #[error("IMAP raw command failed: network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ImapRawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCommand => f.write_str("IMAP raw command failed: no tagged command in input"),
+            Self::MissingTag => {
+                f.write_str("IMAP raw command failed: a command line carries no valid tag")
+            }
+            Self::DuplicateTag(text) => write!(
+                f,
+                "IMAP raw command failed: tag `{text}` is used by more than one command"
+            ),
+            Self::IncompleteCommand => {
+                f.write_str("IMAP raw command failed: the last command is not terminated")
+            }
+            Self::Eof => f.write_str("IMAP raw command failed: reached unexpected EOF on stream"),
+            Self::ResponseTooLong(len) => write!(
+                f,
+                "IMAP raw command failed: response longer than {len} octets"
+            ),
+            Self::MessageTooLong => {
+                f.write_str("IMAP raw command failed: a response is longer than the read limit")
+            }
+            Self::Net(_) => f.write_str("IMAP raw command failed"),
+        }
+    }
+}
+
+impl Error for ImapRawError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl From<NetError> for ImapRawError {

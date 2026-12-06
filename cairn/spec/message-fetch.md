@@ -9,7 +9,7 @@ capability: message-fetch
 
 ### Requirement: A single-message FETCH returns the requested message
 
-`ImapMessageFetchFirst` SHALL return the items of the FETCH responses for the message it asked for, matched by sequence number, or by their `UID` item in UID mode, and fail with `MissingData` when there is none. It SHALL also fail with `MissingData` when a FETCH response for that message was recovered in part, matched by the `seq` of its `partial` entry, or by its `uid` in UID mode. A FETCH response for another message, which a server may send at any time (RFC 3501 section 7.4.2), is left out, whether it decoded whole or in part.
+`imap_message_fetch_first` SHALL return the items of the FETCH responses for the message it asked for, matched by sequence number, or by their `UID` item in UID mode, and fail with `MissingData` when there is none. It SHALL also fail with `MissingData` when a FETCH response for that message was recovered in part, matched by the `seq` of its `partial` entry, or by its `uid` in UID mode. A FETCH response for another message, which a server may send at any time (RFC 3501 section 7.4.2), is left out, whether it decoded whole or in part.
 
 #### Scenario: Flag change of another message
 

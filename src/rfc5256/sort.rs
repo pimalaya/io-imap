@@ -89,7 +89,7 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{cmp::Ordering, num::NonZeroU32, str::from_utf8};
+use core::{cmp::Ordering, error::Error, fmt, num::NonZeroU32, str::from_utf8};
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -111,7 +111,6 @@ use imap_codec::imap_types::{
 use io_free::{io::Io, net::Handle};
 use log::trace;
 use mime::codec::rfc2047;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -126,35 +125,75 @@ use crate::{
 const MAX_CHUNK: usize = 255;
 
 /// Failure causes during the IMAP SORT flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageSortError {
     /// The server rejected the SORT command with a NO response.
-    #[error("IMAP SORT failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the SORT command with a BAD response.
-    #[error("IMAP SORT failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with a BYE response.
-    #[error("IMAP SORT failed: BYE {0}")]
     Bye(String),
     /// The server never answered with a tagged response.
-    #[error("IMAP SORT failed: server did not return a tagged response")]
     MissingTagged,
     /// The server returned OK without any SORT data.
-    #[error("IMAP SORT failed: server did not return any data")]
     MissingData,
     /// A chunk of searched ids could not form a valid sequence set.
-    #[error("IMAP SORT failed: could not build the fetch sequence set")]
     InvalidSequenceSet,
     /// The underlying exchange failed.
-    #[error("IMAP SORT failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
     /// The SEARCH step of the fallback failed.
-    #[error(transparent)]
-    Search(#[from] ImapMessageSearchError),
+    Search(ImapMessageSearchError),
     /// The FETCH step of the fallback failed.
-    #[error(transparent)]
-    Fetch(#[from] ImapMessageFetchError),
+    Fetch(ImapMessageFetchError),
+}
+
+impl fmt::Display for ImapMessageSortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP SORT failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP SORT failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP SORT failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP SORT failed: server did not return a tagged response")
+            }
+            Self::MissingData => f.write_str("IMAP SORT failed: server did not return any data"),
+            Self::InvalidSequenceSet => {
+                f.write_str("IMAP SORT failed: could not build the fetch sequence set")
+            }
+            Self::Send(_) => f.write_str("IMAP SORT failed"),
+            Self::Search(err) => fmt::Display::fmt(err, f),
+            Self::Fetch(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for ImapMessageSortError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::Search(err) => err.source(),
+            Self::Fetch(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageSortError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<ImapMessageSearchError> for ImapMessageSortError {
+    fn from(err: ImapMessageSearchError) -> Self {
+        Self::Search(err)
+    }
+}
+
+impl From<ImapMessageFetchError> for ImapMessageSortError {
+    fn from(err: ImapMessageFetchError) -> Self {
+        Self::Fetch(err)
+    }
 }
 
 imap_command_error!(ImapMessageSortError);

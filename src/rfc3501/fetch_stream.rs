@@ -114,7 +114,7 @@
 //! }
 //! ```
 
-use core::num::NonZeroU32;
+use core::{error::Error, fmt, num::NonZeroU32};
 
 use alloc::{
     string::{String, ToString},
@@ -140,7 +140,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{ImapIo, ImapTagNext},
@@ -229,34 +228,26 @@ impl<V: ImapIo + Yields<ImapMessageBodyChunk> + Yields<ImapMessageBodyStream>>
 }
 
 /// Failure causes during the IMAP FETCH body-stream flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageFetchStreamError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP FETCH failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP FETCH failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP FETCH failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP FETCH failed: server did not return a tagged response")]
     MissingTagged,
     /// The socket reached EOF before the declared body octets were all
     /// streamed.
-    #[error("IMAP FETCH failed: stream ended before the declared body length")]
     ShortBody,
     /// A literal announcement appeared in the response trailer, where
     /// only plain lines are expected.
-    #[error("IMAP FETCH failed: unexpected literal in response trailer")]
     UnexpectedLiteral,
     /// A response line ran past the given number of octets.
-    #[error("IMAP FETCH failed: response line longer than {0} octets")]
     LineTooLong(usize),
     /// The body announced more octets than its declared size or the
     /// [`max_literal_len`](ImapMessageFetchStreamOptions::max_literal_len).
-    #[error("IMAP FETCH failed: body announces {len} octets, over {max}")]
     LiteralTooLong {
         /// The announced body length.
         len: u32,
@@ -267,8 +258,44 @@ pub enum ImapMessageFetchStreamError {
     /// its sink failed.
     ///
     /// The stream is then mid-exchange: close it.
-    #[error("IMAP FETCH failed: network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ImapMessageFetchStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP FETCH failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP FETCH failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP FETCH failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP FETCH failed: server did not return a tagged response")
+            }
+            Self::ShortBody => {
+                f.write_str("IMAP FETCH failed: stream ended before the declared body length")
+            }
+            Self::UnexpectedLiteral => {
+                f.write_str("IMAP FETCH failed: unexpected literal in response trailer")
+            }
+            Self::LineTooLong(len) => write!(
+                f,
+                "IMAP FETCH failed: response line longer than {len} octets"
+            ),
+            Self::LiteralTooLong { len, max } => write!(
+                f,
+                "IMAP FETCH failed: body announces {len} octets, over {max}"
+            ),
+            Self::Net(_) => f.write_str("IMAP FETCH failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageFetchStreamError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// Options for [`imap_message_fetch_stream`].
@@ -918,8 +945,8 @@ mod tests {
         assert!(status.text.ends_with("??t??"));
     }
 
-    /// The fragmentizer of master is gone: the bytes past the completion
-    /// stay unread in the host's buffer.
+    /// The bytes past the completion stay unread in the host's buffer,
+    /// where the next command reads them.
     #[test]
     fn bytes_past_completion_return_to_fragmentizer() {
         let steps = [UID_FETCH_1, Read(b"A1 OK done\r\n* BYE bye\r\n")];

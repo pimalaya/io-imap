@@ -638,7 +638,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#d0ef73b72590e3ee1ba269677fecbddad3bb573a"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
 
 [[package]]
 name = "io-http"
@@ -680,7 +680,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "url",
@@ -711,7 +710,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#35a871ed9d56a3f735aef77948ed13cb73fc5075"
+source = "git+https://github.com/pimalaya/io-pim#0068b18d1bcfccdd9d6267274cf99b498dbf2d86"
 dependencies = [
  "io-free",
  "log",
@@ -721,10 +720,10 @@ dependencies = [
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43e8139aa88f8248928a607a60767b93fc4bebf1e1d36ce761554b7397b3c"
+source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#14c92a209357f4c12d164dbc44e825cbe271cf5d"
 dependencies = [
  "base64-codec",
+ "io-free",
  "log",
  "secrecy",
  "thiserror",
@@ -1045,13 +1044,14 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0d79cfe96d2f6c1ddc678a998d592d070c023ae1"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0f0ab497216a5bff118dd19013f56f5ecb402fea"
 dependencies = [
  "anyhow",
  "io-free",
  "io-proxy",
  "log",
  "native-tls",
+ "percent-encoding",
  "rustls",
  "rustls-platform-verifier",
  "secrecy",

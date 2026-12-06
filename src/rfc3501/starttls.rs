@@ -62,6 +62,8 @@
 //! output.unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::utils::escape_byte_string;
@@ -70,27 +72,21 @@ use io_free::{
     net::{Handle, NetError},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::coroutine::{ImapIo, ImapTagNext};
 
 /// Failure causes during the IMAP STARTTLS handshake.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapStartTlsError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP STARTTLS failed: NO {0}")]
     No(String),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP STARTTLS failed: BAD {0}")]
     Bad(String),
     /// The server greeted with a BYE.
-    #[error("IMAP STARTTLS failed: BYE {0}")]
     Bye(String),
     /// The stream reached EOF during the STARTTLS exchange.
-    #[error("IMAP STARTTLS failed: reached unexpected EOF on stream")]
     Eof,
     /// A response line ran past the given number of octets.
-    #[error("IMAP STARTTLS failed: response line longer than {0} octets")]
     LineTooLong(usize),
     /// The server sent bytes past its tagged OK.
     ///
@@ -98,11 +94,37 @@ pub enum ImapStartTlsError {
     /// injected plaintext the stream would read as if sent over TLS. The
     /// bytes stay unread in the host's buffer: the stream must not be
     /// upgraded, nor that buffer read once it is.
-    #[error("IMAP STARTTLS failed: bytes past the tagged response, refusing the TLS upgrade")]
     Injection,
     /// The host failed a network request.
-    #[error("IMAP STARTTLS failed: network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ImapStartTlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(text) => write!(f, "IMAP STARTTLS failed: NO {text}"),
+            Self::Bad(text) => write!(f, "IMAP STARTTLS failed: BAD {text}"),
+            Self::Bye(text) => write!(f, "IMAP STARTTLS failed: BYE {text}"),
+            Self::Eof => f.write_str("IMAP STARTTLS failed: reached unexpected EOF on stream"),
+            Self::LineTooLong(len) => write!(
+                f,
+                "IMAP STARTTLS failed: response line longer than {len} octets"
+            ),
+            Self::Injection => f.write_str(
+                "IMAP STARTTLS failed: bytes past the tagged response, refusing the TLS upgrade",
+            ),
+            Self::Net(_) => f.write_str("IMAP STARTTLS failed"),
+        }
+    }
+}
+
+impl Error for ImapStartTlsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl From<NetError> for ImapStartTlsError {

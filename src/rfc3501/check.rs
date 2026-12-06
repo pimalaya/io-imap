@@ -55,12 +55,13 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use imap_codec::imap_types::command::CommandBody;
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -69,23 +70,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP CHECK flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMailboxCheckError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP CHECK failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP CHECK failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP CHECK failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP CHECK failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP CHECK failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMailboxCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP CHECK failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP CHECK failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP CHECK failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP CHECK failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP CHECK failed"),
+        }
+    }
+}
+
+impl Error for ImapMailboxCheckError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMailboxCheckError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMailboxCheckError);

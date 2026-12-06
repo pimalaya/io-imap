@@ -118,7 +118,7 @@
 //!
 //! Refs: <https://datatracker.ietf.org/doc/html/rfc2177>
 
-use core::{future::Future, time::Duration};
+use core::{error::Error, fmt, future::Future, time::Duration};
 
 use alloc::{boxed::Box, string::String, string::ToString, vec::Vec};
 
@@ -145,7 +145,6 @@ use io_free::{
     vocab::{Request, Yields},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -190,43 +189,65 @@ pub trait ImapIdleIo: ImapIo + Yields<TimeNow> {}
 impl<V: ImapIo + Yields<TimeNow>> ImapIdleIo for V {}
 
 /// Failure causes during the IMAP IDLE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapIdleError {
     /// The server rejected the IDLE command or its DONE with a NO
     /// response.
-    #[error("IMAP IDLE failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the IDLE command or its DONE with a BAD
     /// response.
-    #[error("IMAP IDLE failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with a BYE response.
-    #[error("IMAP IDLE failed: BYE {0}")]
     Bye(String),
     /// The server sent a tagged OK before the continuation request.
-    #[error("IMAP IDLE failed: server returned a tagged response before the continuation request")]
     UnexpectedTagged,
     /// The server never sent the continuation request after IDLE.
-    #[error("IMAP IDLE failed: server did not send the expected continuation request")]
     ExpectedContinuationRequest,
     /// The server never answered DONE with a tagged response.
-    #[error("IMAP IDLE failed: server did not return a tagged response to DONE")]
     MissingTagged,
     /// The stream reached EOF while idling.
-    #[error("IMAP IDLE failed: reached unexpected EOF on stream")]
     Eof,
     /// A server response read while idling could not be decoded; carries
     /// its first octets.
-    #[error("IMAP IDLE failed: decode response error")]
     DecodingFailure(Secret<Box<[u8]>>),
     /// A server response read while idling grew past
     /// [`IMAP_MAX_MESSAGE_LEN`] octets; carries its first octets.
-    #[error("IMAP IDLE failed: parse response error: message is too long")]
     MessageTooLong(Secret<Box<[u8]>>),
     /// The IDLE or DONE exchange failed, or the host failed a read while
     /// idling.
-    #[error("IMAP IDLE failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapIdleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP IDLE failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP IDLE failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP IDLE failed: BYE {text}"),
+            Self::UnexpectedTagged => f.write_str("IMAP IDLE failed: server returned a tagged response before the continuation request"),
+            Self::ExpectedContinuationRequest => f.write_str("IMAP IDLE failed: server did not send the expected continuation request"),
+            Self::MissingTagged => f.write_str("IMAP IDLE failed: server did not return a tagged response to DONE"),
+            Self::Eof => f.write_str("IMAP IDLE failed: reached unexpected EOF on stream"),
+            Self::DecodingFailure(_) => f.write_str("IMAP IDLE failed: decode response error"),
+            Self::MessageTooLong(_) => f.write_str("IMAP IDLE failed: parse response error: message is too long"),
+            Self::Send(_) => f.write_str("IMAP IDLE failed"),
+        }
+    }
+}
+
+impl Error for ImapIdleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapIdleError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapIdleError);

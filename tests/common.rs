@@ -43,6 +43,7 @@ use io_imap::{
     rfc5256::{sort::*, thread::*},
     rfc6851::r#move::*,
     send::IMAP_MAX_MESSAGE_LEN,
+    session::ImapSessionOpenOptions,
     types::{
         core::{AString, TagGenerator, Vec1},
         extensions::{
@@ -498,7 +499,7 @@ fn client_body(
         ..Default::default()
     };
     let watch = watcher
-        .watch_mailbox(mailbox(name), capabilities, watch_opts)
+        .mailbox_watch(mailbox(name), capabilities, watch_opts)
         .expect("watch mailbox");
 
     thread::sleep(Duration::from_secs(3));
@@ -647,9 +648,16 @@ fn client_body(
 }
 
 /// Opens a session on `url`, authenticated with `sasl`.
+///
+/// An `imap://` URL names the local server of a live suite, reached over
+/// loopback in the clear, so its credentials are allowed to travel there.
 fn connect(url: &Url, sasl: &Sasl) -> (ImapClientStd, Vec<Capability<'static>>) {
     let opts = ImapClientStdConnectOptions {
         sasl: Some(sasl.clone()),
+        session: ImapSessionOpenOptions {
+            allow_cleartext_auth: url.scheme() == "imap",
+            ..Default::default()
+        },
         ..Default::default()
     };
 

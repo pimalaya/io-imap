@@ -110,6 +110,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{format, string::String, vec::Vec};
 
 use imap_codec::{
@@ -129,7 +131,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{ImapIo, ImapTagNext},
@@ -162,27 +163,53 @@ pub trait ImapMessageAppendStreamIo: ImapIo + Yields<ImapMessageBodyWrite> {}
 impl<V: ImapIo + Yields<ImapMessageBodyWrite>> ImapMessageAppendStreamIo for V {}
 
 /// Failure causes during the IMAP APPEND streaming flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageAppendStreamError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP APPEND failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP APPEND failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP APPEND failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP APPEND failed: server did not return a tagged response")]
     MissingTagged,
     /// The message source delivered fewer octets than the declared
     /// literal length.
-    #[error("IMAP APPEND failed: message source delivered fewer octets than declared")]
     ShortMessage,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP APPEND failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageAppendStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP APPEND failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP APPEND failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP APPEND failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP APPEND failed: server did not return a tagged response")
+            }
+            Self::ShortMessage => f.write_str(
+                "IMAP APPEND failed: message source delivered fewer octets than declared",
+            ),
+            Self::Send(_) => f.write_str("IMAP APPEND failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageAppendStreamError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageAppendStreamError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageAppendStreamError);

@@ -76,6 +76,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -88,7 +90,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -99,46 +100,85 @@ use crate::{
 };
 
 /// Failure causes during the SASL ANONYMOUS flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapAuthAnonymousError {
     /// The server rejected authentication with a tagged NO.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the AUTHENTICATE command with a tagged BAD.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with an untagged BYE.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: BYE {0}")]
     Bye(String),
     /// The server never returned the final tagged response.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: server did not return a tagged response")]
     MissingTagged,
     /// The server never sent the expected continuation request.
-    #[error(
-        "IMAP AUTHENTICATE ANONYMOUS failed: server did not send the expected continuation request"
-    )]
     ExpectedContinuationRequest,
     /// The server returned OK before the mechanism could complete.
-    #[error(
-        "IMAP AUTHENTICATE ANONYMOUS failed: server returned OK before the mechanism could complete"
-    )]
     UnexpectedOk,
     /// The mechanism refused the exchange.
     ///
     /// A challenge arriving once ANONYMOUS has sent its trace token
     /// lands here rather than in a framing error of this crate's, only
     /// the mechanism knowing how many messages it exchanges.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: {0}")]
-    Mechanism(#[from] SaslAnonymousError),
+    Mechanism(SaslAnonymousError),
     /// The underlying send coroutine failed.
-    #[error("IMAP AUTHENTICATE ANONYMOUS failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
     /// The follow-up CAPABILITY command failed.
-    #[error(transparent)]
-    Capability(#[from] ImapCapabilityGetError),
+    Capability(ImapCapabilityGetError),
     /// The follow-up ID command failed.
-    #[error(transparent)]
-    ServerId(#[from] ImapServerIdError),
+    ServerId(ImapServerIdError),
+}
+
+impl fmt::Display for ImapAuthAnonymousError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP AUTHENTICATE ANONYMOUS failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP AUTHENTICATE ANONYMOUS failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP AUTHENTICATE ANONYMOUS failed: BYE {text}"),
+            Self::MissingTagged => f.write_str("IMAP AUTHENTICATE ANONYMOUS failed: server did not return a tagged response"),
+            Self::ExpectedContinuationRequest => f.write_str("IMAP AUTHENTICATE ANONYMOUS failed: server did not send the expected continuation request"),
+            Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE ANONYMOUS failed: server returned OK before the mechanism could complete"),
+            Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE ANONYMOUS failed"),
+            Self::Send(_) => f.write_str("IMAP AUTHENTICATE ANONYMOUS failed"),
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::ServerId(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for ImapAuthAnonymousError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Capability(err) => err.source(),
+            Self::ServerId(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SaslAnonymousError> for ImapAuthAnonymousError {
+    fn from(err: SaslAnonymousError) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<ImapSendError> for ImapAuthAnonymousError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<ImapCapabilityGetError> for ImapAuthAnonymousError {
+    fn from(err: ImapCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ImapServerIdError> for ImapAuthAnonymousError {
+    fn from(err: ImapServerIdError) -> Self {
+        Self::ServerId(err)
+    }
 }
 
 imap_command_error!(ImapAuthAnonymousError);

@@ -137,7 +137,7 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::num::NonZeroU32;
+use core::{error::Error, fmt, num::NonZeroU32};
 
 use alloc::{
     collections::{BTreeMap, btree_map::Entry},
@@ -154,7 +154,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -165,28 +164,52 @@ use crate::{
 };
 
 /// Failure causes during the IMAP FETCH flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageFetchError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP FETCH failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP FETCH failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP FETCH failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP FETCH failed: server did not return a tagged response")]
     MissingTagged,
     /// The server answered OK but returned no FETCH data for the
     /// requested message, or a line of it whose items decoded only in
     /// part.
-    #[error("IMAP FETCH failed: server did not return any data")]
     MissingData,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP FETCH failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP FETCH failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP FETCH failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP FETCH failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP FETCH failed: server did not return a tagged response")
+            }
+            Self::MissingData => f.write_str("IMAP FETCH failed: server did not return any data"),
+            Self::Send(_) => f.write_str("IMAP FETCH failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageFetchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageFetchError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageFetchError);

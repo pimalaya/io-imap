@@ -182,6 +182,8 @@
 //! ```
 
 use core::{
+    error::Error,
+    fmt,
     future::Future,
     num::{NonZeroU32, NonZeroU64},
     time::Duration,
@@ -214,7 +216,6 @@ use io_free::{
     vocab::{Request, Yields},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     rfc2177::idle::{
@@ -322,19 +323,16 @@ pub enum ImapMailboxWatchEvent {
 }
 
 /// Failure causes during the mailbox watch flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ImapMailboxWatchError {
     /// The EXAMINE response carried no UIDVALIDITY, so deltas cannot be
     /// keyed safely.
-    #[error("IMAP server did not return UIDVALIDITY in EXAMINE response")]
     MissingUidValidity,
     /// The EXAMINE response carried no HIGHESTMODSEQ, so there is no
     /// QRESYNC resync point.
-    #[error("IMAP server did not return HIGHESTMODSEQ in EXAMINE response")]
     MissingHighestModSeq,
     /// The mailbox was recreated under the same name, so every known UID
     /// now means something else and the watch cannot continue.
-    #[error("IMAP mailbox UIDVALIDITY changed from {known} to {seen}")]
     UidValidityChanged {
         /// The UIDVALIDITY the shadow was keyed on.
         known: NonZeroU32,
@@ -342,17 +340,69 @@ pub enum ImapMailboxWatchError {
         seen: NonZeroU32,
     },
     /// The initial or QRESYNC EXAMINE failed.
-    #[error("IMAP EXAMINE error")]
-    Examine(#[from] ImapMailboxExamineError),
+    Examine(ImapMailboxExamineError),
     /// The baseline FETCH failed.
-    #[error("IMAP FETCH error")]
-    Fetch(#[from] ImapMessageFetchError),
+    Fetch(ImapMessageFetchError),
     /// The IDLE wake-loop failed.
-    #[error("IMAP IDLE error")]
-    Idle(#[from] ImapIdleError),
+    Idle(ImapIdleError),
     /// The ENABLE QRESYNC round failed.
-    #[error("IMAP ENABLE error")]
-    Enable(#[from] ImapExtensionEnableError),
+    Enable(ImapExtensionEnableError),
+}
+
+impl fmt::Display for ImapMailboxWatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingUidValidity => {
+                f.write_str("IMAP server did not return UIDVALIDITY in EXAMINE response")
+            }
+            Self::MissingHighestModSeq => {
+                f.write_str("IMAP server did not return HIGHESTMODSEQ in EXAMINE response")
+            }
+            Self::UidValidityChanged { known, seen } => {
+                write!(f, "IMAP mailbox UIDVALIDITY changed from {known} to {seen}")
+            }
+            Self::Examine(_) => f.write_str("IMAP EXAMINE error"),
+            Self::Fetch(_) => f.write_str("IMAP FETCH error"),
+            Self::Idle(_) => f.write_str("IMAP IDLE error"),
+            Self::Enable(_) => f.write_str("IMAP ENABLE error"),
+        }
+    }
+}
+
+impl Error for ImapMailboxWatchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Examine(err) => Some(err),
+            Self::Fetch(err) => Some(err),
+            Self::Idle(err) => Some(err),
+            Self::Enable(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapMailboxExamineError> for ImapMailboxWatchError {
+    fn from(err: ImapMailboxExamineError) -> Self {
+        Self::Examine(err)
+    }
+}
+
+impl From<ImapMessageFetchError> for ImapMailboxWatchError {
+    fn from(err: ImapMessageFetchError) -> Self {
+        Self::Fetch(err)
+    }
+}
+
+impl From<ImapIdleError> for ImapMailboxWatchError {
+    fn from(err: ImapIdleError) -> Self {
+        Self::Idle(err)
+    }
+}
+
+impl From<ImapExtensionEnableError> for ImapMailboxWatchError {
+    fn from(err: ImapExtensionEnableError) -> Self {
+        Self::Enable(err)
+    }
 }
 
 /// What a watch knows of its mailbox, enough to resume it on another

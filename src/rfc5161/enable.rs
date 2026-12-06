@@ -62,6 +62,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -69,7 +71,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -77,23 +78,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP ENABLE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapExtensionEnableError {
     /// The server rejected the ENABLE command with a NO response.
-    #[error("IMAP ENABLE failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the ENABLE command with a BAD response.
-    #[error("IMAP ENABLE failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with a BYE response.
-    #[error("IMAP ENABLE failed: BYE {0}")]
     Bye(String),
     /// The server never answered with a tagged response.
-    #[error("IMAP ENABLE failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying exchange failed.
-    #[error("IMAP ENABLE failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapExtensionEnableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP ENABLE failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP ENABLE failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP ENABLE failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP ENABLE failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP ENABLE failed"),
+        }
+    }
+}
+
+impl Error for ImapExtensionEnableError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapExtensionEnableError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapExtensionEnableError);

@@ -70,7 +70,7 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{num::NonZeroU32, ops::RangeInclusive};
+use core::{error::Error, fmt, num::NonZeroU32, ops::RangeInclusive};
 
 use alloc::{string::String, vec::Vec};
 
@@ -84,7 +84,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -138,23 +137,47 @@ impl ImapCopyUid {
 }
 
 /// Failure causes during the IMAP COPY flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageCopyError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP COPY failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP COPY failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP COPY failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP COPY failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP COPY failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP COPY failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP COPY failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP COPY failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP COPY failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP COPY failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageCopyError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageCopyError);

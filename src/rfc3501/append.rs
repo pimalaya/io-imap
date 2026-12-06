@@ -71,6 +71,8 @@
 //! println!("exists={exists:?} appenduid={appenduid:?}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -84,7 +86,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -96,23 +97,47 @@ use crate::{
 pub type ImapMessageAppendOutput = (Option<u32>, Option<(u32, u32)>);
 
 /// Failure causes during the IMAP APPEND flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageAppendError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP APPEND failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP APPEND failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP APPEND failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP APPEND failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP APPEND failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageAppendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP APPEND failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP APPEND failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP APPEND failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP APPEND failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP APPEND failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageAppendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageAppendError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageAppendError);

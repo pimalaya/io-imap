@@ -62,6 +62,8 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -72,7 +74,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -81,23 +82,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP STATUS flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMailboxStatusError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP STATUS failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP STATUS failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP STATUS failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP STATUS failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP STATUS failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMailboxStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP STATUS failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP STATUS failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP STATUS failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP STATUS failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP STATUS failed"),
+        }
+    }
+}
+
+impl Error for ImapMailboxStatusError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMailboxStatusError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMailboxStatusError);

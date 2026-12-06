@@ -18,7 +18,7 @@ capability: std-client
 
 ### Requirement: The client error tells a lost connection
 
-`ImapClientError::is_connection_lost` SHALL be true when the stream ended or failed during an exchange, whatever the depth of the error, when the server closed the session with a BYE, and when an exchange failed inside a response or a literal (`MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing other than with NO or BAD, a streamed APPEND whose source ran short), the next command would read the rest. It SHALL be false for a refused command.
+`ImapClientError::is_connection_lost` SHALL be true when the stream ended or failed during an exchange, a read deadline passed included, whatever the depth of the error, when the server closed the session with a BYE, when an exchange failed inside a response or a literal (`MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing other than with NO or BAD, a streamed APPEND whose source ran short), the next command would read the rest, and for `ConnectionLost`. It SHALL be false for a refused command.
 
 #### Scenario: Stream ended while opening a session
 
@@ -37,7 +37,7 @@ capability: std-client
 
 ### Requirement: The watch stream tells when its mailbox is open
 
-The worker of `ImapClientStd::watch_mailbox` SHALL signal the opening of its watch once, when the watch asks `ImapMailboxWatchOpen`, before answering it. `ImapMailboxWatchStream::wait_opened` SHALL return `Ok(())` once the watch is open, `Timeout` while it is not yet, and `Disconnected` when the worker ended without opening it, its error then waiting on the stream. `ImapMailboxWatchStream::opened` SHALL tell the same without waiting.
+The worker of `ImapClientStd::mailbox_watch` SHALL signal the opening of its watch once, when the watch asks `ImapMailboxWatchOpen`, before answering it. `ImapMailboxWatchStream::wait_opened` SHALL return `Ok(())` once the watch is open, `Timeout` while it is not yet, and `Disconnected` when the worker ended without opening it, its error then waiting on the stream. `ImapMailboxWatchStream::opened` SHALL tell the same without waiting.
 
 #### Scenario: Examined
 
@@ -80,3 +80,13 @@ The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptio
 - **GIVEN** session options naming `NetProfile(3)`
 - **WHEN** `connect` runs against a listening socket
 - **THEN** it fails with `ProfileUnsupported(NetProfile(3))`, reading `IMAP network profile 3 unsupported: the std client connects with profile 0 only`, and the socket accepted no connection
+
+### Requirement: The std client refuses commands after a lost connection
+
+Once a command failed with an error whose `is_connection_lost` is true, `ImapClientStd` SHALL refuse every command, the streamed bodies and the mailbox watch included, with `ImapClientError::ConnectionLost` before writing anything. The docs of `ImapClient` and `ImapClientAsync` SHALL ask the same of every implementation of `run`.
+
+#### Scenario: Late untagged data
+
+- **GIVEN** a LIST failing at its read deadline, its `* LIST () "/" Ghost` arriving later
+- **WHEN** a second LIST runs
+- **THEN** it fails with `ConnectionLost`, and the server reads nothing more

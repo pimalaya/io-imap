@@ -62,6 +62,8 @@
 //! println!("{:?}", output.unwrap().capability);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     boxed::Box,
     string::{String, ToString},
@@ -83,7 +85,6 @@ use io_free::{
     net::{Handle, NetError},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -92,27 +93,58 @@ use crate::{
 };
 
 /// Failure causes while reading the IMAP greeting.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapGreetingGetError {
     /// The server refused the connection with a BYE greeting.
-    #[error("IMAP greeting failed: BYE {0}")]
     Bye(String),
     /// The stream reached EOF before a complete greeting arrived.
-    #[error("IMAP greeting failed: reached unexpected EOF on stream")]
     Eof,
     /// The greeting line could not be decoded; carries its first octets.
-    #[error("IMAP greeting failed: decode error")]
     DecodingFailure(Secret<Box<[u8]>>),
     /// The greeting line grew past the response bound of the commands
     /// sent before authentication; carries its first octets.
-    #[error("IMAP greeting failed: parse error: message is too long")]
     MessageTooLong(Secret<Box<[u8]>>),
     /// The follow-up CAPABILITY round-trip failed.
-    #[error(transparent)]
-    Capability(#[from] ImapCapabilityGetError),
+    Capability(ImapCapabilityGetError),
     /// The host failed the read.
-    #[error("IMAP greeting failed: network request failed")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ImapGreetingGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bye(text) => write!(f, "IMAP greeting failed: BYE {text}"),
+            Self::Eof => f.write_str("IMAP greeting failed: reached unexpected EOF on stream"),
+            Self::DecodingFailure(_) => f.write_str("IMAP greeting failed: decode error"),
+            Self::MessageTooLong(_) => {
+                f.write_str("IMAP greeting failed: parse error: message is too long")
+            }
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("IMAP greeting failed"),
+        }
+    }
+}
+
+impl Error for ImapGreetingGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Capability(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapCapabilityGetError> for ImapGreetingGetError {
+    fn from(err: ImapCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<NetError> for ImapGreetingGetError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 /// Decoded greeting outcome.

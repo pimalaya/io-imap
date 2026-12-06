@@ -77,6 +77,8 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -88,7 +90,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -96,26 +97,50 @@ use crate::{
 };
 
 /// Failure causes during the IMAP THREAD flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageThreadError {
     /// The server rejected the THREAD command with a NO response.
-    #[error("IMAP THREAD failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the THREAD command with a BAD response.
-    #[error("IMAP THREAD failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with a BYE response.
-    #[error("IMAP THREAD failed: BYE {0}")]
     Bye(String),
     /// The server never answered with a tagged response.
-    #[error("IMAP THREAD failed: server did not return a tagged response")]
     MissingTagged,
     /// The server returned OK without any THREAD data.
-    #[error("IMAP THREAD failed: server did not return any data")]
     MissingData,
     /// The underlying exchange failed.
-    #[error("IMAP THREAD failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageThreadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP THREAD failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP THREAD failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP THREAD failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP THREAD failed: server did not return a tagged response")
+            }
+            Self::MissingData => f.write_str("IMAP THREAD failed: server did not return any data"),
+            Self::Send(_) => f.write_str("IMAP THREAD failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageThreadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageThreadError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageThreadError);

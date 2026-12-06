@@ -79,6 +79,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -95,7 +97,6 @@ use io_sasl::{
     xoauth2::{SaslXoauth2, SaslXoauth2Creds, SaslXoauth2Error},
 };
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -106,14 +107,12 @@ use crate::{
 };
 
 /// Failure causes during the SASL XOAUTH2 flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapAuthXoauth2Error {
     /// The server rejected authentication with a tagged NO.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected authentication with a tagged NO after
     /// returning an error payload in a challenge.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: NO {info} ({err})")]
     NoWithError {
         /// The tagged NO response text.
         info: String,
@@ -121,40 +120,81 @@ pub enum ImapAuthXoauth2Error {
         err: String,
     },
     /// The server rejected the AUTHENTICATE command with a tagged BAD.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the connection with an untagged BYE.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: BYE {0}")]
     Bye(String),
     /// The server never returned the final tagged response.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: server did not return a tagged response")]
     MissingTagged,
     /// The server never sent the expected continuation request.
-    #[error(
-        "IMAP AUTHENTICATE XOAUTH2 failed: server did not send the expected continuation request"
-    )]
     ExpectedContinuationRequest,
     /// The server returned OK before the mechanism could complete.
-    #[error(
-        "IMAP AUTHENTICATE XOAUTH2 failed: server returned OK before the mechanism could complete"
-    )]
     UnexpectedOk,
     /// The mechanism refused the exchange.
     ///
     /// A rejected token whose exchange the server ended with something
     /// other than a tagged NO lands here, carrying the JSON it sent,
     /// as does a challenge arriving out of order.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: {0}")]
-    Mechanism(#[from] SaslXoauth2Error),
+    Mechanism(SaslXoauth2Error),
     /// The underlying send coroutine failed.
-    #[error("IMAP AUTHENTICATE XOAUTH2 failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
     /// The follow-up CAPABILITY command failed.
-    #[error(transparent)]
-    Capability(#[from] ImapCapabilityGetError),
+    Capability(ImapCapabilityGetError),
     /// The follow-up ID command failed.
-    #[error(transparent)]
-    ServerId(#[from] ImapServerIdError),
+    ServerId(ImapServerIdError),
+}
+
+impl fmt::Display for ImapAuthXoauth2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: NO {status}"),
+            Self::NoWithError { info, err } => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: NO {info} ({err})"),
+            Self::Bad(status) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: BYE {text}"),
+            Self::MissingTagged => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server did not return a tagged response"),
+            Self::ExpectedContinuationRequest => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server did not send the expected continuation request"),
+            Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server returned OK before the mechanism could complete"),
+            Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed"),
+            Self::Send(_) => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed"),
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::ServerId(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for ImapAuthXoauth2Error {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Mechanism(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Capability(err) => err.source(),
+            Self::ServerId(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<SaslXoauth2Error> for ImapAuthXoauth2Error {
+    fn from(err: SaslXoauth2Error) -> Self {
+        Self::Mechanism(err)
+    }
+}
+
+impl From<ImapSendError> for ImapAuthXoauth2Error {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<ImapCapabilityGetError> for ImapAuthXoauth2Error {
+    fn from(err: ImapCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ImapServerIdError> for ImapAuthXoauth2Error {
+    fn from(err: ImapServerIdError) -> Self {
+        Self::ServerId(err)
+    }
 }
 
 imap_command_error!(ImapAuthXoauth2Error);

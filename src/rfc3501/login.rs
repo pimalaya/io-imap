@@ -65,6 +65,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -79,7 +81,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -90,33 +91,72 @@ use crate::{
 };
 
 /// Failure causes during the IMAP LOGIN flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapLoginError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP LOGIN failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP LOGIN failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP LOGIN failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP LOGIN failed: server did not return a tagged response")]
     MissingTagged,
     /// The user or password failed imap-types validation: a NUL, which
     /// no IMAP string carries. Nothing was written.
-    #[error("Invalid IMAP LOGIN credentials")]
-    InvalidCredentials(#[source] ValidationError),
+    InvalidCredentials(ValidationError),
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP LOGIN failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
     /// The post-login CAPABILITY round-trip failed.
-    #[error(transparent)]
-    Capability(#[from] ImapCapabilityGetError),
+    Capability(ImapCapabilityGetError),
     /// The post-login ID round-trip failed.
-    #[error(transparent)]
-    ServerId(#[from] ImapServerIdError),
+    ServerId(ImapServerIdError),
+}
+
+impl fmt::Display for ImapLoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP LOGIN failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP LOGIN failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP LOGIN failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP LOGIN failed: server did not return a tagged response")
+            }
+            Self::InvalidCredentials(_) => f.write_str("Invalid IMAP LOGIN credentials"),
+            Self::Send(_) => f.write_str("IMAP LOGIN failed"),
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::ServerId(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for ImapLoginError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidCredentials(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Capability(err) => err.source(),
+            Self::ServerId(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapLoginError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<ImapCapabilityGetError> for ImapLoginError {
+    fn from(err: ImapCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ImapServerIdError> for ImapLoginError {
+    fn from(err: ImapServerIdError) -> Self {
+        Self::ServerId(err)
+    }
 }
 
 imap_command_error!(ImapLoginError);

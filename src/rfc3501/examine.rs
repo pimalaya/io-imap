@@ -66,6 +66,8 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -74,7 +76,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -92,23 +93,47 @@ pub type ExamineData = ImapMailboxSelectData;
 pub type ExamineFetch = ImapMailboxSelectFetch;
 
 /// Failure causes during the IMAP EXAMINE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMailboxExamineError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP EXAMINE failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP EXAMINE failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP EXAMINE failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP EXAMINE failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP EXAMINE failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMailboxExamineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP EXAMINE failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP EXAMINE failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP EXAMINE failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP EXAMINE failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP EXAMINE failed"),
+        }
+    }
+}
+
+impl Error for ImapMailboxExamineError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMailboxExamineError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMailboxExamineError);

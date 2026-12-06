@@ -59,12 +59,13 @@
 //! output.unwrap();
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -73,23 +74,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP DELETE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMailboxDeleteError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP DELETE failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP DELETE failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP DELETE failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP DELETE failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP DELETE failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMailboxDeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP DELETE failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP DELETE failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP DELETE failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP DELETE failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP DELETE failed"),
+        }
+    }
+}
+
+impl Error for ImapMailboxDeleteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMailboxDeleteError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMailboxDeleteError);

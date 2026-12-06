@@ -139,7 +139,7 @@
 //! output.unwrap();
 //! ```
 
-use core::num::NonZeroU32;
+use core::{error::Error, fmt, num::NonZeroU32};
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
@@ -153,7 +153,6 @@ use imap_codec::imap_types::{
 };
 use io_free::{io::Io, net::Handle};
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -164,23 +163,47 @@ use crate::{
 };
 
 /// Failure causes during the IMAP STORE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageStoreError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP STORE failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP STORE failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP STORE failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP STORE failed: server did not return a tagged response")]
     MissingTagged,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP STORE failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapMessageStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP STORE failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP STORE failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP STORE failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP STORE failed: server did not return a tagged response")
+            }
+            Self::Send(_) => f.write_str("IMAP STORE failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageStoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapMessageStoreError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapMessageStoreError);

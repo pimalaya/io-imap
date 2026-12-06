@@ -11,7 +11,7 @@
 //! and the DONE ending its IDLE, chained in one `async` block.
 //!
 //! The watch owns no stop flag: the host ends it by interrupting the
-//! pending read. Contrast with `ImapClientStd::watch_mailbox`. A blocking
+//! pending read. Contrast with `ImapClientStd::mailbox_watch`. A blocking
 //! read cannot be cancelled, so the std client runs the pump on a thread
 //! whose reads wake up every `shutdown_poll` to look at the shutdown
 //! flag: shutdown is noticed up to that late, and the events come back

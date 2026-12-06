@@ -7,7 +7,7 @@
 //! one, so the bytes past a completion stay unread for the next exchange
 //! on the stream.
 
-use core::{fmt, mem, num::NonZeroU32};
+use core::{error::Error, fmt, mem, num::NonZeroU32};
 
 use alloc::{
     boxed::Box,
@@ -37,7 +37,6 @@ use io_free::{
     net::{Handle, NetError},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::coroutine::{ImapIo, ImapTagNext};
 
@@ -49,28 +48,56 @@ use crate::coroutine::{ImapIo, ImapTagNext};
 pub const IMAP_MAX_MESSAGE_LEN: usize = 100 * 1024 * 1024;
 
 /// Failure causes of a command exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapSendError {
     /// The stream reached EOF before the tagged response arrived.
-    #[error("Reached unexpected EOF on IMAP stream")]
     Eof,
     /// A response could not be decoded; carries its first octets.
-    #[error("Decode IMAP response error")]
     DecodingFailure(Secret<Box<[u8]>>),
     /// A response grew past [`ImapSendBudget::message`] octets before it
     /// ended; carries its first octets.
-    #[error("Parse IMAP response error: message is too long")]
     MessageTooLong(Secret<Box<[u8]>>),
     /// The untagged responses collected before the completion exceeded
     /// the given budget.
-    #[error("Read IMAP response error: over {} responses or {} octets", .0.responses, .0.octets)]
     ResponseTooLong(ImapSendBudget),
     /// The host failed a network request.
     ///
     /// The stream is then mid-exchange, an interruption included: close
     /// it.
-    #[error("IMAP network request failed")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ImapSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("Reached unexpected EOF on IMAP stream"),
+            Self::DecodingFailure(_) => f.write_str("Decode IMAP response error"),
+            Self::MessageTooLong(_) => {
+                f.write_str("Parse IMAP response error: message is too long")
+            }
+            Self::ResponseTooLong(budget) => write!(
+                f,
+                "Read IMAP response error: over {} responses or {} octets",
+                budget.responses, budget.octets
+            ),
+            Self::Net(_) => f.write_str("IMAP command failed"),
+        }
+    }
+}
+
+impl Error for ImapSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for ImapSendError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 impl ImapSendError {
@@ -1133,7 +1160,13 @@ impl ImapSendOutput {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use core::error::Error;
+
+    use alloc::{
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
     use imap_codec::imap_types::{
         core::Literal, extensions::binary::LiteralOrLiteral8, mailbox::Mailbox,
@@ -1146,6 +1179,7 @@ mod tests {
             Imap,
             script::{HANDLE, Step::*, run, script},
         },
+        rfc3501::select::ImapMailboxSelectError,
         send::*,
     };
 
@@ -1167,6 +1201,29 @@ mod tests {
             date: None,
             message: LiteralOrLiteral8::Literal(literal),
         }
+    }
+
+    /// Each message of a failure chain says its own level once: the
+    /// wrapped error is reached through `source()` only.
+    #[test]
+    fn a_failure_chain_says_each_level_once() {
+        let err = ImapMailboxSelectError::from(ImapSendError::Net(NetError::TimedOut));
+        let mut chain: Vec<String> = Vec::new();
+        let mut level: Option<&dyn Error> = Some(&err);
+
+        while let Some(err) = level {
+            chain.push(err.to_string());
+            level = err.source();
+        }
+
+        assert_eq!(
+            chain,
+            [
+                "IMAP SELECT failed",
+                "IMAP command failed",
+                "Network request timed out",
+            ]
+        );
     }
 
     #[test]

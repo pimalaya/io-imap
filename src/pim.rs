@@ -16,7 +16,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::fmt;
+use core::{error::Error, fmt};
 
 use imap_codec::imap_types::{IntoStatic, flag::Flag, mailbox::Mailbox};
 use io_free::{
@@ -40,7 +40,6 @@ use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 use log::debug;
 #[cfg(all(feature = "scram", feature = "std"))]
 use rand::{RngExt, distr::Alphanumeric, rng};
-use thiserror::Error;
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error;
@@ -395,15 +394,24 @@ fn imap_pim_auth_refused(err: &ImapSessionOpenError) -> bool {
 }
 
 /// A mailbox name or a flag IMAP cannot carry.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapPimInputError {
     /// The mailbox name, with why IMAP refuses it.
-    #[error("Invalid IMAP mailbox `{0}`: {1}")]
     Mailbox(String, String),
     /// The flag, with why IMAP refuses it.
-    #[error("Invalid IMAP flag `{0}`: {1}")]
     Flag(String, String),
 }
+
+impl fmt::Display for ImapPimInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mailbox(name, reason) => write!(f, "Invalid IMAP mailbox `{name}`: {reason}"),
+            Self::Flag(flag, reason) => write!(f, "Invalid IMAP flag `{flag}`: {reason}"),
+        }
+    }
+}
+
+impl Error for ImapPimInputError {}
 
 impl<S, V> fmt::Debug for ImapPimBackend<S, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

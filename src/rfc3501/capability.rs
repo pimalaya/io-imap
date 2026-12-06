@@ -57,6 +57,8 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::{
@@ -67,7 +69,6 @@ use imap_codec::imap_types::{
 use io_free::{io::Io, net::Handle};
 use io_sasl::mechanism::SaslMechanism;
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     coroutine::ImapIo,
@@ -78,27 +79,53 @@ use crate::{
 };
 
 /// Failure causes during the IMAP CAPABILITY flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapCapabilityGetError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP CAPABILITY failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP CAPABILITY failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP CAPABILITY failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP CAPABILITY failed: server did not return a tagged response")]
     MissingTagged,
     /// The response carried no capability list, neither as untagged
     /// data nor as a response code.
-    #[error("IMAP CAPABILITY failed: server did not advertise any capability")]
     MissingCapability,
     /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP CAPABILITY failed: {0}")]
-    Send(#[from] ImapSendError),
+    Send(ImapSendError),
+}
+
+impl fmt::Display for ImapCapabilityGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP CAPABILITY failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP CAPABILITY failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP CAPABILITY failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP CAPABILITY failed: server did not return a tagged response")
+            }
+            Self::MissingCapability => {
+                f.write_str("IMAP CAPABILITY failed: server did not advertise any capability")
+            }
+            Self::Send(_) => f.write_str("IMAP CAPABILITY failed"),
+        }
+    }
+}
+
+impl Error for ImapCapabilityGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapSendError> for ImapCapabilityGetError {
+    fn from(err: ImapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 imap_command_error!(ImapCapabilityGetError);
