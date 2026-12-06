@@ -385,18 +385,3 @@ Every error SHALL be written by hand, with its own `Display` and `Error`. A `Dis
 
 - **WHEN** a SELECT fails on a read timeout
 - **THEN** the chain reads `IMAP SELECT failed`, `IMAP command failed`, `Network request timed out`
-
-### Requirement: Cleartext credentials
-
-The session SHALL refuse with `CleartextAuth`, before any write, a mechanism disclosing a reusable credential (the LOGIN command, PLAIN, LOGIN, OAUTHBEARER and XOAUTH2) over a plain TCP transport that STARTTLS did not upgrade, unless `allow_cleartext_auth` is set. Implicit TLS and a local socket count as protected.
-
-#### Scenario: PLAIN over imap://
-
-- **GIVEN** a plain TCP transport without STARTTLS and default options
-- **WHEN** the session opens with PLAIN credentials
-- **THEN** it fails with `CleartextAuth(Plain)` and writes nothing past the greeting
-
-#### Scenario: ANONYMOUS over imap://
-
-- **WHEN** the session opens with ANONYMOUS credentials over the same transport
-- **THEN** it authenticates

@@ -11,3 +11,4 @@ change: pre-merge-review
 - [x] CONTRIBUTING.md feature matrix; message-fetch.md and message-sort.md name `imap_message_fetch_first` and `imap_message_sort`; the "master" test docs reworded
 - [x] CHANGELOG `[Unreleased]` folded
 - [ ] MSRV 1.92: refused by the permission layer, left to the controller
+- [x] Cleartext refusal withdrawn by the owner the same day (2026-12-06): a user who writes `imap://` without STARTTLS chose cleartext, so the session does what the configuration says, as on master; the variant, the option, the check and their three tests are gone (cairn/log/2026-12-06-cleartext-refusal-withdrawn.md)

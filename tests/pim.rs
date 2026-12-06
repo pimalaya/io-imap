@@ -190,7 +190,7 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
 }
 
 /// How to reach `addr` with PLAIN, the password printed by `pass` and
-/// kept in `memo`, over the loopback cleartext the session must allow.
+/// kept in `memo`.
 fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecret> {
     let passwd = AppSecret::Command(PimSecretMemoCommand {
         memo: memo.clone(),
@@ -204,7 +204,7 @@ fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecre
             host: addr.ip().to_string(),
             port: addr.port(),
         },
-        session: cleartext(),
+        session: ImapSessionOpenOptions::default(),
         sasl: Some(ImapPimSasl::Plain {
             authzid: None,
             authcid: String::from("alice"),
@@ -452,14 +452,6 @@ fn a_sent_copy_is_filed_through_pim_mail_send() {
     assert!(received[0][1].ends_with(&append), "{}", received[0][1]);
 }
 
-/// The session options of the loopback server, which speaks in the clear.
-fn cleartext() -> ImapSessionOpenOptions {
-    ImapSessionOpenOptions {
-        allow_cleartext_auth: true,
-        ..Default::default()
-    }
-}
-
 /// Opens an authenticated session on `host`, as the application does for
 /// its own commands, and returns its handle.
 fn open(host: &mut Host, addr: SocketAddr) -> Handle {
@@ -472,7 +464,7 @@ fn open(host: &mut Host, addr: SocketAddr) -> Handle {
         authcid: String::from("alice"),
         passwd: String::from(PASSWORD).into(),
     });
-    let open = imap_session_open(Io::<App>::new(), &transport, Some(sasl), cleartext());
+    let open = imap_session_open(Io::<App>::new(), &transport, Some(sasl), Default::default());
     let (handle, _) = host.run(open).unwrap();
     handle
 }

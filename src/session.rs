@@ -138,14 +138,6 @@ pub enum ImapSessionOpenError {
     /// ones left out are named rather than silently skipped, so a
     /// caller learns which of its credentials this crate cannot use.
     UnsupportedMechanism(SaslMechanism),
-    /// Credentials that a passive observer could reuse were about to
-    /// travel over a cleartext connection.
-    ///
-    /// The LOGIN command and the PLAIN and LOGIN mechanisms send the
-    /// password, OAUTHBEARER and XOAUTH2 send a bearer token, so the
-    /// session refuses them before any write unless the transport is
-    /// encrypted; see [`ImapSessionOpenOptions::allow_cleartext_auth`].
-    CleartextAuth(SaslMechanism),
     /// The URL carries no host to connect to; holds its scheme.
     #[cfg(feature = "url")]
     UrlMissingHost(String),
@@ -193,11 +185,6 @@ impl fmt::Display for ImapSessionOpenError {
             Self::UnsupportedMechanism(mechanism) => write!(
                 f,
                 "{} SASL mechanism is not supported by this crate",
-                mechanism.as_str()
-            ),
-            Self::CleartextAuth(mechanism) => write!(
-                f,
-                "{} SASL mechanism refuses to travel over a cleartext connection",
                 mechanism.as_str()
             ),
             #[cfg(feature = "url")]
@@ -359,17 +346,6 @@ pub enum ImapSessionTransport {
     Unix(String),
 }
 
-impl ImapSessionTransport {
-    /// Whether the transport protects what travels over it before any
-    /// upgrade.
-    ///
-    /// A local socket counts: it does not cross a network, and the
-    /// proxy behind it is what the caller pointed at.
-    fn is_protected(&self) -> bool {
-        !matches!(self, Self::Tcp { .. })
-    }
-}
-
 #[cfg(feature = "url")]
 impl ImapSessionTransport {
     /// Reads the transport out of an IMAP URL.
@@ -420,8 +396,7 @@ fn url_location(url: &Url) -> String {
 /// Provider-quirk and policy options for [`imap_session_open`].
 ///
 /// The default upgrades nothing, sends no `ID`, offers no ALPN protocol,
-/// follows the server's advertised capabilities and refuses to send a
-/// reusable credential in the clear.
+/// and follows the server's advertised capabilities.
 #[derive(Clone, Debug, Default)]
 pub struct ImapSessionOpenOptions {
     /// Whether to upgrade the connection with `STARTTLS` after the
@@ -443,14 +418,6 @@ pub struct ImapSessionOpenOptions {
     /// (126.com, 163.com) advertises it falsely, and no capability
     /// inspection can predict that.
     pub sasl_ir: Option<bool>,
-    /// Whether a mechanism disclosing a reusable credential may run
-    /// over a cleartext connection.
-    ///
-    /// The LOGIN command, PLAIN, LOGIN, OAUTHBEARER and XOAUTH2 hand a
-    /// passive observer something it can replay, so the session refuses
-    /// them by default. SCRAM discloses no password and is unaffected,
-    /// and so is ANONYMOUS, which sends no credential at all.
-    pub allow_cleartext_auth: bool,
     /// The bounds on the iteration count a SCRAM server may announce.
     ///
     /// Defaults to those of io-sasl, 4096 to five million.
@@ -542,7 +509,6 @@ pub async fn imap_session_start<V: ImapSessionIo>(
     opts: ImapSessionOpenOptions,
 ) -> Result<ImapSessionOpenData, ImapSessionOpenError> {
     let starttls = starttls_host(transport, &opts)?;
-    let protected = starttls.is_some() || transport.is_protected();
 
     let mut data = match starttls {
         Some(host) => {
@@ -578,29 +544,10 @@ pub async fn imap_session_start<V: ImapSessionIo>(
     }
 
     if let Some(sasl) = sasl {
-        let sasl = sasl.into();
-        let mechanism = sasl.mechanism();
-
-        if !protected && !opts.allow_cleartext_auth && discloses_credential(mechanism) {
-            return Err(ImapSessionOpenError::CleartextAuth(mechanism));
-        }
-
-        data.capability = auth(io, handle, sasl, &data.capability, opts).await?;
+        data.capability = auth(io, handle, sasl.into(), &data.capability, opts).await?;
     }
 
     Ok(data)
-}
-
-/// Whether `mechanism` hands a passive observer a credential it can
-/// replay: a password or a bearer token.
-fn discloses_credential(mechanism: SaslMechanism) -> bool {
-    matches!(
-        mechanism,
-        SaslMechanism::Plain
-            | SaslMechanism::Login
-            | SaslMechanism::OAuthBearer
-            | SaslMechanism::XOAuth2
-    )
 }
 
 /// The host name to upgrade the connection with STARTTLS, when asked.
@@ -684,14 +631,10 @@ pub fn default_port(scheme: &str) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec, vec::Vec};
+    use alloc::{string::ToString, vec};
 
     use io_free::io::Io;
-    use io_sasl::{
-        rfc4505::anonymous::SaslAnonymousCreds, rfc4616::plain::SaslPlainCreds,
-        rfc7628::oauthbearer::SaslOauthbearerCreds, xoauth2::SaslXoauth2Creds,
-    };
-    use secrecy::SecretString;
+    use io_sasl::rfc4616::plain::SaslPlainCreds;
 
     use crate::{
         coroutine::{
@@ -887,11 +830,7 @@ mod tests {
             Write(b"A2 CAPABILITY\r\n"),
             Read(b"* CAPABILITY IMAP4REV1 IDLE\r\nA2 OK done\r\n"),
         ];
-        let opts = ImapSessionOpenOptions {
-            allow_cleartext_auth: true,
-            ..Default::default()
-        };
-        let (_, data) = open(tcp(), Some(sasl.into()), opts, &steps).unwrap();
+        let (_, data) = open(tcp(), Some(sasl.into()), Default::default(), &steps).unwrap();
 
         assert_eq!(2, data.capability.len());
     }
@@ -907,7 +846,6 @@ mod tests {
         };
         let opts = ImapSessionOpenOptions {
             sasl_ir: Some(true),
-            allow_cleartext_auth: true,
             ..Default::default()
         };
         let steps = [
@@ -922,119 +860,6 @@ mod tests {
             panic!("expected ImapAuthPlainError::No, got {err:?}");
         };
         assert_eq!(status.text, "account disabled");
-    }
-
-    const GREETING_SASL_IR: &[u8] = b"* OK [CAPABILITY IMAP4REV1 SASL-IR] ready\r\n";
-
-    const AUTH_PLAIN: &[u8] = b"A1 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n";
-
-    fn plain() -> Sasl {
-        SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: "secret".to_string().into(),
-        }
-        .into()
-    }
-
-    #[test]
-    fn plain_over_cleartext_is_refused_and_allowed_on_demand() {
-        let steps = [Connect(tcp_endpoint()), Read(GREETING_SASL_IR)];
-        let err = open(tcp(), Some(plain()), Default::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapSessionOpenError::CleartextAuth(SaslMechanism::Plain)
-        ));
-
-        let opts = ImapSessionOpenOptions {
-            allow_cleartext_auth: true,
-            ..Default::default()
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(GREETING_SASL_IR),
-            Write(AUTH_PLAIN),
-            Read(b"A1 OK [CAPABILITY IMAP4REV1] done\r\n"),
-        ];
-        open(tcp(), Some(plain()), opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn every_mechanism_disclosing_a_credential_is_refused_over_cleartext() {
-        let replayable: Vec<Sasl> = vec![
-            plain(),
-            SaslLoginCreds {
-                username: "alice".to_string(),
-                password: SecretString::from("secret"),
-            }
-            .into(),
-            SaslOauthbearerCreds {
-                username: "alice".to_string(),
-                host: "localhost".to_string(),
-                port: 143,
-                token: SecretString::from("vF9dft4qmT"),
-            }
-            .into(),
-            SaslXoauth2Creds {
-                username: "alice".to_string(),
-                token: SecretString::from("vF9dft4qmT"),
-            }
-            .into(),
-        ];
-
-        for sasl in replayable {
-            let mechanism = sasl.mechanism();
-            let steps = [Connect(tcp_endpoint()), Read(GREETING_SASL_IR)];
-            let err = open(tcp(), Some(sasl), Default::default(), &steps).unwrap_err();
-
-            assert!(
-                matches!(err, ImapSessionOpenError::CleartextAuth(refused) if refused == mechanism),
-                "expected CleartextAuth for {mechanism:?}, got {err:?}"
-            );
-        }
-
-        let anonymous: Sasl = SaslAnonymousCreds { message: None }.into();
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(GREETING_SASL_IR),
-            Write(b"A1 AUTHENTICATE ANONYMOUS =\r\n"),
-            Read(b"A1 OK [CAPABILITY IMAP4REV1] done\r\n"),
-        ];
-
-        open(tcp(), Some(anonymous), Default::default(), &steps)
-            .expect("ANONYMOUS discloses nothing, so the session authenticates");
-    }
-
-    #[test]
-    fn a_protected_transport_carries_plain_without_asking() {
-        let transport = ImapSessionTransport::Unix("/run/imap.sock".to_string());
-        let steps = [
-            Connect(NetEndpoint::Unix("/run/imap.sock".to_string())),
-            Read(GREETING_SASL_IR),
-            Write(AUTH_PLAIN),
-            Read(b"A1 OK [CAPABILITY IMAP4REV1 IDLE] done\r\n"),
-        ];
-        let (_, data) = open(transport, Some(plain()), Default::default(), &steps).unwrap();
-
-        assert_eq!(2, data.capability.len());
-
-        let opts = ImapSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK server ready\r\n"),
-            Write(b"A1 STARTTLS\r\n"),
-            Read(b"A1 OK begin TLS negotiation\r\n"),
-            TlsUpgrade("localhost", &[]),
-            Write(b"A2 CAPABILITY\r\n"),
-            Read(b"* CAPABILITY IMAP4REV1 SASL-IR\r\nA2 OK done\r\n"),
-            Write(b"A3 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
-            Read(b"A3 OK [CAPABILITY IMAP4REV1] done\r\n"),
-        ];
-        open(tcp(), Some(plain()), opts, &steps).unwrap();
     }
 
     #[test]

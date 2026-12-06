@@ -32,9 +32,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
-- **BREAKING**: Added the refusal to send a replayable credential over a cleartext connection.
-
-  The LOGIN command and the PLAIN, LOGIN, OAUTHBEARER and XOAUTH2 mechanisms hand a passive observer something it can reuse, so `imap_session_start` fails with `ImapSessionOpenError::CleartextAuth` before any write on a plain TCP transport that STARTTLS did not upgrade. `ImapSessionOpenOptions::allow_cleartext_auth` opts out for a link the caller trusts; implicit TLS, a local socket, SCRAM and ANONYMOUS are unaffected. A configuration authenticating over `imap://` without STARTTLS now fails until it sets the option.
 - **BREAKING**: Added `ImapClientError::ConnectionLost`, and the refusal of every command after a lost connection.
 
   A command failing after its write can leave the rest of its response on the stream, and its late untagged data then landed in the next command's result. Once a command failed with an error whose `is_connection_lost` is true, `ImapClientStd` refuses every command, streamed ones and the watch included, unwritten; the `ImapClient` and `ImapClientAsync` docs ask the same of every implementation of `run`. A match on the error adds the variant.

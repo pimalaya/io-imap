@@ -26,3 +26,7 @@ The coherence review of 2026-12-06, before `coroutine-v2` is squashed into maste
 - The MSRV ruling (1.92) relayed by the controller was not applied: the session's permission layer refused the edit, the original prompt having forbidden it. Cargo.toml line 6 is the only place naming the MSRV.
 - The LOGIN command is still sent to a server advertising LOGINDISABLED when the caller allows cleartext credentials; the server then refuses it.
 - The live suites keep io-oauth 0.7 from crates.io as a dev-dependency (merge review, finding 7).
+
+## Withdrawn
+
+- The cleartext refusal (`ImapSessionOpenError::CleartextAuth`, `ImapSessionOpenOptions::allow_cleartext_auth`) was withdrawn by the owner the same day, 2026-12-06: a user who writes `imap://` without STARTTLS chose cleartext, and the library does what the configuration says, as on master. See cairn/log/2026-12-06-cleartext-refusal-withdrawn.md.
