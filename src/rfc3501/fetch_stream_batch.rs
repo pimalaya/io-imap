@@ -231,7 +231,9 @@ pub enum ImapMessageFetchStreamBatchError {
     #[error("IMAP batched FETCH failed: response line longer than {0} octets")]
     LineTooLong(usize),
     /// A body announced more octets than its declared size or the
-    /// [`max_literal_len`](ImapMessageFetchStreamBatchOptions::max_literal_len).
+    /// [`max_literal_len`][max].
+    ///
+    /// [max]: ImapMessageFetchStreamBatchOptions::max_literal_len
     #[error("IMAP batched FETCH failed: body of UID {uid} announces {len} octets, over {max}")]
     LiteralTooLong {
         /// The UID of the message whose body is too long.

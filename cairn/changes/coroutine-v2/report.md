@@ -1,6 +1,7 @@
 ---
-cairn: note
-change: coroutine-v2
+cairn: change
+id: coroutine-v2
+part: report
 ---
 
 # Report, 2026-12-05

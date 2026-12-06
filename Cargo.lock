@@ -638,7 +638,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#f814e730aacb8fab4d93e493f45e4feb49d1dd08"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#d0ef73b72590e3ee1ba269677fecbddad3bb573a"
 
 [[package]]
 name = "io-http"
@@ -711,7 +711,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#8218bdd6880a3acacee604975dcfd6b5e3ee2e36"
+source = "git+https://github.com/pimalaya/io-pim#35a871ed9d56a3f735aef77948ed13cb73fc5075"
 dependencies = [
  "io-free",
  "log",
@@ -1045,7 +1045,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#d23f936a1a469e7cfaadaa541ccc3b2ebf9abcbe"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0d79cfe96d2f6c1ddc678a998d592d070c023ae1"
 dependencies = [
  "anyhow",
  "io-free",

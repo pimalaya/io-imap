@@ -1,6 +1,7 @@
 ---
-cairn: note
-change: coroutine-v2
+cairn: change
+id: coroutine-v2
+part: handoff
 ---
 
 # Handoff for a new session, 2026-12-05

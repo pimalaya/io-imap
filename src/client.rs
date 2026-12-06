@@ -2238,6 +2238,95 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A server accepting the connection and never answering the
+    /// ClientHello fails an implicit TLS connect once the read deadline
+    /// passed, the handshake bounded as the reads are.
+    #[test]
+    fn a_silent_tls_peer_fails_the_connect_at_the_read_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let _server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        thread::spawn(move || {
+            let url = Url::parse(&format!("imaps://127.0.0.1:{port}")).unwrap();
+            let opts = ImapClientStdConnectOptions {
+                proxy: Proxy::None,
+                read_timeout: Some(Duration::from_millis(200)),
+                ..Default::default()
+            };
+            let _ = tx.send(ImapClientStd::connect(&url, opts).map(|_| ()));
+        });
+
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        let res = res.expect("connect still blocked 2 s after a 200 ms deadline");
+        let err = res.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ImapClientError::SessionOpen(ImapSessionOpenError::Net(NetError::TimedOut))
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A server that stops reading fails a large APPEND once the read
+    /// deadline passed, the write bounded as the reads are, and loses the
+    /// connection.
+    #[test]
+    fn a_peer_not_reading_fails_a_write_at_the_read_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let _server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            stream.write_all(b"+ go\r\n").unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
+
+        let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
+        let opts = ImapClientStdConnectOptions {
+            proxy: Proxy::None,
+            read_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        thread::spawn(move || {
+            let mailbox = Mailbox::try_from("INBOX").unwrap();
+            let message = alloc::vec![b'x'; 64 << 20];
+            let opts = ImapMessageAppendOptions::default();
+            let _ = tx.send(client.append(mailbox, &message, opts).map(|_| ()));
+        });
+
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        let res = res.expect("APPEND still writing 2 s after a 200 ms deadline");
+        let err = res.unwrap_err();
+
+        assert!(err.is_connection_lost(), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                ImapClientError::MessageAppend(ImapMessageAppendError::Send(ImapSendError::Net(
+                    NetError::TimedOut
+                )))
+            ),
+            "{err:?}"
+        );
+    }
+
     /// An error leaving the stream inside a response, or a literal half
     /// sent, loses the connection: the next command would read the rest.
     #[test]

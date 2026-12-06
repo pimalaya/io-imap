@@ -61,6 +61,14 @@ pub struct ImapClientStdConnectOptions {
     /// Defaults to [`IMAP_READ_TIMEOUT`]: a server gone silent, or a
     /// connection a middle-box dropped, fails the command as lost rather
     /// than blocking it. An IDLE waits on its own deadline.
+    ///
+    /// It bounds the connect too, through a proxy or not, the TLS
+    /// handshake of the connect or of STARTTLS, and each write to a server
+    /// not reading, as the connect and write timeouts of pimalaya-stream's
+    /// [`NetHost`]. Each socket operation has the whole timeout (the TCP
+    /// connect to each resolved address, each handshake read or write),
+    /// not the connect as a whole. The name resolution and the connect of
+    /// a Unix-domain socket wait for ever.
     pub read_timeout: Option<Duration>,
 }
 
@@ -115,7 +123,10 @@ impl ImapClientStd {
 
         let transport = ImapSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
-        let mut client = Self::with_host(NetHost::new(tls, proxy), HANDLE);
+        let mut host = NetHost::new(tls, proxy);
+        host.set_connect_timeout(read_timeout);
+        host.set_write_timeout(read_timeout);
+        let mut client = Self::with_host(host, HANDLE);
         client.read_timeout = read_timeout;
         let open = imap_session_open(IO, &transport, sasl, session);
         let (handle, data) = client.run(open)?;
