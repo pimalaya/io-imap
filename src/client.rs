@@ -844,9 +844,14 @@ macro_rules! imap_client_commands {
         /// there would exclude a client built on a thread-affine handle.
         ///
         /// An implementation of [`run`] refuses every command once one lost
-        /// the connection, as [`ImapClient`] says.
+        /// the connection, as [`ImapClient`] says. A [`run`] future dropped
+        /// before it completes (a timeout, a `select`) leaves a reply of
+        /// its command on the stream, so an implementation must not run the
+        /// next command on it: it opens a new stream, or refuses with
+        /// io-free's [`RunGuard`], returned as a lost connection.
         ///
         /// [`run`]: Self::run
+        /// [`RunGuard`]: io_free::run::RunGuard
         pub trait ImapClientAsync: Send {
             /// Runs a coroutine to completion, answering its tag, read and
             /// write requests against the transport.

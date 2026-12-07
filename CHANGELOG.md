@@ -41,6 +41,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **BREAKING**: Added `ImapClientError::AlpnConflict` and `ImapClientError::ProfileUnsupported(NetProfile)`: `ImapClientStd::connect` fails before opening any socket when the ALPN protocols of the TLS options and of the session options differ, or when the session options name a network profile other than 0, its host holding the TLS and proxy of its options as profile 0 only. A match on the error adds the variants.
 - Added `rfc3501::authenticate::imap_authenticate`, `ImapAuthenticateOptions` and `ImapAuthenticateError`: one coroutine running the AUTHENTICATE exchange of the mechanism the io-sasl credentials name, `UnsupportedMechanism` naming one this crate does not frame before anything is written.
 - Added the `pim` feature: `pim::ImapPimBackend`, an io-pim backend serving `mail.message.add` with APPEND, its id the UID of APPENDUID, its session kept between additions and checked with NOOP, ended with LOGOUT, its handle closed when a session fails to start and its secret forgotten when the server refuses it. `ImapPimBackend::with_session` adds on a session the application opened and lent: no `NOOP` on it, left open when the backend closes, dropped without being closed when it fails.
+- **BREAKING**: Added io-free's `RandomBytes` to what `pim::ImapPimVocab` asks, whatever the features: the vocabulary of an application running `ImapPimBackend` holds it, and its host answers it.
+
+  `ImapPimSasl::ScramSha256` asks its client nonce of the host, 18 random bytes written in base64, and needs the `scram` feature only. A host without a source of random bytes fails the addition before any connection.
 - Added `rfc3501::raw::imap_raw_tags`, the tags of a raw batch, failing as `imap_raw` does before writing: the check `ImapRaw::new` made without I/O.
 - Added `client::IO` and `client::HANDLE`, the vocabulary token and the stream handle every client command runs with.
 

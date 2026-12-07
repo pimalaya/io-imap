@@ -1,8 +1,8 @@
 //! The io-pim backend against a local server on the loopback, as an
 //! application runs it: its own vocabulary, secret sources and enum of
 //! backends, and a host answering the network with pimalaya-stream's
-//! `NetHost`, the tags with a generator and the program runs from a
-//! script.
+//! `NetHost`, the tags with a generator, the program runs and the random
+//! bytes from a script.
 
 #![cfg(all(feature = "pim", feature = "std"))]
 
@@ -16,12 +16,15 @@ use std::{
     thread,
 };
 
+#[cfg(feature = "scram")]
+use base64_codec::codec::Base64Codec;
 use io_free::{
     buffer::ReadBuffers,
     io::Io,
     net::{Handle, NetYield},
     process::{ProcessExec, ProcessOutput},
     pump::{Pump, PumpState},
+    random::{RandomBytes, RandomError},
     vocab,
 };
 use io_imap::{
@@ -49,12 +52,15 @@ use io_pim::{
 };
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+#[cfg(feature = "scram")]
+use secrecy::SecretString;
 
 vocab! {
     App, AppYield, AppOutput {
         Net(group io_free::net_group),
         Tag(ImapTagNext),
         Exec(ProcessExec),
+        Random(RandomBytes),
     }
 }
 
@@ -189,14 +195,17 @@ fn backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
     AppBackend::Imap(ImapPimBackend::new(config(addr, memo)))
 }
 
+/// The program printing the password.
+fn pass() -> Vec<String> {
+    vec!["pass".into(), "show".into(), "imap".into()]
+}
+
 /// How to reach `addr` with PLAIN, the password printed by `pass` and
 /// kept in `memo`.
 fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecret> {
     let passwd = AppSecret::Command(PimSecretMemoCommand {
         memo: memo.clone(),
-        command: PimSecretCommand {
-            argv: vec!["pass".into(), "show".into(), "imap".into()],
-        },
+        command: PimSecretCommand { argv: pass() },
     });
 
     ImapPimConfig {
@@ -213,6 +222,27 @@ fn config(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> ImapPimConfig<AppSecre
     }
 }
 
+/// An IMAP backend of `addr` authenticating with SCRAM-SHA-256, the
+/// password as [`config`] has it.
+#[cfg(feature = "scram")]
+fn scram_backend(addr: SocketAddr, memo: &Arc<PimSecretMemo>) -> AppBackend {
+    let config = config(addr, memo);
+    let Some(ImapPimSasl::Plain {
+        authcid, passwd, ..
+    }) = config.sasl
+    else {
+        unreachable!("the configuration authenticates with PLAIN");
+    };
+
+    AppBackend::Imap(ImapPimBackend::new(ImapPimConfig {
+        sasl: Some(ImapPimSasl::ScramSha256 {
+            username: authcid,
+            password: passwd,
+        }),
+        ..config
+    }))
+}
+
 fn body(n: usize) -> Vec<u8> {
     format!("Subject: {n}\r\n\r\nHello.\r\n").into_bytes()
 }
@@ -226,13 +256,16 @@ fn message(body: &[u8]) -> PimMailMessageAddParams<'_> {
 }
 
 /// The host of one backend instance: its sockets, the read buffers they
-/// fill, its tags, the program runs and the streams it closed.
+/// fill, its tags, the program runs, the streams it closed, what it
+/// answers a request of random bytes and how many each request asked.
 struct Host {
     net: NetHost,
     buffers: ReadBuffers,
     tags: TagGenerator,
     runs: usize,
     closed: usize,
+    random: Result<Vec<u8>, RandomError>,
+    randoms: Vec<usize>,
 }
 
 impl Host {
@@ -243,11 +276,14 @@ impl Host {
             tags: TagGenerator::new(),
             runs: 0,
             closed: 0,
+            random: Err(RandomError::Unavailable),
+            randoms: Vec::new(),
         }
     }
 
-    /// Runs `coroutine`, answering its network requests and its tags, and
-    /// printing the password for each program run.
+    /// Runs `coroutine`, answering its network requests and its tags,
+    /// printing the password for each program run, and answering each
+    /// request of random bytes with `random`.
     fn run<F: Future>(&mut self, coroutine: F) -> F::Output {
         let coroutine = pin!(coroutine);
         let mut pump = Pump::<App, _, _>::new(coroutine, &mut self.buffers);
@@ -269,6 +305,10 @@ impl Host {
                             stdout: format!("{PASSWORD}\n").into_bytes(),
                             stderr: Vec::new(),
                         }));
+                    }
+                    AppYield::Random(len) => {
+                        self.randoms.push(len);
+                        answer.reply(AppOutput::Random(self.random.clone()));
                     }
                 },
                 PumpState::Complete(output) => break output,
@@ -356,10 +396,7 @@ fn a_session_failing_to_start_closes_its_handle_and_forgets_the_password() {
         Err(PimError::Failed(_))
     ));
     assert_eq!(host.closed, 1);
-    assert!(
-        memo.get(&["pass".into(), "show".into(), "imap".into()])
-            .is_none()
-    );
+    assert!(memo.get(&pass()).is_none());
 
     assert!(host.add(&mut backend, 2).is_err());
     assert_eq!(host.runs, 2);
@@ -405,6 +442,81 @@ fn a_flag_imap_cannot_carry_is_refused_before_any_io() {
 
     assert!(matches!(refused, Err(PimError::Refused(_))));
     assert_eq!(host.runs, 0);
+}
+
+#[test]
+fn a_plain_addition_asks_no_random_bytes() {
+    let (addr, _) = serve(Script::default());
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = backend(addr, &memo);
+    let mut host = Host::new();
+
+    host.add(&mut backend, 1).unwrap();
+
+    assert!(host.randoms.is_empty());
+}
+
+/// The client nonce of a SCRAM exchange is the 18 bytes the host drew,
+/// in base64: the client-first-message the server reads carries it.
+#[cfg(feature = "scram")]
+#[test]
+fn a_scram_nonce_is_the_random_bytes_of_the_host() {
+    let script = Script {
+        refuse_auth: true,
+        ..Default::default()
+    };
+    let (addr, received) = serve(script);
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = scram_backend(addr, &memo);
+    let mut host = Host::new();
+    host.random = Ok((0..18).collect());
+
+    assert!(host.add(&mut backend, 1).is_err());
+    assert_eq!(host.randoms, [18]);
+
+    let received = received.lock().unwrap();
+    let mut words = received[0][0].split(' ').skip(1);
+    assert_eq!(words.next(), Some("AUTHENTICATE"));
+    assert_eq!(words.next(), Some("SCRAM-SHA-256"));
+
+    let mut client_first = Vec::new();
+    let initial_response = words.next().unwrap().as_bytes();
+    assert!(Base64Codec::default().decode_vec(initial_response, &mut client_first));
+    assert_eq!(
+        String::from_utf8(client_first).unwrap(),
+        "n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR"
+    );
+}
+
+/// A host without a source of random bytes fails the addition before
+/// the password is asked and before any connection, and no password the
+/// memo holds is forgotten.
+#[cfg(feature = "scram")]
+#[test]
+fn a_scram_addition_fails_on_a_host_without_random_bytes() {
+    let (addr, received) = serve(Script::default());
+    let memo = Arc::new(PimSecretMemo::default());
+    let mut backend = scram_backend(addr, &memo);
+    let mut host = Host::new();
+
+    let Err(PimError::Failed(err)) = host.add(&mut backend, 1) else {
+        panic!("expected a failed addition");
+    };
+    assert!(matches!(
+        err.downcast_ref::<RandomError>(),
+        Some(RandomError::Unavailable)
+    ));
+    assert_eq!(host.randoms, [18]);
+    assert_eq!(host.runs, 0);
+
+    memo.insert(pass(), SecretString::from(PASSWORD));
+    assert!(matches!(
+        host.add(&mut backend, 2),
+        Err(PimError::Failed(_))
+    ));
+    assert!(memo.get(&pass()).is_some());
+    assert_eq!(host.closed, 0);
+    assert!(received.lock().unwrap().is_empty());
 }
 
 /// A sender that submits nothing, standing for SMTP.

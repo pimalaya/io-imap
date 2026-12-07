@@ -9,8 +9,9 @@
 //! It runs [`imap_session_connect`], [`imap_session_start`],
 //! [`imap_message_append`], [`imap_noop`] and [`imap_logout`] over the
 //! application's vocabulary, which holds the network requests, the tag
-//! request and what the secret source asks. An APPEND needs no selected
-//! mailbox, so the backend never selects one.
+//! request, the random bytes of a SCRAM nonce and what the secret source
+//! asks. An APPEND needs no selected mailbox, so the backend never selects
+//! one.
 
 use alloc::{
     string::{String, ToString},
@@ -18,28 +19,29 @@ use alloc::{
 };
 use core::{error::Error, fmt};
 
+#[cfg(feature = "scram")]
+use base64_codec::codec::Base64Codec;
 use imap_codec::imap_types::{IntoStatic, flag::Flag, mailbox::Mailbox};
 use io_free::{
     io::Io,
     net::{Handle, NetClose},
+    random::RandomIo,
     vocab::{Vocab, Yields},
 };
 use io_pim::{
     error::PimError,
     mail::message_add::{PimMailMessageAddOutput, PimMailMessageAddParams},
     pim_impl,
-    secret::{PimSecret, PimSecretError},
+    secret::PimSecret,
 };
 use io_sasl::{
     login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
     rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
     xoauth2::SaslXoauth2Creds,
 };
-#[cfg(all(feature = "scram", feature = "std"))]
+#[cfg(feature = "scram")]
 use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 use log::debug;
-#[cfg(all(feature = "scram", feature = "std"))]
-use rand::{RngExt, distr::Alphanumeric, rng};
 
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error;
@@ -63,10 +65,10 @@ use crate::{
 };
 
 /// What the backend asks of the application's vocabulary: opening a
-/// session, and closing its stream.
-pub trait ImapPimVocab: ImapSessionIo + Yields<NetClose> {}
+/// session, closing its stream, and the random bytes of a SCRAM nonce.
+pub trait ImapPimVocab: ImapSessionIo + Yields<NetClose> + RandomIo {}
 
-impl<V: ImapSessionIo + Yields<NetClose>> ImapPimVocab for V {}
+impl<V: ImapSessionIo + Yields<NetClose> + RandomIo> ImapPimVocab for V {}
 
 /// An IMAP server as an io-pim backend, over the vocabulary `V`, its
 /// credentials resolved through the secret source `S`.
@@ -125,9 +127,9 @@ pub enum ImapPimSasl<S> {
         /// The bearer token.
         token: S,
     },
-    /// SCRAM-SHA-256, its client nonce drawn from the thread's random
-    /// source at each session, which needs the std feature.
-    #[cfg(all(feature = "scram", feature = "std"))]
+    /// SCRAM-SHA-256, its client nonce made of 18 random bytes asked of
+    /// the host at each session.
+    #[cfg(feature = "scram")]
     ScramSha256 {
         /// The username.
         username: String,
@@ -274,11 +276,7 @@ impl<S: PimSecret<V>, V: ImapPimVocab> ImapPimBackend<S, V> {
         let config = &self.config;
         let sasl = match (&config.transport, &config.sasl) {
             (ImapSessionTransport::Unix(_), _) | (_, None) => None,
-            (_, Some(sasl)) => Some(
-                imap_pim_sasl(io, &config.transport, sasl)
-                    .await
-                    .map_err(PimError::refused)?,
-            ),
+            (_, Some(sasl)) => Some(imap_pim_sasl(io, &config.transport, sasl).await?),
         };
 
         let handle = imap_session_connect(io, &config.transport, &config.session)
@@ -309,19 +307,22 @@ impl<S: PimSecret<V>, V: ImapPimVocab> ImapPimBackend<S, V> {
 }
 
 /// Resolves the credentials of `sasl`, the OAUTHBEARER header naming the
-/// host and port of `transport`.
-async fn imap_pim_sasl<S: PimSecret<V>, V>(
+/// host and port of `transport`, the SCRAM nonce asked of the host.
+///
+/// A secret that cannot be resolved is a refusal; random bytes the host
+/// cannot give are a failure, met before the password is asked.
+async fn imap_pim_sasl<S: PimSecret<V>, V: RandomIo>(
     io: Io<V>,
     transport: &ImapSessionTransport,
     sasl: &ImapPimSasl<S>,
-) -> Result<Sasl, PimSecretError> {
+) -> Result<Sasl, PimError> {
     Ok(match sasl {
         ImapPimSasl::Anonymous(message) => Sasl::Anonymous(SaslAnonymousCreds {
             message: message.clone(),
         }),
         ImapPimSasl::Login { username, password } => Sasl::Login(SaslLoginCreds {
             username: username.clone(),
-            password: password.get(io).await?,
+            password: password.get(io).await.map_err(PimError::refused)?,
         }),
         ImapPimSasl::Plain {
             authzid,
@@ -330,7 +331,7 @@ async fn imap_pim_sasl<S: PimSecret<V>, V>(
         } => Sasl::Plain(SaslPlainCreds {
             authzid: authzid.clone(),
             authcid: authcid.clone(),
-            passwd: passwd.get(io).await?,
+            passwd: passwd.get(io).await.map_err(PimError::refused)?,
         }),
         ImapPimSasl::Oauthbearer { username, token } => {
             let (host, port) = match transport {
@@ -343,20 +344,26 @@ async fn imap_pim_sasl<S: PimSecret<V>, V>(
                 username: username.clone(),
                 host,
                 port,
-                token: token.get(io).await?,
+                token: token.get(io).await.map_err(PimError::refused)?,
             })
         }
         ImapPimSasl::Xoauth2 { username, token } => Sasl::Xoauth2(SaslXoauth2Creds {
             username: username.clone(),
-            token: token.get(io).await?,
+            token: token.get(io).await.map_err(PimError::refused)?,
         }),
-        #[cfg(all(feature = "scram", feature = "std"))]
-        ImapPimSasl::ScramSha256 { username, password } => Sasl::ScramSha256(SaslScramCreds {
-            username: username.clone(),
-            password: password.get(io).await?,
-            nonce: rng().sample_iter(Alphanumeric).take(24).collect(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        }),
+        #[cfg(feature = "scram")]
+        ImapPimSasl::ScramSha256 { username, password } => {
+            let random = io.random_bytes(18).await.map_err(PimError::failed)?;
+            let mut nonce = Vec::with_capacity(24);
+            Base64Codec::default().encode_vec(&random, &mut nonce);
+
+            Sasl::ScramSha256(SaslScramCreds {
+                username: username.clone(),
+                password: password.get(io).await.map_err(PimError::refused)?,
+                nonce,
+                channel_binding: SaslGs2ChannelBinding::Unsupported,
+            })
+        }
     })
 }
 
@@ -369,7 +376,7 @@ fn imap_pim_sasl_forget<S: PimSecret<V>, V>(sasl: &ImapPimSasl<S>) {
         ImapPimSasl::Oauthbearer { token, .. } | ImapPimSasl::Xoauth2 { token, .. } => {
             token.forget()
         }
-        #[cfg(all(feature = "scram", feature = "std"))]
+        #[cfg(feature = "scram")]
         ImapPimSasl::ScramSha256 { password, .. } => password.forget(),
     }
 }

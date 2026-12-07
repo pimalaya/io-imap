@@ -109,3 +109,7 @@ Once a command failed with an error whose `is_connection_lost` is true, `ImapCli
 - **GIVEN** a LIST failing at its read deadline, its `* LIST () "/" Ghost` arriving later
 - **WHEN** a second LIST runs
 - **THEN** it fails with `ConnectionLost`, and the server reads nothing more
+
+### Requirement: The async client trait tells of a dropped run
+
+The docs of `ImapClientAsync` SHALL say that a `run` future dropped before it completes (a timeout, a `select`) leaves a reply of its command on the stream, and that an implementation SHALL NOT run the next command on that stream: it opens a new one, or refuses with io-free's `RunGuard`, returned as a lost connection.
