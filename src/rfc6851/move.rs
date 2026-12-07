@@ -70,10 +70,6 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox, sequence::SequenceSet};
 use io_free::{io::Io, net::Handle};
 use log::trace;
@@ -84,54 +80,8 @@ use crate::{
         copy::{ImapCopyUid, copyuid_from_code},
         mailbox::encode_inplace,
     },
-    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP MOVE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageMoveError {
-    /// The server rejected the MOVE command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the MOVE command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageMoveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP MOVE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP MOVE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP MOVE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP MOVE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP MOVE failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageMoveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageMoveError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageMoveError);
 
 /// Options for [`imap_message_move`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -152,7 +102,7 @@ pub async fn imap_message_move<V: ImapIo>(
     sequence_set: SequenceSet,
     mut mailbox: Mailbox<'_>,
     opts: ImapMessageMoveOptions,
-) -> Result<Option<ImapCopyUid>, ImapMessageMoveError> {
+) -> Result<Option<ImapCopyUid>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Move {
@@ -163,10 +113,9 @@ pub async fn imap_message_move<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
-    let completion = out.completed::<ImapMessageMoveError>()?;
+    let out = imap_send_ok(io, handle, body).await?;
 
-    let copyuid = copyuid_from_code(completion.code.clone()).or_else(|| {
+    let copyuid = copyuid_from_code(out.code().cloned()).or_else(|| {
         out.untagged
             .into_iter()
             .find_map(|status| copyuid_from_code(status.code))
@@ -187,13 +136,14 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc6851::r#move::*,
+        send::ImapCommandFailure,
     };
 
     fn mov(
         sequence_set: &str,
         uid: bool,
         steps: &[Step<'_>],
-    ) -> Result<Option<ImapCopyUid>, ImapMessageMoveError> {
+    ) -> Result<Option<ImapCopyUid>, ImapCommandError> {
         let sequence_set = sequence_set.try_into().expect("valid sequence set");
         let mailbox = "Archive".try_into().expect("valid mailbox");
         let opts = ImapMessageMoveOptions { uid };
@@ -279,8 +229,8 @@ mod tests {
         ];
         let err = mov("1", false, &steps).unwrap_err();
 
-        let ImapMessageMoveError::No(text) = err else {
-            panic!("expected ImapMessageMoveError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "destination mailbox does not exist");
     }
@@ -293,8 +243,8 @@ mod tests {
         ];
         let err = mov("1", false, &steps).unwrap_err();
 
-        let ImapMessageMoveError::Bye(text) = err else {
-            panic!("expected ImapMessageMoveError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

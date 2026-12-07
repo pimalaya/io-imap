@@ -79,7 +79,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -93,37 +93,23 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, ImapStatusError, imap_send_ok},
 };
 
 /// Failure causes during the IMAP THREAD flow.
 #[derive(Clone, Debug)]
 pub enum ImapMessageThreadError {
-    /// The server rejected the THREAD command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the THREAD command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The server returned OK without any THREAD data.
     MissingData,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
 }
 
 impl fmt::Display for ImapMessageThreadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP THREAD failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP THREAD failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP THREAD failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP THREAD failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::MissingData => f.write_str("IMAP THREAD failed: server did not return any data"),
-            Self::Send(_) => f.write_str("IMAP THREAD failed"),
         }
     }
 }
@@ -131,19 +117,35 @@ impl fmt::Display for ImapMessageThreadError {
 impl Error for ImapMessageThreadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::MissingData => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapMessageThreadError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapMessageThreadError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-imap_command_error!(ImapMessageThreadError);
+impl ImapMessageThreadError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingData => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingData => false,
+        }
+    }
+}
 
 /// Options for [`imap_message_thread`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -170,8 +172,7 @@ pub async fn imap_message_thread<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageThreadError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
 
     let threads = out.data.drain(..).fold(None, |threads, data| match data {
         Data::Thread(found) => Some(found),
@@ -192,6 +193,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc5256::thread::*,
+        send::ImapCommandFailure,
     };
 
     fn thread(steps: &[Step<'_>]) -> Result<Vec<Thread>, ImapMessageThreadError> {
@@ -223,8 +225,12 @@ mod tests {
         let reply = b"A1 NO no mailbox selected\r\n";
         let err = thread(&[Write(COMMAND), Read(reply)]).unwrap_err();
 
-        let ImapMessageThreadError::No(text) = err else {
-            panic!("expected ImapMessageThreadError::No, got {err:?}");
+        let ImapMessageThreadError::Command(ImapCommandError {
+            command: "THREAD",
+            failure: ImapCommandFailure::No(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -234,8 +240,12 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = thread(&[Write(COMMAND), Read(reply)]).unwrap_err();
 
-        let ImapMessageThreadError::Bye(text) = err else {
-            panic!("expected ImapMessageThreadError::Bye, got {err:?}");
+        let ImapMessageThreadError::Command(ImapCommandError {
+            command: "THREAD",
+            failure: ImapCommandFailure::Bye(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

@@ -117,6 +117,8 @@ pub use connect::ImapClientStdConnectOptions;
 /// Failure causes returned by the client surfaces.
 #[derive(Debug)]
 pub enum ImapClientError {
+    /// A command failed, one of those with no failure of their own.
+    Command(ImapCommandError),
     /// The greeting coroutine failed.
     Greeting(ImapGreetingGetError),
     /// The LOGIN coroutine failed.
@@ -129,46 +131,10 @@ pub enum ImapClientError {
     Logout(ImapLogoutError),
     /// The CAPABILITY coroutine failed.
     Capability(ImapCapabilityGetError),
-    /// The NOOP coroutine failed.
-    Noop(ImapNoopError),
     /// The raw-command coroutine failed.
     Raw(ImapRawError),
-    /// The ID coroutine failed.
-    ServerId(ImapServerIdError),
-    /// The ENABLE coroutine failed.
-    ExtensionEnable(ImapExtensionEnableError),
-    /// The LIST coroutine failed.
-    MailboxList(ImapMailboxListError),
-    /// The LSUB coroutine failed.
-    MailboxLsub(ImapMailboxLsubError),
-    /// The STATUS coroutine failed.
-    MailboxStatus(ImapMailboxStatusError),
-    /// The CREATE coroutine failed.
-    MailboxCreate(ImapMailboxCreateError),
-    /// The DELETE coroutine failed.
-    MailboxDelete(ImapMailboxDeleteError),
-    /// The RENAME coroutine failed.
-    MailboxRename(ImapMailboxRenameError),
-    /// The SUBSCRIBE coroutine failed.
-    MailboxSubscribe(ImapMailboxSubscribeError),
-    /// The UNSUBSCRIBE coroutine failed.
-    MailboxUnsubscribe(ImapMailboxUnsubscribeError),
-    /// The SELECT coroutine failed.
-    MailboxSelect(ImapMailboxSelectError),
-    /// The EXAMINE coroutine failed.
-    MailboxExamine(ImapMailboxExamineError),
     /// The mailbox watcher failed.
     MailboxWatch(ImapMailboxWatchError),
-    /// The CLOSE coroutine failed.
-    MailboxClose(ImapMailboxCloseError),
-    /// The UNSELECT coroutine failed.
-    MailboxUnselect(ImapMailboxUnselectError),
-    /// The CHECK coroutine failed.
-    MailboxCheck(ImapMailboxCheckError),
-    /// The EXPUNGE coroutine failed.
-    MailboxExpunge(ImapMailboxExpungeError),
-    /// The UID EXPUNGE coroutine failed.
-    MessageExpungeUid(ImapMessageExpungeUidError),
     /// The SORT coroutine failed.
     MessageSort(ImapMessageSortError),
     /// The FETCH coroutine failed.
@@ -177,16 +143,6 @@ pub enum ImapClientError {
     MessageFetchStream(ImapMessageFetchStreamError),
     /// The batched streaming FETCH coroutine failed.
     MessageFetchStreamBatch(ImapMessageFetchStreamBatchError),
-    /// The SEARCH coroutine failed.
-    MessageSearch(ImapMessageSearchError),
-    /// The STORE coroutine failed.
-    MessageStore(ImapMessageStoreError),
-    /// The COPY coroutine failed.
-    MessageCopy(ImapMessageCopyError),
-    /// The MOVE coroutine failed.
-    MessageMove(ImapMessageMoveError),
-    /// The buffered APPEND coroutine failed.
-    MessageAppend(ImapMessageAppendError),
     /// The streaming APPEND coroutine failed.
     MessageAppendStream(ImapMessageAppendStreamError),
     /// The THREAD coroutine failed.
@@ -236,41 +192,19 @@ pub enum ImapClientError {
 impl fmt::Display for ImapClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::Greeting(err) => fmt::Display::fmt(err, f),
             Self::Login(err) => fmt::Display::fmt(err, f),
             Self::Authenticate(err) => fmt::Display::fmt(err, f),
             Self::SessionOpen(err) => fmt::Display::fmt(err, f),
             Self::Logout(err) => fmt::Display::fmt(err, f),
             Self::Capability(err) => fmt::Display::fmt(err, f),
-            Self::Noop(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
-            Self::ServerId(err) => fmt::Display::fmt(err, f),
-            Self::ExtensionEnable(err) => fmt::Display::fmt(err, f),
-            Self::MailboxList(err) => fmt::Display::fmt(err, f),
-            Self::MailboxLsub(err) => fmt::Display::fmt(err, f),
-            Self::MailboxStatus(err) => fmt::Display::fmt(err, f),
-            Self::MailboxCreate(err) => fmt::Display::fmt(err, f),
-            Self::MailboxDelete(err) => fmt::Display::fmt(err, f),
-            Self::MailboxRename(err) => fmt::Display::fmt(err, f),
-            Self::MailboxSubscribe(err) => fmt::Display::fmt(err, f),
-            Self::MailboxUnsubscribe(err) => fmt::Display::fmt(err, f),
-            Self::MailboxSelect(err) => fmt::Display::fmt(err, f),
-            Self::MailboxExamine(err) => fmt::Display::fmt(err, f),
             Self::MailboxWatch(err) => fmt::Display::fmt(err, f),
-            Self::MailboxClose(err) => fmt::Display::fmt(err, f),
-            Self::MailboxUnselect(err) => fmt::Display::fmt(err, f),
-            Self::MailboxCheck(err) => fmt::Display::fmt(err, f),
-            Self::MailboxExpunge(err) => fmt::Display::fmt(err, f),
-            Self::MessageExpungeUid(err) => fmt::Display::fmt(err, f),
             Self::MessageSort(err) => fmt::Display::fmt(err, f),
             Self::MessageFetch(err) => fmt::Display::fmt(err, f),
             Self::MessageFetchStream(err) => fmt::Display::fmt(err, f),
             Self::MessageFetchStreamBatch(err) => fmt::Display::fmt(err, f),
-            Self::MessageSearch(err) => fmt::Display::fmt(err, f),
-            Self::MessageStore(err) => fmt::Display::fmt(err, f),
-            Self::MessageCopy(err) => fmt::Display::fmt(err, f),
-            Self::MessageMove(err) => fmt::Display::fmt(err, f),
-            Self::MessageAppend(err) => fmt::Display::fmt(err, f),
             Self::MessageAppendStream(err) => fmt::Display::fmt(err, f),
             Self::MessageThread(err) => fmt::Display::fmt(err, f),
             #[cfg(feature = "std")]
@@ -304,41 +238,19 @@ impl fmt::Display for ImapClientError {
 impl Error for ImapClientError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::Greeting(err) => err.source(),
             Self::Login(err) => err.source(),
             Self::Authenticate(err) => err.source(),
             Self::SessionOpen(err) => err.source(),
             Self::Logout(err) => err.source(),
             Self::Capability(err) => err.source(),
-            Self::Noop(err) => err.source(),
             Self::Raw(err) => err.source(),
-            Self::ServerId(err) => err.source(),
-            Self::ExtensionEnable(err) => err.source(),
-            Self::MailboxList(err) => err.source(),
-            Self::MailboxLsub(err) => err.source(),
-            Self::MailboxStatus(err) => err.source(),
-            Self::MailboxCreate(err) => err.source(),
-            Self::MailboxDelete(err) => err.source(),
-            Self::MailboxRename(err) => err.source(),
-            Self::MailboxSubscribe(err) => err.source(),
-            Self::MailboxUnsubscribe(err) => err.source(),
-            Self::MailboxSelect(err) => err.source(),
-            Self::MailboxExamine(err) => err.source(),
             Self::MailboxWatch(err) => err.source(),
-            Self::MailboxClose(err) => err.source(),
-            Self::MailboxUnselect(err) => err.source(),
-            Self::MailboxCheck(err) => err.source(),
-            Self::MailboxExpunge(err) => err.source(),
-            Self::MessageExpungeUid(err) => err.source(),
             Self::MessageSort(err) => err.source(),
             Self::MessageFetch(err) => err.source(),
             Self::MessageFetchStream(err) => err.source(),
             Self::MessageFetchStreamBatch(err) => err.source(),
-            Self::MessageSearch(err) => err.source(),
-            Self::MessageStore(err) => err.source(),
-            Self::MessageCopy(err) => err.source(),
-            Self::MessageMove(err) => err.source(),
-            Self::MessageAppend(err) => err.source(),
             Self::MessageAppendStream(err) => err.source(),
             Self::MessageThread(err) => err.source(),
             #[cfg(feature = "std")]
@@ -347,6 +259,12 @@ impl Error for ImapClientError {
             Self::Transport(err) => err.source(),
             _ => None,
         }
+    }
+}
+
+impl From<ImapCommandError> for ImapClientError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -386,123 +304,15 @@ impl From<ImapCapabilityGetError> for ImapClientError {
     }
 }
 
-impl From<ImapNoopError> for ImapClientError {
-    fn from(err: ImapNoopError) -> Self {
-        Self::Noop(err)
-    }
-}
-
 impl From<ImapRawError> for ImapClientError {
     fn from(err: ImapRawError) -> Self {
         Self::Raw(err)
     }
 }
 
-impl From<ImapServerIdError> for ImapClientError {
-    fn from(err: ImapServerIdError) -> Self {
-        Self::ServerId(err)
-    }
-}
-
-impl From<ImapExtensionEnableError> for ImapClientError {
-    fn from(err: ImapExtensionEnableError) -> Self {
-        Self::ExtensionEnable(err)
-    }
-}
-
-impl From<ImapMailboxListError> for ImapClientError {
-    fn from(err: ImapMailboxListError) -> Self {
-        Self::MailboxList(err)
-    }
-}
-
-impl From<ImapMailboxLsubError> for ImapClientError {
-    fn from(err: ImapMailboxLsubError) -> Self {
-        Self::MailboxLsub(err)
-    }
-}
-
-impl From<ImapMailboxStatusError> for ImapClientError {
-    fn from(err: ImapMailboxStatusError) -> Self {
-        Self::MailboxStatus(err)
-    }
-}
-
-impl From<ImapMailboxCreateError> for ImapClientError {
-    fn from(err: ImapMailboxCreateError) -> Self {
-        Self::MailboxCreate(err)
-    }
-}
-
-impl From<ImapMailboxDeleteError> for ImapClientError {
-    fn from(err: ImapMailboxDeleteError) -> Self {
-        Self::MailboxDelete(err)
-    }
-}
-
-impl From<ImapMailboxRenameError> for ImapClientError {
-    fn from(err: ImapMailboxRenameError) -> Self {
-        Self::MailboxRename(err)
-    }
-}
-
-impl From<ImapMailboxSubscribeError> for ImapClientError {
-    fn from(err: ImapMailboxSubscribeError) -> Self {
-        Self::MailboxSubscribe(err)
-    }
-}
-
-impl From<ImapMailboxUnsubscribeError> for ImapClientError {
-    fn from(err: ImapMailboxUnsubscribeError) -> Self {
-        Self::MailboxUnsubscribe(err)
-    }
-}
-
-impl From<ImapMailboxSelectError> for ImapClientError {
-    fn from(err: ImapMailboxSelectError) -> Self {
-        Self::MailboxSelect(err)
-    }
-}
-
-impl From<ImapMailboxExamineError> for ImapClientError {
-    fn from(err: ImapMailboxExamineError) -> Self {
-        Self::MailboxExamine(err)
-    }
-}
-
 impl From<ImapMailboxWatchError> for ImapClientError {
     fn from(err: ImapMailboxWatchError) -> Self {
         Self::MailboxWatch(err)
-    }
-}
-
-impl From<ImapMailboxCloseError> for ImapClientError {
-    fn from(err: ImapMailboxCloseError) -> Self {
-        Self::MailboxClose(err)
-    }
-}
-
-impl From<ImapMailboxUnselectError> for ImapClientError {
-    fn from(err: ImapMailboxUnselectError) -> Self {
-        Self::MailboxUnselect(err)
-    }
-}
-
-impl From<ImapMailboxCheckError> for ImapClientError {
-    fn from(err: ImapMailboxCheckError) -> Self {
-        Self::MailboxCheck(err)
-    }
-}
-
-impl From<ImapMailboxExpungeError> for ImapClientError {
-    fn from(err: ImapMailboxExpungeError) -> Self {
-        Self::MailboxExpunge(err)
-    }
-}
-
-impl From<ImapMessageExpungeUidError> for ImapClientError {
-    fn from(err: ImapMessageExpungeUidError) -> Self {
-        Self::MessageExpungeUid(err)
     }
 }
 
@@ -527,36 +337,6 @@ impl From<ImapMessageFetchStreamError> for ImapClientError {
 impl From<ImapMessageFetchStreamBatchError> for ImapClientError {
     fn from(err: ImapMessageFetchStreamBatchError) -> Self {
         Self::MessageFetchStreamBatch(err)
-    }
-}
-
-impl From<ImapMessageSearchError> for ImapClientError {
-    fn from(err: ImapMessageSearchError) -> Self {
-        Self::MessageSearch(err)
-    }
-}
-
-impl From<ImapMessageStoreError> for ImapClientError {
-    fn from(err: ImapMessageStoreError) -> Self {
-        Self::MessageStore(err)
-    }
-}
-
-impl From<ImapMessageCopyError> for ImapClientError {
-    fn from(err: ImapMessageCopyError) -> Self {
-        Self::MessageCopy(err)
-    }
-}
-
-impl From<ImapMessageMoveError> for ImapClientError {
-    fn from(err: ImapMessageMoveError) -> Self {
-        Self::MessageMove(err)
-    }
-}
-
-impl From<ImapMessageAppendError> for ImapClientError {
-    fn from(err: ImapMessageAppendError) -> Self {
-        Self::MessageAppend(err)
     }
 }
 
@@ -593,43 +373,22 @@ impl ImapClientError {
     /// itself, or of the one that failed while opening a session or a
     /// watch; STARTTLS, read without a codec, gives none.
     ///
-    /// Each command variant asks the error it wraps, and the match has
-    /// no wildcard: a new variant does not compile before it answers.
+    /// Each variant holding the error of a command asks it, and the
+    /// match has no wildcard: a new variant does not compile before it
+    /// answers.
     pub fn status(&self) -> Option<&ImapStatusError> {
         match self {
+            Self::Command(err) => err.status(),
             Self::Login(err) => err.status(),
             Self::Authenticate(err) => err.status(),
             Self::SessionOpen(err) => err.status(),
             Self::Logout(err) => err.status(),
             Self::Capability(err) => err.status(),
-            Self::Noop(err) => err.status(),
-            Self::ServerId(err) => err.status(),
-            Self::ExtensionEnable(err) => err.status(),
-            Self::MailboxList(err) => err.status(),
-            Self::MailboxLsub(err) => err.status(),
-            Self::MailboxStatus(err) => err.status(),
-            Self::MailboxCreate(err) => err.status(),
-            Self::MailboxDelete(err) => err.status(),
-            Self::MailboxRename(err) => err.status(),
-            Self::MailboxSubscribe(err) => err.status(),
-            Self::MailboxUnsubscribe(err) => err.status(),
-            Self::MailboxSelect(err) => err.status(),
-            Self::MailboxExamine(err) => err.status(),
             Self::MailboxWatch(err) => err.status(),
-            Self::MailboxClose(err) => err.status(),
-            Self::MailboxUnselect(err) => err.status(),
-            Self::MailboxCheck(err) => err.status(),
-            Self::MailboxExpunge(err) => err.status(),
-            Self::MessageExpungeUid(err) => err.status(),
             Self::MessageSort(err) => err.status(),
             Self::MessageFetch(err) => err.status(),
             Self::MessageFetchStream(err) => err.status(),
             Self::MessageFetchStreamBatch(err) => err.status(),
-            Self::MessageSearch(err) => err.status(),
-            Self::MessageStore(err) => err.status(),
-            Self::MessageCopy(err) => err.status(),
-            Self::MessageMove(err) => err.status(),
-            Self::MessageAppend(err) => err.status(),
             Self::MessageAppendStream(err) => err.status(),
             Self::MessageThread(err) => err.status(),
             #[cfg(feature = "std")]
@@ -656,9 +415,9 @@ impl ImapClientError {
     /// answering the CAPABILITY or ID chained after a login is not
     /// seen: the next command fails on the end of the stream.
     ///
-    /// Past the lost stream found in the sources, each command variant
-    /// asks the error it wraps, and the match has no wildcard: a new
-    /// variant does not compile before it answers.
+    /// Past the lost stream found in the sources, each variant holding
+    /// the error of a command asks it, and the match has no wildcard: a
+    /// new variant does not compile before it answers.
     pub fn is_connection_lost(&self) -> bool {
         let mut source: Option<&(dyn core::error::Error + 'static)> = Some(self);
 
@@ -680,40 +439,18 @@ impl ImapClientError {
         }
 
         match self {
+            Self::Command(err) => err.is_bye(),
             Self::Greeting(err) => err.ends_session(),
             Self::Login(err) => err.is_bye(),
             Self::Authenticate(err) => err.is_bye(),
             Self::SessionOpen(err) => err.ends_session(),
             Self::Capability(err) => err.is_bye(),
-            Self::Noop(err) => err.is_bye(),
             Self::Raw(err) => err.ends_session(),
-            Self::ServerId(err) => err.is_bye(),
-            Self::ExtensionEnable(err) => err.is_bye(),
-            Self::MailboxList(err) => err.is_bye(),
-            Self::MailboxLsub(err) => err.is_bye(),
-            Self::MailboxStatus(err) => err.is_bye(),
-            Self::MailboxCreate(err) => err.is_bye(),
-            Self::MailboxDelete(err) => err.is_bye(),
-            Self::MailboxRename(err) => err.is_bye(),
-            Self::MailboxSubscribe(err) => err.is_bye(),
-            Self::MailboxUnsubscribe(err) => err.is_bye(),
-            Self::MailboxSelect(err) => err.is_bye(),
-            Self::MailboxExamine(err) => err.is_bye(),
             Self::MailboxWatch(err) => err.ends_session(),
-            Self::MailboxClose(err) => err.is_bye(),
-            Self::MailboxUnselect(err) => err.is_bye(),
-            Self::MailboxCheck(err) => err.is_bye(),
-            Self::MailboxExpunge(err) => err.is_bye(),
-            Self::MessageExpungeUid(err) => err.is_bye(),
             Self::MessageSort(err) => err.is_bye(),
             Self::MessageFetch(err) => err.is_bye(),
             Self::MessageFetchStream(err) => err.ends_session(),
             Self::MessageFetchStreamBatch(err) => err.ends_session(),
-            Self::MessageSearch(err) => err.is_bye(),
-            Self::MessageStore(err) => err.is_bye(),
-            Self::MessageCopy(err) => err.is_bye(),
-            Self::MessageMove(err) => err.is_bye(),
-            Self::MessageAppend(err) => err.is_bye(),
             Self::MessageAppendStream(err) => err.ends_session(),
             Self::MessageThread(err) => err.is_bye(),
             #[cfg(feature = "std")]
@@ -2060,7 +1797,6 @@ mod tests {
     use alloc::{format, string::ToString};
 
     use imap_codec::imap_types::{
-        command::CommandBody,
         response::{Code, StatusKind},
         secret::Secret,
     };
@@ -2077,7 +1813,7 @@ mod tests {
         rfc2177::idle::ImapIdleError,
         rfc7628::auth_oauthbearer::*,
         sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-        send::imap_send,
+        send::ImapCommandFailure,
     };
 
     #[cfg(target_pointer_width = "64")]
@@ -2101,10 +1837,16 @@ mod tests {
             code: Some(Code::TryCreate),
             text: "mailbox does not exist".into(),
         };
-        let err = ImapClientError::from(ImapMessageCopyError::No(status.clone()));
+        let copy = |failure| ImapCommandError {
+            command: "COPY",
+            failure,
+        };
+
+        let refused = ImapCommandFailure::No(Box::new(status.clone()));
+        let err = ImapClientError::from(copy(refused));
         assert_eq!(Some(&status), err.status());
 
-        let err = ImapClientError::from(ImapMessageCopyError::MissingTagged);
+        let err = ImapClientError::from(copy(ImapCommandFailure::MissingTagged));
         assert_eq!(None, err.status());
     }
 
@@ -2116,11 +1858,17 @@ mod tests {
             text: "account disabled".into(),
         };
 
-        let err = ImapAuthPlainError::No(status.clone());
+        let err = ImapAuthPlainError::Command(ImapCommandError {
+            command: "AUTHENTICATE PLAIN",
+            failure: ImapCommandFailure::No(Box::new(status.clone())),
+        });
         let err = ImapClientError::from(ImapSessionOpenError::from(err));
         assert_eq!(Some(&status), err.status());
 
-        let err = ImapClientError::from(ImapMailboxCreateError::No(status.clone()));
+        let err = ImapClientError::from(ImapCommandError {
+            command: "CREATE",
+            failure: ImapCommandFailure::No(Box::new(status.clone())),
+        });
         assert_eq!(Some(&status), err.status());
     }
 
@@ -2128,20 +1876,33 @@ mod tests {
     /// connection as the end of the stream does.
     #[test]
     fn connection_is_lost_on_eof_bye_and_io_error() {
-        let eof = ImapAuthPlainError::Send(ImapSendError::Eof);
-        let bye = ImapIdleError::Bye("going down".into());
+        let eof = ImapAuthPlainError::Command(ImapCommandError {
+            command: "AUTHENTICATE PLAIN",
+            failure: ImapCommandFailure::Send(ImapSendError::Eof),
+        });
+        let bye = ImapIdleError::Command(ImapCommandError {
+            command: "IDLE",
+            failure: ImapCommandFailure::Bye("going down".into()),
+        });
         let io = io::Error::from(io::ErrorKind::BrokenPipe);
         let net = ImapSendError::Net(NetError::failed(io::Error::from(io::ErrorKind::BrokenPipe)));
+        let noop = |err| ImapCommandError {
+            command: "NOOP",
+            failure: ImapCommandFailure::Send(err),
+        };
 
         for err in [
-            ImapClientError::from(ImapNoopError::Send(ImapSendError::Eof)),
+            ImapClientError::from(noop(ImapSendError::Eof)),
             ImapClientError::from(ImapSessionOpenError::from(eof)),
             ImapClientError::from(ImapGreetingGetError::Eof),
-            ImapClientError::from(ImapMessageFetchError::Bye("going down".into())),
+            ImapClientError::from(ImapMessageFetchError::Command(ImapCommandError {
+                command: "FETCH",
+                failure: ImapCommandFailure::Bye("going down".into()),
+            })),
             ImapClientError::from(ImapMailboxWatchError::from(bye)),
             ImapClientError::from(ImapMailboxWatchError::from(ImapIdleError::Eof)),
             ImapClientError::from(ImapMessageFetchStreamError::ShortBody),
-            ImapClientError::from(ImapNoopError::Send(net)),
+            ImapClientError::from(noop(net)),
             ImapClientError::from(ImapSessionOpenError::Net(NetError::Interrupted)),
             ImapClientError::from(io),
         ] {
@@ -2157,11 +1918,17 @@ mod tests {
             text: "mailbox does not exist".into(),
         };
 
-        let err = ImapClientError::from(ImapMessageCopyError::No(status));
+        let err = ImapClientError::from(ImapCommandError {
+            command: "COPY",
+            failure: ImapCommandFailure::No(Box::new(status)),
+        });
         assert!(!err.is_connection_lost());
 
         let send = ImapSendError::DecodingFailure(Secret::new(Box::from(&b"A1 ?"[..])));
-        let err = ImapClientError::from(ImapNoopError::Send(send));
+        let err = ImapClientError::from(ImapCommandError {
+            command: "NOOP",
+            failure: ImapCommandFailure::Send(send),
+        });
         assert!(!err.is_connection_lost());
     }
 
@@ -2672,9 +2439,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ImapClientError::MessageAppend(ImapMessageAppendError::Send(ImapSendError::Net(
-                    NetError::TimedOut
-                )))
+                ImapClientError::Command(ImapCommandError {
+                    command: "APPEND",
+                    failure: ImapCommandFailure::Send(ImapSendError::Net(NetError::TimedOut)),
+                })
             ),
             "{err:?}"
         );
@@ -2687,9 +2455,14 @@ mod tests {
         let bytes = || ImapSendError::MessageTooLong(Secret::new(Box::from(&b"* 1 FETCH"[..])));
         let budget = crate::send::ImapSendBudget::default();
 
+        let noop = |err| ImapCommandError {
+            command: "NOOP",
+            failure: ImapCommandFailure::Send(err),
+        };
+
         for err in [
-            ImapClientError::from(ImapNoopError::Send(bytes())),
-            ImapClientError::from(ImapNoopError::Send(ImapSendError::ResponseTooLong(budget))),
+            ImapClientError::from(noop(bytes())),
+            ImapClientError::from(noop(ImapSendError::ResponseTooLong(budget))),
             ImapClientError::from(ImapMessageFetchStreamError::MissingTagged),
             ImapClientError::from(ImapMessageFetchStreamBatchError::MissingTagged),
             ImapClientError::from(ImapMessageAppendStreamError::ShortMessage),
@@ -2719,7 +2492,7 @@ mod tests {
     /// A NO, a BAD, a BYE, a missing completion, a lost stream and a
     /// decoding failure, built as a command builds them from its
     /// exchange.
-    fn failures<E: ImapCommandError>() -> [E; 6] {
+    fn failures() -> [ImapCommandError; 6] {
         let answers: [&[u8]; 6] = [
             b"A1 NO [TRYCREATE] refused\r\n",
             b"A1 BAD refused\r\n",
@@ -2731,11 +2504,7 @@ mod tests {
 
         answers.map(|answer| {
             let steps = [Step::Write(b"A1 NOOP\r\n"), Step::Read(answer)];
-
-            match script(imap_send(IO, HANDLE, CommandBody::Noop), &steps) {
-                Ok(output) => output.completed::<E>().unwrap_err(),
-                Err(err) => E::from(err),
-            }
+            script(imap_noop(IO, HANDLE), &steps).unwrap_err()
         })
     }
 
@@ -2753,25 +2522,27 @@ mod tests {
         }
     }
 
-    fn assert_seen<E: ImapCommandError>(wrap: impl Fn(E) -> ImapClientError) {
+    fn assert_seen(wrap: impl Fn(ImapCommandError) -> ImapClientError) {
         assert_answers(failures(), SEEN, wrap);
     }
 
-    fn assert_chained<E: ImapCommandError>(wrap: impl Fn(E) -> ImapClientError) {
+    fn assert_chained(wrap: impl Fn(ImapCommandError) -> ImapClientError) {
         assert_answers(failures(), CHAINED, wrap);
     }
 
     #[test]
     fn failures_are_the_six_a_command_meets() {
-        let [no, bad, bye, missing, eof, decoding] = failures::<ImapNoopError>();
+        let [no, bad, bye, missing, eof, decoding] = failures().map(|err| err.failure);
 
-        assert!(matches!(no, ImapNoopError::No(status) if status.code == Some(Code::TryCreate)));
-        assert!(matches!(bad, ImapNoopError::Bad(_)));
-        assert!(matches!(bye, ImapNoopError::Bye(text) if text == "going down"));
-        assert!(matches!(missing, ImapNoopError::MissingTagged));
-        assert!(matches!(eof, ImapNoopError::Send(ImapSendError::Eof)));
+        assert!(
+            matches!(no, ImapCommandFailure::No(status) if status.code == Some(Code::TryCreate))
+        );
+        assert!(matches!(bad, ImapCommandFailure::Bad(_)));
+        assert!(matches!(bye, ImapCommandFailure::Bye(text) if text == "going down"));
+        assert!(matches!(missing, ImapCommandFailure::MissingTagged));
+        assert!(matches!(eof, ImapCommandFailure::Send(ImapSendError::Eof)));
 
-        let ImapNoopError::Send(decoding) = decoding else {
+        let ImapCommandFailure::Send(decoding) = decoding else {
             panic!("expected a send error, got {decoding:?}");
         };
         assert!(matches!(decoding, ImapSendError::DecodingFailure(_)));
@@ -2787,60 +2558,62 @@ mod tests {
         use ImapMessageSortError as Sort;
         use ImapSessionOpenError as Session;
 
-        assert_seen(Client::Login);
-        assert_seen(Client::Capability);
-        assert_seen(Client::Noop);
-        assert_seen(Client::ServerId);
-        assert_seen(Client::ExtensionEnable);
-        assert_seen(Client::MailboxList);
-        assert_seen(Client::MailboxLsub);
-        assert_seen(Client::MailboxStatus);
-        assert_seen(Client::MailboxCreate);
-        assert_seen(Client::MailboxDelete);
-        assert_seen(Client::MailboxRename);
-        assert_seen(Client::MailboxSubscribe);
-        assert_seen(Client::MailboxUnsubscribe);
-        assert_seen(Client::MailboxSelect);
-        assert_seen(Client::MailboxExamine);
-        assert_seen(Client::MailboxClose);
-        assert_seen(Client::MailboxUnselect);
-        assert_seen(Client::MailboxCheck);
-        assert_seen(Client::MailboxExpunge);
-        assert_seen(Client::MessageExpungeUid);
-        assert_seen(Client::MessageSort);
-        assert_seen(Client::MessageFetch);
-        assert_seen(Client::MessageSearch);
-        assert_seen(Client::MessageStore);
-        assert_seen(Client::MessageCopy);
-        assert_seen(Client::MessageMove);
-        assert_seen(Client::MessageAppend);
-        assert_seen(Client::MessageAppendStream);
-        assert_seen(Client::MessageThread);
+        assert_seen(Client::Command);
+        assert_seen(|err| Client::Login(ImapLoginError::Command(err)));
+        assert_seen(|err| Client::Capability(ImapCapabilityGetError::Command(err)));
+        assert_seen(|err| Client::MessageSort(Sort::Command(err)));
+        assert_seen(|err| Client::MessageFetch(ImapMessageFetchError::Command(err)));
+        assert_seen(|err| Client::MessageAppendStream(ImapMessageAppendStreamError::Command(err)));
+        assert_seen(|err| Client::MessageThread(ImapMessageThreadError::Command(err)));
 
         assert_seen(|err| Client::MessageSort(Sort::Search(err)));
-        assert_seen(|err| Client::MessageSort(Sort::Fetch(err)));
+        assert_seen(|err| Client::MessageSort(Sort::Fetch(ImapMessageFetchError::Command(err))));
 
-        assert_seen(|err| Client::Authenticate(Auth::Anonymous(err)));
-        assert_seen(|err| Client::Authenticate(Auth::Login(err)));
-        assert_seen(|err| Client::Authenticate(Auth::Plain(err)));
-        assert_seen(|err| Client::Authenticate(Auth::Oauthbearer(err)));
-        assert_seen(|err| Client::Authenticate(Auth::Xoauth2(err)));
+        assert_seen(|err| {
+            Client::Authenticate(Auth::Anonymous(ImapAuthAnonymousError::Command(err)))
+        });
+        assert_seen(|err| Client::Authenticate(Auth::Login(ImapAuthLoginError::Command(err))));
+        assert_seen(|err| Client::Authenticate(Auth::Plain(ImapAuthPlainError::Command(err))));
+        assert_seen(|err| {
+            Client::Authenticate(Auth::Oauthbearer(ImapAuthOauthbearerError::Command(err)))
+        });
+        assert_seen(|err| Client::Authenticate(Auth::Xoauth2(ImapAuthXoauth2Error::Command(err))));
         #[cfg(feature = "scram")]
-        assert_seen(|err| Client::Authenticate(Auth::ScramSha256(err)));
+        assert_seen(|err| {
+            Client::Authenticate(Auth::ScramSha256(ImapAuthScramSha256Error::Command(err)))
+        });
 
-        assert_seen(|err| Client::SessionOpen(Session::Capability(err)));
-        assert_seen(|err| Client::SessionOpen(Session::Login(err)));
-        assert_seen(|err| Client::SessionOpen(Session::AuthAnonymous(err)));
-        assert_seen(|err| Client::SessionOpen(Session::AuthLogin(err)));
-        assert_seen(|err| Client::SessionOpen(Session::AuthPlain(err)));
-        assert_seen(|err| Client::SessionOpen(Session::AuthOauthbearer(err)));
-        assert_seen(|err| Client::SessionOpen(Session::AuthXoauth2(err)));
+        assert_seen(|err| {
+            Client::SessionOpen(Session::Capability(ImapCapabilityGetError::Command(err)))
+        });
+        assert_seen(|err| Client::SessionOpen(Session::Login(ImapLoginError::Command(err))));
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthAnonymous(ImapAuthAnonymousError::Command(err)))
+        });
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthLogin(ImapAuthLoginError::Command(err)))
+        });
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthPlain(ImapAuthPlainError::Command(err)))
+        });
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthOauthbearer(ImapAuthOauthbearerError::Command(
+                err,
+            )))
+        });
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthXoauth2(ImapAuthXoauth2Error::Command(err)))
+        });
         #[cfg(feature = "scram")]
-        assert_seen(|err| Client::SessionOpen(Session::AuthScramSha256(err)));
+        assert_seen(|err| {
+            Client::SessionOpen(Session::AuthScramSha256(ImapAuthScramSha256Error::Command(
+                err,
+            )))
+        });
 
         assert_seen(|err| Client::MailboxWatch(Watch::Examine(err)));
-        assert_seen(|err| Client::MailboxWatch(Watch::Fetch(err)));
-        assert_seen(|err| Client::MailboxWatch(Watch::Idle(err)));
+        assert_seen(|err| Client::MailboxWatch(Watch::Fetch(ImapMessageFetchError::Command(err))));
+        assert_seen(|err| Client::MailboxWatch(Watch::Idle(ImapIdleError::Command(err))));
         assert_seen(|err| Client::MailboxWatch(Watch::Enable(err)));
     }
 
@@ -2852,47 +2625,51 @@ mod tests {
         use ImapClientError as Client;
         use ImapSessionOpenError as Session;
 
-        let greeting = ImapGreetingGetError::Capability;
+        let greeting = |err| ImapGreetingGetError::Capability(ImapCapabilityGetError::Command(err));
         assert_chained(|err| Client::Greeting(greeting(err)));
         assert_chained(|err| Client::SessionOpen(Session::Greeting(greeting(err))));
 
-        let capability = ImapLoginError::Capability;
+        let capability = |err| ImapLoginError::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapLoginError::ServerId;
         assert_chained(|err| Client::Login(capability(err)));
         assert_chained(|err| Client::Login(id(err)));
         assert_chained(|err| Client::SessionOpen(Session::Login(capability(err))));
         assert_chained(|err| Client::SessionOpen(Session::Login(id(err))));
 
-        let capability = ImapAuthAnonymousError::Capability;
+        let capability =
+            |err| ImapAuthAnonymousError::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapAuthAnonymousError::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::Anonymous(capability(err))));
         assert_chained(|err| Client::Authenticate(Auth::Anonymous(id(err))));
 
-        let capability = ImapAuthLoginError::Capability;
+        let capability = |err| ImapAuthLoginError::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapAuthLoginError::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::Login(capability(err))));
         assert_chained(|err| Client::Authenticate(Auth::Login(id(err))));
 
-        let capability = ImapAuthPlainError::Capability;
+        let capability = |err| ImapAuthPlainError::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapAuthPlainError::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::Plain(capability(err))));
         assert_chained(|err| Client::Authenticate(Auth::Plain(id(err))));
         assert_chained(|err| Client::SessionOpen(Session::AuthPlain(capability(err))));
         assert_chained(|err| Client::SessionOpen(Session::AuthPlain(id(err))));
 
-        let capability = ImapAuthOauthbearerError::Capability;
+        let capability =
+            |err| ImapAuthOauthbearerError::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapAuthOauthbearerError::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::Oauthbearer(capability(err))));
         assert_chained(|err| Client::Authenticate(Auth::Oauthbearer(id(err))));
 
-        let capability = ImapAuthXoauth2Error::Capability;
+        let capability =
+            |err| ImapAuthXoauth2Error::Capability(ImapCapabilityGetError::Command(err));
         let id = ImapAuthXoauth2Error::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::Xoauth2(capability(err))));
         assert_chained(|err| Client::Authenticate(Auth::Xoauth2(id(err))));
 
         #[cfg(feature = "scram")]
         {
-            let capability = ImapAuthScramSha256Error::Capability;
+            let capability =
+                |err| ImapAuthScramSha256Error::Capability(ImapCapabilityGetError::Command(err));
             let id = ImapAuthScramSha256Error::ServerId;
             assert_chained(|err| Client::Authenticate(Auth::ScramSha256(capability(err))));
             assert_chained(|err| Client::Authenticate(Auth::ScramSha256(id(err))));

@@ -63,9 +63,9 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32};
+use core::num::NonZeroU32;
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{command::CommandBody, response::Data};
 use io_free::{io::Io, net::Handle};
@@ -73,69 +73,19 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{
-        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
-        imap_send,
-    },
+    send::{ImapCommandError, ImapCommandOutput, ImapSendOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP EXPUNGE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxExpungeError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxExpungeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP EXPUNGE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP EXPUNGE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP EXPUNGE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP EXPUNGE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP EXPUNGE failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxExpungeError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxExpungeError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxExpungeError);
 
 /// Removes the `\Deleted` messages from the selected mailbox.
 pub async fn imap_mailbox_expunge<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMailboxExpungeError> {
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapCommandError> {
     let body = CommandBody::Expunge;
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMailboxExpungeError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
     let expunged = expunged(&mut out);
 
     Ok(out.output(expunged))
@@ -162,9 +112,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::expunge::*,
+        send::ImapCommandFailure,
     };
 
-    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapMailboxExpungeError> {
+    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
         Ok(script(imap_mailbox_expunge(Io::<Imap>::new(), HANDLE), steps)?.data)
     }
 
@@ -191,8 +142,8 @@ mod tests {
         let reply = b"A1 NO mailbox is read-only\r\n";
         let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxExpungeError::No(text) = err else {
-            panic!("expected ImapMailboxExpungeError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox is read-only");
     }
@@ -202,8 +153,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxExpungeError::Bye(text) = err else {
-            panic!("expected ImapMailboxExpungeError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

@@ -141,7 +141,6 @@ use core::{error::Error, fmt, num::NonZeroU32};
 
 use alloc::{
     collections::{BTreeMap, btree_map::Entry},
-    string::String,
     vec::Vec,
 };
 
@@ -157,42 +156,25 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{
-        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
-        imap_send,
-    },
+    send::{ImapCommandError, ImapCommandOutput, ImapSendOutput, ImapStatusError, imap_send_ok},
 };
 
 /// Failure causes during the IMAP FETCH flow.
 #[derive(Clone, Debug)]
 pub enum ImapMessageFetchError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The server answered OK but returned no FETCH data for the
     /// requested message, or a line of it whose items decoded only in
     /// part.
     MissingData,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
 }
 
 impl fmt::Display for ImapMessageFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP FETCH failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP FETCH failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP FETCH failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP FETCH failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::MissingData => f.write_str("IMAP FETCH failed: server did not return any data"),
-            Self::Send(_) => f.write_str("IMAP FETCH failed"),
         }
     }
 }
@@ -200,19 +182,35 @@ impl fmt::Display for ImapMessageFetchError {
 impl Error for ImapMessageFetchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::MissingData => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapMessageFetchError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapMessageFetchError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-imap_command_error!(ImapMessageFetchError);
+impl ImapMessageFetchError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingData => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingData => false,
+        }
+    }
+}
 
 /// Options for the IMAP FETCH coroutines.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -322,7 +320,7 @@ async fn fetch<V: ImapIo>(
     sequence_set: SequenceSet,
     items: MacroOrMessageDataItemNames<'_>,
     opts: ImapMessageFetchOptions,
-) -> Result<ImapSendOutput, ImapMessageFetchError> {
+) -> Result<ImapSendOutput, ImapCommandError> {
     let body = CommandBody::Fetch {
         modifiers: opts.modifiers,
         sequence_set,
@@ -332,14 +330,12 @@ async fn fetch<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageFetchError>()?;
-    Ok(out)
+    imap_send_ok(io, handle, body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{borrow::ToOwned, format};
+    use alloc::{borrow::ToOwned, format, string::String};
 
     use imap_codec::imap_types::fetch::{Macro, MessageDataItemName};
     use io_free::io::Io;
@@ -350,6 +346,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::fetch::*,
+        send::ImapCommandFailure,
     };
 
     type FetchOutput = ImapCommandOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>>;
@@ -588,8 +585,12 @@ mod tests {
         ];
         let err = fetch_with("1", Macro::All, Default::default(), &steps).unwrap_err();
 
-        let ImapMessageFetchError::No(text) = err else {
-            panic!("expected ImapMessageFetchError::No, got {err:?}");
+        let ImapMessageFetchError::Command(ImapCommandError {
+            command: "FETCH",
+            failure: ImapCommandFailure::No(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -599,8 +600,12 @@ mod tests {
         let steps = [Write(b"A1 FETCH 1 ALL\r\n"), Read(b"* BYE going down\r\n")];
         let err = fetch_with("1", Macro::All, Default::default(), &steps).unwrap_err();
 
-        let ImapMessageFetchError::Bye(text) = err else {
-            panic!("expected ImapMessageFetchError::Bye, got {err:?}");
+        let ImapMessageFetchError::Command(ImapCommandError {
+            command: "FETCH",
+            failure: ImapCommandFailure::Bye(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

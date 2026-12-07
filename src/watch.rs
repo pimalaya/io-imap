@@ -223,11 +223,11 @@ use crate::{
         imap_idle_done, imap_idle_start, imap_idle_wait,
     },
     rfc3501::{
-        examine::{ImapMailboxExamineError, ImapMailboxExamineOptions, imap_mailbox_examine},
+        examine::{ImapMailboxExamineOptions, imap_mailbox_examine},
         fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
         select::ImapMailboxSelectData,
     },
-    rfc5161::enable::{ImapExtensionEnableError, imap_extension_enable},
+    rfc5161::enable::imap_extension_enable,
     send::{ImapCommandError, ImapCommandOutput, ImapFetchPartial, ImapStatusError},
 };
 
@@ -340,13 +340,13 @@ pub enum ImapMailboxWatchError {
         seen: NonZeroU32,
     },
     /// The initial or QRESYNC EXAMINE failed.
-    Examine(ImapMailboxExamineError),
+    Examine(ImapCommandError),
     /// The baseline FETCH failed.
     Fetch(ImapMessageFetchError),
     /// The IDLE wake-loop failed.
     Idle(ImapIdleError),
     /// The ENABLE QRESYNC round failed.
-    Enable(ImapExtensionEnableError),
+    Enable(ImapCommandError),
 }
 
 impl fmt::Display for ImapMailboxWatchError {
@@ -381,12 +381,6 @@ impl Error for ImapMailboxWatchError {
     }
 }
 
-impl From<ImapMailboxExamineError> for ImapMailboxWatchError {
-    fn from(err: ImapMailboxExamineError) -> Self {
-        Self::Examine(err)
-    }
-}
-
 impl From<ImapMessageFetchError> for ImapMailboxWatchError {
     fn from(err: ImapMessageFetchError) -> Self {
         Self::Fetch(err)
@@ -396,12 +390,6 @@ impl From<ImapMessageFetchError> for ImapMailboxWatchError {
 impl From<ImapIdleError> for ImapMailboxWatchError {
     fn from(err: ImapIdleError) -> Self {
         Self::Idle(err)
-    }
-}
-
-impl From<ImapExtensionEnableError> for ImapMailboxWatchError {
-    fn from(err: ImapExtensionEnableError) -> Self {
-        Self::Enable(err)
     }
 }
 
@@ -551,7 +539,8 @@ async fn enable_qresync<V: ImapMailboxWatchIo>(
     let atom = Atom::try_from("QRESYNC").expect("`QRESYNC` is a syntactically valid IMAP atom");
     let capabilities = vec![CapabilityEnable::CondStore, CapabilityEnable::from(atom)];
     let capabilities = Vec1::try_from(capabilities).expect("two capabilities is non-empty");
-    let enabled = imap_extension_enable(io, handle, capabilities).await?;
+    let enabled = imap_extension_enable(io, handle, capabilities).await;
+    let enabled = enabled.map_err(ImapMailboxWatchError::Enable)?;
 
     let qresync = enabled
         .iter()
@@ -711,9 +700,11 @@ impl Watch<'_> {
         &self,
         io: Io<V>,
         parameters: Vec<SelectParameter>,
-    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxExamineError> {
+    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxWatchError> {
         let opts = ImapMailboxExamineOptions { parameters };
-        imap_mailbox_examine(io, self.handle, self.mailbox.clone(), opts).await
+        let examined = imap_mailbox_examine(io, self.handle, self.mailbox.clone(), opts).await;
+
+        examined.map_err(ImapMailboxWatchError::Examine)
     }
 
     /// Tells the host the mailbox is open, the first time.
@@ -1011,7 +1002,7 @@ mod tests {
 
     use alloc::{format, string::String, vec::Vec};
 
-    use imap_codec::imap_types::core::Tag;
+    use imap_codec::imap_types::{core::Tag, response::StatusKind};
     use io_free::{
         buffer::ReadBuffer,
         net::{NetError, NetRead, NetWrite},
@@ -1021,8 +1012,9 @@ mod tests {
     };
 
     use crate::{
+        client::ImapClientError,
         coroutine::{ImapTagNext, script::HANDLE},
-        send::ImapSendError,
+        send::{ImapCommandFailure, ImapSendError},
         watch::*,
     };
 
@@ -1693,12 +1685,36 @@ mod tests {
             let run = watch(capability, &mut state, Default::default(), steps);
             let err = run.output.unwrap().unwrap_err();
 
-            let ImapMailboxWatchError::Examine(ImapMailboxExamineError::No(status)) = err else {
+            let ImapMailboxWatchError::Examine(ImapCommandError {
+                command: "EXAMINE",
+                failure: ImapCommandFailure::No(status),
+            }) = err
+            else {
                 panic!("expected Examine(No), got {err:?}");
             };
             assert_eq!(Some(b"NONEXISTENT".to_vec()), status.code_bytes());
             assert!(!run.opened);
         }
+    }
+
+    /// The watch fails at its ENABLE step, not at an EXAMINE it never
+    /// sent, and the refusal gives its status.
+    #[test]
+    fn a_refused_enable_fails_the_watch_at_its_enable_step() {
+        let steps = [ENABLE, Read("A1 NO [CANNOT] not now\r\n")];
+        let run = watch(QRESYNC, &mut None, Default::default(), &steps);
+        let err = run.output.unwrap().unwrap_err();
+
+        assert!(matches!(err, ImapMailboxWatchError::Enable(_)), "{err:?}");
+        assert_eq!("IMAP ENABLE error", err.to_string());
+
+        let refusal = err.source().expect("the ENABLE error");
+        assert_eq!("IMAP ENABLE failed: NO not now", refusal.to_string());
+        assert!(!run.opened);
+
+        let err = ImapClientError::from(err);
+        assert_eq!(Some(StatusKind::No), err.status().map(|status| status.kind));
+        assert!(!err.is_connection_lost(), "{err:?}");
     }
 
     #[test]
@@ -1801,9 +1817,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ImapMailboxWatchError::Fetch(ImapMessageFetchError::Send(ImapSendError::Net(
-                    NetError::Interrupted
-                )))
+                ImapMailboxWatchError::Fetch(ImapMessageFetchError::Command(ImapCommandError {
+                    command: "FETCH",
+                    failure: ImapCommandFailure::Send(ImapSendError::Net(NetError::Interrupted))
+                }))
             ),
             "{err:?}"
         );

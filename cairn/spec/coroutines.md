@@ -385,3 +385,37 @@ Every error SHALL be written by hand, with its own `Display` and `Error`. A `Dis
 
 - **WHEN** a SELECT fails on a read timeout
 - **THEN** the chain reads `IMAP SELECT failed`, `IMAP command failed`, `Network request timed out`
+
+### Requirement: One error for the commands with no failure of their own
+
+A command with no failure of its own (ID, APPEND and its APPENDUID twin, CHECK, CLOSE, COPY, CREATE, DELETE, EXAMINE, EXPUNGE, LIST, LSUB, NOOP, RENAME, SEARCH, SELECT, STATUS, STORE, SUBSCRIBE, UNSUBSCRIBE, UNSELECT, UID EXPUNGE, ENABLE, MOVE) SHALL fail with `send::ImapCommandError`, written by hand: a struct holding `command`, the name of the command as its message prints it, and `failure`, a `send::ImapCommandFailure`, one of `No` and `Bad` (the status of the completion, in a box that keeps the error small), `Bye` (the text of the BYE), `MissingTagged` and `Send` (the exchange that failed). It SHALL read `IMAP <COMMAND> failed`, followed by `: NO <text>`, `: BAD <text>`, `: BYE <text>` or `: server did not return a tagged response`, and alone for `Send`, whose send error is its source. `command` SHALL be the keyword of the command, `UID EXPUNGE` for a UID EXPUNGE and `AUTHENTICATE <MECHANISM>` for an AUTHENTICATE. Those commands SHALL run on one crate-private step, `send::imap_send_ok` or `imap_send_ok_with`, which sends, names the command and turns its failed exchange, its BYE, its missing completion, its NO or its BAD into the failure, in that order: no other code SHALL build the common error for them.
+
+A command with a failure of its own SHALL declare its own error, written by hand the same way. It SHALL hold the common error in one `Command` variant, printing its message and returning its source, when it runs on the command exchange (CAPABILITY, FETCH, THREAD, SORT, LOGIN, LOGOUT, IDLE, the streamed APPEND, the six AUTHENTICATE mechanisms), and SHALL keep its own variants when it reads the stream itself (the two streamed FETCHes, STARTTLS, the greeting, the raw command).
+
+An error holding the common error in two variants SHALL NOT let it convert into the second one: the ID chained after a LOGIN or an AUTHENTICATE reaches `ServerId` through a constructor handed by name, the SEARCH of a client-side SORT is mapped to `Search`, and `ImapMailboxWatchError` converts from neither its EXAMINE nor its ENABLE, each mapped where it runs.
+
+#### Scenario: A refused UID EXPUNGE
+
+- **WHEN** a UID EXPUNGE completes with `NO [TRYCREATE] refused`
+- **THEN** its error reads `IMAP UID EXPUNGE failed: NO refused`, alone in its chain, and gives the kind `NO`
+
+#### Scenario: A NOOP reading the end of the stream
+
+- **WHEN** a NOOP reads the end of the stream in place of its completion
+- **THEN** the chain reads `IMAP NOOP failed`, `Reached unexpected EOF on IMAP stream`
+
+#### Scenario: An ID refused after a login
+
+- **GIVEN** a LOGIN, or an AUTHENTICATE PLAIN, chaining an ID
+- **WHEN** the authentication completes with OK and the ID with `NO refused`
+- **THEN** it fails with the `ServerId` variant, reading `IMAP ID failed: NO refused`
+
+#### Scenario: A SEARCH refused in a client-side sort
+
+- **WHEN** the SEARCH of a client-side SORT completes with `NO [CANNOT] refused`
+- **THEN** the SORT fails with the `Search` variant, reading `IMAP SEARCH failed: NO refused`
+
+#### Scenario: An ENABLE refused in a watch
+
+- **WHEN** the ENABLE of a watch completes with `NO [CANNOT] not now`
+- **THEN** the watch fails with the `Enable` variant, reading `IMAP ENABLE error` then `IMAP ENABLE failed: NO not now`, its mailbox never told open

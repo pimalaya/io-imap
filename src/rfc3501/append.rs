@@ -71,9 +71,7 @@
 //! println!("exists={exists:?} appenduid={appenduid:?}");
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -90,57 +88,11 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::mailbox::encode_inplace,
-    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, imap_send_ok},
 };
 
 /// `(EXISTS count, APPENDUID (uid_validity, uid))`.
 pub type ImapMessageAppendOutput = (Option<u32>, Option<(u32, u32)>);
-
-/// Failure causes during the IMAP APPEND flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageAppendError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageAppendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP APPEND failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP APPEND failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP APPEND failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP APPEND failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP APPEND failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageAppendError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageAppendError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageAppendError);
 
 /// Options shared by the buffered and streaming APPEND coroutines.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -169,7 +121,7 @@ pub async fn imap_message_append<V: ImapIo>(
     mut mailbox: Mailbox<'_>,
     message: &[u8],
     opts: ImapMessageAppendOptions,
-) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
+) -> Result<ImapMessageAppendOutput, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let literal = if opts.non_sync {
@@ -187,10 +139,9 @@ pub async fn imap_message_append<V: ImapIo>(
 
     trace!("send IMAP command {}", body.name());
 
-    let out = imap_send(io, handle, body).await?;
-    let completion = out.completed::<ImapMessageAppendError>()?;
+    let out = imap_send_ok(io, handle, body).await?;
 
-    let appenduid = match completion.code {
+    let appenduid = match out.code() {
         Some(Code::AppendUid { uid_validity, uid }) => Some((uid_validity.get(), uid.get())),
         _ => None,
     };
@@ -216,12 +167,13 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::append::*,
+        send::ImapCommandFailure,
     };
 
     fn append(
         opts: ImapMessageAppendOptions,
         steps: &[Step<'_>],
-    ) -> Result<ImapMessageAppendOutput, ImapMessageAppendError> {
+    ) -> Result<ImapMessageAppendOutput, ImapCommandError> {
         let io = Io::<Imap>::new();
         let append = imap_message_append(io, HANDLE, Mailbox::Inbox, b"hi", opts);
         script(append, steps)
@@ -276,8 +228,8 @@ mod tests {
             err.to_string()
         );
 
-        let ImapMessageAppendError::No(status) = err else {
-            panic!("expected ImapMessageAppendError::No, got {err:?}");
+        let ImapCommandFailure::No(status) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(StatusKind::No, status.kind);
         assert_eq!(Some(Code::TryCreate), status.code);
@@ -292,8 +244,8 @@ mod tests {
         ];
         let err = append(Default::default(), &steps).unwrap_err();
 
-        let ImapMessageAppendError::Bye(text) = err else {
-            panic!("expected ImapMessageAppendError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "shutting down");
     }

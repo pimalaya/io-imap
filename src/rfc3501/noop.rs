@@ -55,9 +55,7 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::{error::Error, fmt, mem};
-
-use alloc::string::String;
+use core::mem;
 
 use imap_codec::imap_types::command::CommandBody;
 use io_free::{io::Io, net::Handle};
@@ -66,64 +64,15 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::updates::ImapMailboxUpdates,
-    send::{
-        ImapCommandError, ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error,
-        imap_send,
-    },
+    send::{ImapCommandError, ImapCommandOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP NOOP flow.
-#[derive(Clone, Debug)]
-pub enum ImapNoopError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapNoopError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP NOOP failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP NOOP failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP NOOP failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP NOOP failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP NOOP failed"),
-        }
-    }
-}
-
-impl Error for ImapNoopError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapNoopError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapNoopError);
 
 /// Polls the server for pending updates of the selected mailbox (or just
 /// keeps the session alive) with `NOOP`.
 pub async fn imap_noop<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapNoopError> {
+) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
     let body = CommandBody::Noop;
     trace!("send IMAP command {body:?}");
 
@@ -134,13 +83,12 @@ pub async fn imap_noop<V: ImapIo>(
 /// tagged OK.
 ///
 /// Shared by NOOP and CHECK.
-pub(crate) async fn imap_send_updates<V: ImapIo, E: ImapCommandError>(
+pub(crate) async fn imap_send_updates<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     body: CommandBody<'_>,
-) -> Result<ImapCommandOutput<ImapMailboxUpdates>, E> {
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<E>()?;
+) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
+    let mut out = imap_send_ok(io, handle, body).await?;
 
     let updates = ImapMailboxUpdates::from_data(mem::take(&mut out.data));
     Ok(out.output(updates))
@@ -158,9 +106,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, run, script},
         },
         rfc3501::noop::*,
+        send::ImapCommandFailure,
     };
 
-    fn noop(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapNoopError> {
+    fn noop(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
         script(imap_noop(Io::<Imap>::new(), HANDLE), steps)
     }
 
@@ -210,8 +159,8 @@ mod tests {
         let reply = b"A1 BAD NOOP syntax error\r\n";
         let err = noop(&[Write(b"A1 NOOP\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapNoopError::Bad(text) = err else {
-            panic!("expected ImapNoopError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "NOOP syntax error");
     }
@@ -220,8 +169,8 @@ mod tests {
     fn bye_returns_bye_error() {
         let err = noop(&[Write(b"A1 NOOP\r\n"), Read(b"* BYE going down\r\n")]).unwrap_err();
 
-        let ImapNoopError::Bye(text) = err else {
-            panic!("expected ImapNoopError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

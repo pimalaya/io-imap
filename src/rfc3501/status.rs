@@ -62,9 +62,7 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{borrow::Cow, vec::Vec};
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -78,54 +76,8 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::mailbox::encode_inplace,
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP STATUS flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxStatusError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP STATUS failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP STATUS failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP STATUS failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP STATUS failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP STATUS failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxStatusError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxStatusError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxStatusError);
 
 /// Requests the `item_names` counters of `mailbox` with `STATUS`.
 pub async fn imap_mailbox_status<'a, V: ImapIo>(
@@ -133,7 +85,7 @@ pub async fn imap_mailbox_status<'a, V: ImapIo>(
     handle: Handle,
     mut mailbox: Mailbox<'a>,
     item_names: impl Into<Cow<'a, [StatusDataItemName]>>,
-) -> Result<ImapCommandOutput<Vec<StatusDataItem>>, ImapMailboxStatusError> {
+) -> Result<ImapCommandOutput<Vec<StatusDataItem>>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Status {
@@ -143,8 +95,7 @@ pub async fn imap_mailbox_status<'a, V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMailboxStatusError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
 
     let mut items = Vec::new();
 
@@ -169,11 +120,12 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::status::*,
+        send::ImapCommandFailure,
     };
 
     fn status(
         steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<Vec<StatusDataItem>>, ImapMailboxStatusError> {
+    ) -> Result<ImapCommandOutput<Vec<StatusDataItem>>, ImapCommandError> {
         let mailbox = "INBOX".try_into().expect("valid mailbox");
         let items = vec![StatusDataItemName::Messages, StatusDataItemName::Recent];
         script(
@@ -197,8 +149,8 @@ mod tests {
         let steps = [Write(b"A1 STATUS INBOX (MESSAGES RECENT)\r\n"), Read(reply)];
         let err = status(&steps).unwrap_err();
 
-        let ImapMailboxStatusError::No(text) = err else {
-            panic!("expected ImapMailboxStatusError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox does not exist");
     }
@@ -209,8 +161,8 @@ mod tests {
         let steps = [Write(b"A1 STATUS INBOX (MESSAGES RECENT)\r\n"), Read(reply)];
         let err = status(&steps).unwrap_err();
 
-        let ImapMailboxStatusError::Bye(text) = err else {
-            panic!("expected ImapMailboxStatusError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

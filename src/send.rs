@@ -6,6 +6,11 @@
 //! Responses are framed in the host's read buffer and consumed one by
 //! one, so the bytes past a completion stay unread for the next exchange
 //! on the stream.
+//!
+//! A command with no failure of its own fails with [`ImapCommandError`],
+//! which names it and holds how it failed, an [`ImapCommandFailure`]: the
+//! NO or BAD that refused it, the BYE that closed the session, its
+//! missing completion, or the exchange that failed.
 
 use core::{error::Error, fmt, mem, num::NonZeroU32};
 
@@ -161,6 +166,88 @@ impl fmt::Display for ImapStatusError {
     }
 }
 
+/// The failure of a command: which one, and how it failed.
+///
+/// It is the error of every command with no failure of its own, and what
+/// the others hold in a variant.
+#[derive(Clone, Debug)]
+pub struct ImapCommandError {
+    /// The command as its failure names it, such as `SELECT`: a label
+    /// for the message, not a key to match on.
+    pub command: &'static str,
+    /// How the command failed.
+    pub failure: ImapCommandFailure,
+}
+
+impl fmt::Display for ImapCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let command = self.command;
+
+        match &self.failure {
+            ImapCommandFailure::No(status) => write!(f, "IMAP {command} failed: NO {status}"),
+            ImapCommandFailure::Bad(status) => write!(f, "IMAP {command} failed: BAD {status}"),
+            ImapCommandFailure::Bye(text) => write!(f, "IMAP {command} failed: BYE {text}"),
+            ImapCommandFailure::MissingTagged => write!(
+                f,
+                "IMAP {command} failed: server did not return a tagged response"
+            ),
+            ImapCommandFailure::Send(_) => write!(f, "IMAP {command} failed"),
+        }
+    }
+}
+
+impl Error for ImapCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.failure {
+            ImapCommandFailure::Send(err) => Some(err),
+            ImapCommandFailure::No(_)
+            | ImapCommandFailure::Bad(_)
+            | ImapCommandFailure::Bye(_)
+            | ImapCommandFailure::MissingTagged => None,
+        }
+    }
+}
+
+impl ImapCommandError {
+    /// The status of the NO or BAD that refused the command.
+    pub fn status(&self) -> Option<&ImapStatusError> {
+        match &self.failure {
+            ImapCommandFailure::No(status) | ImapCommandFailure::Bad(status) => Some(status),
+            ImapCommandFailure::Bye(_)
+            | ImapCommandFailure::MissingTagged
+            | ImapCommandFailure::Send(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub fn is_bye(&self) -> bool {
+        match &self.failure {
+            ImapCommandFailure::Bye(_) => true,
+            ImapCommandFailure::No(_)
+            | ImapCommandFailure::Bad(_)
+            | ImapCommandFailure::MissingTagged
+            | ImapCommandFailure::Send(_) => false,
+        }
+    }
+}
+
+/// How a command fails.
+#[derive(Clone, Debug)]
+pub enum ImapCommandFailure {
+    /// The server rejected the command with a NO response; its status
+    /// is boxed to keep the error small.
+    No(Box<ImapStatusError>),
+    /// The server rejected the command with a BAD response; its status
+    /// is boxed to keep the error small.
+    Bad(Box<ImapStatusError>),
+    /// The server closed the session with an untagged BYE.
+    Bye(String),
+    /// The exchange ended without a tagged response from the server.
+    MissingTagged,
+    /// The underlying send/receive exchange failed (EOF, decode, framing).
+    Send(ImapSendError),
+}
+
 /// The result of a command, with what its response held beside it.
 #[derive(Clone, Debug, Default)]
 pub struct ImapCommandOutput<T> {
@@ -308,6 +395,45 @@ pub async fn imap_receive<V: ImapIo>(
     let mut exchange = ImapExchange::new(tag, budget, false);
     exchange.read(io, handle).await?;
     Ok(exchange.finish())
+}
+
+/// Sends `body` within the default budget and returns its exchange on
+/// its tagged OK, or the failure of the command.
+///
+/// See [`imap_send_ok_with`].
+pub(crate) async fn imap_send_ok<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    body: CommandBody<'_>,
+) -> Result<ImapSendOutput, ImapCommandError> {
+    imap_send_ok_with(io, handle, body, ImapSendBudget::default()).await
+}
+
+/// Sends `body` within `budget` and returns its exchange on its tagged
+/// OK, or the failure of the command: its exchange that failed, its BYE,
+/// its missing completion, its NO or BAD.
+///
+/// It names the command in the failure, a UID EXPUNGE as such: nothing
+/// else builds the error of a command with no failure of its own.
+pub(crate) async fn imap_send_ok_with<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    body: CommandBody<'_>,
+    budget: ImapSendBudget,
+) -> Result<ImapSendOutput, ImapCommandError> {
+    let command = match &body {
+        CommandBody::ExpungeUid { .. } => "UID EXPUNGE",
+        body => body.name(),
+    };
+
+    let sent = imap_send_with(io, handle, body, budget).await;
+    let out = sent.map_err(|err| ImapCommandError {
+        command,
+        failure: ImapCommandFailure::Send(err),
+    })?;
+    out.completed(command)?;
+
+    Ok(out)
 }
 
 /// The responses of one command, read until its completion.
@@ -739,66 +865,6 @@ pub(crate) enum ImapCompletion {
     Bye(Bye<'static>),
 }
 
-/// How the error of a command tells a refusal, a BYE and a missing
-/// completion apart, for [`ImapSendOutput::completed`], and tells them
-/// back to the client error asked for its status or its lost connection.
-///
-/// `imap_command_error!` implements it for an error holding the variants
-/// `No`, `Bad`, `Bye` and `MissingTagged`.
-pub(crate) trait ImapCommandError: From<ImapSendError> {
-    /// The server refused the command with NO.
-    fn no(status: ImapStatusError) -> Self;
-    /// The server refused the command with BAD.
-    fn bad(status: ImapStatusError) -> Self;
-    /// The server closed the session with BYE.
-    fn bye(text: String) -> Self;
-    /// The exchange ended without a tagged completion.
-    fn missing_tagged() -> Self;
-    /// The status of the NO or BAD that refused the command.
-    fn status(&self) -> Option<&ImapStatusError>;
-    /// Whether the server closed the session with BYE.
-    fn is_bye(&self) -> bool;
-}
-
-/// Implements [`ImapCommandError`] for errors holding the variants `No`,
-/// `Bad`, `Bye` and `MissingTagged`.
-macro_rules! imap_command_error {
-    ($($err:ty),* $(,)?) => {
-        $(
-            impl $crate::send::ImapCommandError for $err {
-                fn no(status: $crate::send::ImapStatusError) -> Self {
-                    Self::No(status)
-                }
-
-                fn bad(status: $crate::send::ImapStatusError) -> Self {
-                    Self::Bad(status)
-                }
-
-                fn bye(text: ::alloc::string::String) -> Self {
-                    Self::Bye(text)
-                }
-
-                fn missing_tagged() -> Self {
-                    Self::MissingTagged
-                }
-
-                fn status(&self) -> Option<&$crate::send::ImapStatusError> {
-                    match self {
-                        Self::No(status) | Self::Bad(status) => Some(status),
-                        _ => None,
-                    }
-                }
-
-                fn is_bye(&self) -> bool {
-                    matches!(self, Self::Bye(_))
-                }
-            }
-        )*
-    };
-}
-
-pub(crate) use imap_command_error;
-
 /// The items of the FETCH response `bytes` that decode alone, beside
 /// those that do not, when its top level scans.
 fn decode_fetch_items(
@@ -1144,22 +1210,34 @@ impl ImapSendOutput {
         alerts.map(|body| body.text.to_string()).collect()
     }
 
-    /// The tagged OK completion of the command, or the error of its BYE,
-    /// of its NO or BAD, or of its missing completion, in that order.
-    pub(crate) fn completed<E: ImapCommandError>(&self) -> Result<&StatusBody<'static>, E> {
+    /// The tagged OK completion of `command`, or its failure: its BYE, its
+    /// missing completion, its NO or BAD, in that order.
+    pub(crate) fn completed(
+        &self,
+        command: &'static str,
+    ) -> Result<&StatusBody<'static>, ImapCommandError> {
+        let failed = |failure| ImapCommandError { command, failure };
+
         if let Some(bye) = &self.bye {
-            return Err(E::bye(bye.text.to_string()));
+            return Err(failed(ImapCommandFailure::Bye(bye.text.to_string())));
         }
 
         let Some(tagged) = &self.tagged else {
-            return Err(E::missing_tagged());
+            return Err(failed(ImapCommandFailure::MissingTagged));
         };
+
+        let status = || Box::new(tagged.body.clone().into());
 
         match tagged.body.kind {
             StatusKind::Ok => Ok(&tagged.body),
-            StatusKind::No => Err(E::no(tagged.body.clone().into())),
-            StatusKind::Bad => Err(E::bad(tagged.body.clone().into())),
+            StatusKind::No => Err(failed(ImapCommandFailure::No(status()))),
+            StatusKind::Bad => Err(failed(ImapCommandFailure::Bad(status()))),
         }
+    }
+
+    /// The response code of the tagged completion, if any.
+    pub(crate) fn code(&self) -> Option<&Code<'static>> {
+        self.tagged.as_ref()?.body.code.as_ref()
     }
 
     /// The output of the command returning `data`, with the alerts, the
@@ -1195,7 +1273,7 @@ mod tests {
             Imap,
             script::{HANDLE, Step::*, run, script},
         },
-        rfc3501::select::ImapMailboxSelectError,
+        rfc3501::select::imap_mailbox_select,
         send::*,
     };
 
@@ -1223,7 +1301,9 @@ mod tests {
     /// wrapped error is reached through `source()` only.
     #[test]
     fn a_failure_chain_says_each_level_once() {
-        let err = ImapMailboxSelectError::from(ImapSendError::Net(NetError::TimedOut));
+        let steps = [Write(b"A1 SELECT INBOX\r\n"), Fail(NetError::TimedOut)];
+        let select = imap_mailbox_select(IO, HANDLE, Mailbox::Inbox, Default::default());
+        let err = script(select, &steps).unwrap_err();
         let mut chain: Vec<String> = Vec::new();
         let mut level: Option<&dyn Error> = Some(&err);
 

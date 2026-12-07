@@ -72,9 +72,9 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32, ops::RangeInclusive};
+use core::{num::NonZeroU32, ops::RangeInclusive};
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::{CommandBody, SelectParameter},
@@ -91,57 +91,8 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::mailbox::encode_inplace,
-    send::{
-        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
-        imap_send,
-    },
+    send::{ImapCommandError, ImapCommandOutput, ImapSendOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP SELECT flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxSelectError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxSelectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP SELECT failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP SELECT failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP SELECT failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP SELECT failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP SELECT failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxSelectError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxSelectError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxSelectError);
 
 /// Decoded SELECT (or EXAMINE) response.
 ///
@@ -262,7 +213,7 @@ pub async fn imap_mailbox_select<V: ImapIo>(
     handle: Handle,
     mut mailbox: Mailbox<'_>,
     opts: ImapMailboxSelectOptions,
-) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxSelectError> {
+) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Select {
@@ -272,8 +223,8 @@ pub async fn imap_mailbox_select<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    let completion = out.completed::<ImapMailboxSelectError>()?.code.clone();
+    let mut out = imap_send_ok(io, handle, body).await?;
+    let completion = out.code().cloned();
     let mailbox = ImapMailboxSelectData::from_exchange(&mut out, completion.as_ref());
 
     Ok(out.output(mailbox))
@@ -312,11 +263,12 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::select::*,
+        send::ImapCommandFailure,
     };
 
     fn select(
         steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapMailboxSelectError> {
+    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapCommandError> {
         let opts = ImapMailboxSelectOptions::default();
         let select = imap_mailbox_select(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
         script(select, steps)
@@ -361,8 +313,8 @@ mod tests {
         let reply = b"A1 NO mailbox does not exist\r\n";
         let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxSelectError::No(text) = err else {
-            panic!("expected ImapMailboxSelectError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox does not exist");
     }
@@ -372,8 +324,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxSelectError::Bye(text) = err else {
-            panic!("expected ImapMailboxSelectError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

@@ -96,7 +96,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     auth::AuthMechanism,
@@ -113,25 +113,19 @@ use io_sasl::{
 
 use crate::{
     coroutine::ImapIo,
-    rfc2971::id::ImapServerIdError,
     rfc3501::capability::ImapCapabilityGetError,
     sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
-    send::{ImapSendError, ImapStatusError, imap_command_error},
+    send::{ImapCommandError, ImapStatusError},
 };
 
 /// Failure causes during the SASL SCRAM-SHA-256 flow.
 #[derive(Clone, Debug)]
 pub enum ImapAuthScramSha256Error {
-    /// The server rejected authentication with a tagged NO.
-    No(ImapStatusError),
-    /// The server rejected the AUTHENTICATE command with a tagged BAD.
-    Bad(ImapStatusError),
-    /// The server closed the connection with an untagged BYE.
-    Bye(String),
+    /// The AUTHENTICATE command failed: a NO refuses the credentials,
+    /// a BAD the command.
+    Command(ImapCommandError),
     /// The credentials carry an empty client nonce.
     EmptyNonce,
-    /// The server never returned the final tagged response.
-    MissingTagged,
     /// The server never sent the expected continuation request.
     ExpectedContinuationRequest,
     /// The server returned OK before the mechanism could complete.
@@ -144,26 +138,20 @@ pub enum ImapAuthScramSha256Error {
     /// match, and an exchange ending before that signature was checked
     /// at all.
     Mechanism(SaslScramError),
-    /// The underlying send coroutine failed.
-    Send(ImapSendError),
     /// The follow-up CAPABILITY command failed.
     Capability(ImapCapabilityGetError),
     /// The follow-up ID command failed.
-    ServerId(ImapServerIdError),
+    ServerId(ImapCommandError),
 }
 
 impl fmt::Display for ImapAuthScramSha256Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP AUTHENTICATE SCRAM-SHA-256 failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP AUTHENTICATE SCRAM-SHA-256 failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP AUTHENTICATE SCRAM-SHA-256 failed: BYE {text}"),
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::EmptyNonce => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: client nonce is empty"),
-            Self::MissingTagged => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server did not return a tagged response"),
             Self::ExpectedContinuationRequest => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server did not send the expected continuation request"),
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed"),
-            Self::Send(_) => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
             Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
@@ -173,8 +161,8 @@ impl fmt::Display for ImapAuthScramSha256Error {
 impl Error for ImapAuthScramSha256Error {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::Mechanism(err) => Some(err),
-            Self::Send(err) => Some(err),
             Self::Capability(err) => err.source(),
             Self::ServerId(err) => err.source(),
             _ => None,
@@ -188,9 +176,9 @@ impl From<SaslScramError> for ImapAuthScramSha256Error {
     }
 }
 
-impl From<ImapSendError> for ImapAuthScramSha256Error {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapAuthScramSha256Error {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -200,15 +188,41 @@ impl From<ImapCapabilityGetError> for ImapAuthScramSha256Error {
     }
 }
 
-impl From<ImapServerIdError> for ImapAuthScramSha256Error {
-    fn from(err: ImapServerIdError) -> Self {
-        Self::ServerId(err)
+impl ImapAuthScramSha256Error {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::EmptyNonce
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::EmptyNonce
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
     }
 }
 
-imap_command_error!(ImapAuthScramSha256Error);
-
 impl ImapAuthFailure<SaslScramSha256> for ImapAuthScramSha256Error {
+    const COMMAND: &'static str = "AUTHENTICATE SCRAM-SHA-256";
+
+    fn server_id(err: ImapCommandError) -> Self {
+        Self::ServerId(err)
+    }
+
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest
     }
@@ -286,7 +300,10 @@ pub async fn imap_auth_scram_sha256<V: ImapIo>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString};
+    use alloc::{
+        format,
+        string::{String, ToString},
+    };
 
     use base64_codec::codec::Base64Codec;
     use hmac::{Hmac, KeyInit, Mac};
@@ -301,6 +318,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc7677::auth_scram_sha_256::*,
+        send::ImapCommandFailure,
     };
 
     type HmacSha256 = Hmac<Sha256>;
@@ -410,7 +428,13 @@ mod tests {
         ];
         let err = scram(creds, Default::default(), &steps).unwrap_err();
 
-        assert!(matches!(err, ImapAuthScramSha256Error::No(_)));
+        assert!(matches!(
+            err,
+            ImapAuthScramSha256Error::Command(ImapCommandError {
+                command: "AUTHENTICATE SCRAM-SHA-256",
+                failure: ImapCommandFailure::No(_)
+            })
+        ));
     }
 
     #[test]
@@ -500,8 +524,12 @@ mod tests {
         ];
         let err = scram(creds(), ir(), &steps).unwrap_err();
 
-        let ImapAuthScramSha256Error::Bad(text) = err else {
-            panic!("expected ImapAuthScramSha256Error::Bad, got {err:?}");
+        let ImapAuthScramSha256Error::Command(ImapCommandError {
+            command: "AUTHENTICATE SCRAM-SHA-256",
+            failure: ImapCommandFailure::Bad(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "AUTHENTICATE not enabled");
     }

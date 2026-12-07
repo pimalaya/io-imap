@@ -55,10 +55,6 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::command::CommandBody;
 use io_free::{io::Io, net::Handle};
 use log::trace;
@@ -66,61 +62,15 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::{noop::imap_send_updates, updates::ImapMailboxUpdates},
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error},
+    send::{ImapCommandError, ImapCommandOutput},
 };
-
-/// Failure causes during the IMAP CHECK flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxCheckError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxCheckError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP CHECK failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP CHECK failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP CHECK failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP CHECK failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP CHECK failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxCheckError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxCheckError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxCheckError);
 
 /// Requests a checkpoint of the selected mailbox with `CHECK`, returning
 /// the mailbox updates its response held.
 pub async fn imap_mailbox_check<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapMailboxCheckError> {
+) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
     let body = CommandBody::Check;
     trace!("send IMAP command {body:?}");
 
@@ -137,11 +87,12 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::check::*,
+        send::ImapCommandFailure,
     };
 
     fn check(
         steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapMailboxCheckError> {
+    ) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
         script(imap_mailbox_check(Io::<Imap>::new(), HANDLE), steps)
     }
 
@@ -155,8 +106,8 @@ mod tests {
         let reply = b"A1 NO no mailbox selected\r\n";
         let err = check(&[Write(b"A1 CHECK\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxCheckError::No(text) = err else {
-            panic!("expected ImapMailboxCheckError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -166,8 +117,8 @@ mod tests {
         let reply = b"A1 BAD CHECK syntax error\r\n";
         let err = check(&[Write(b"A1 CHECK\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxCheckError::Bad(text) = err else {
-            panic!("expected ImapMailboxCheckError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "CHECK syntax error");
     }
@@ -176,8 +127,8 @@ mod tests {
     fn bye_returns_bye_error() {
         let err = check(&[Write(b"A1 CHECK\r\n"), Read(b"* BYE going down\r\n")]).unwrap_err();
 
-        let ImapMailboxCheckError::Bye(text) = err else {
-            panic!("expected ImapMailboxCheckError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

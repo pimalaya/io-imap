@@ -37,7 +37,7 @@ capability: std-client
 
 ### Requirement: Every variant of the client error answers both questions
 
-`ImapClientError::status` and `ImapClientError::is_connection_lost` SHALL each match every variant of `ImapClientError` by name, with no wildcard arm, so a variant added later does not compile before it answers both. A variant wrapping a command error SHALL ask that error for its NO or BAD status and for what ends the session: `imap_command_error!` generates both answers for an error of the common shape (`No`, `Bad`, `Bye`, `MissingTagged`), and an error of its own shape (the session, the authentication, the watch, the client-side sort, the streamed bodies, the greeting, STARTTLS, the raw command, LOGOUT) writes them by hand, naming every variant of its own. `is_connection_lost` SHALL first search the source chain for a lost stream, whatever the variant.
+`ImapClientError::status` and `ImapClientError::is_connection_lost` SHALL each match every variant of `ImapClientError` by name, with no wildcard arm, so a variant added later does not compile before it answers both. A variant holding the error of a command SHALL ask that error for its NO or BAD status and for what ends the session: `send::ImapCommandError` answers both (`status`, `is_bye`) for the commands with no failure of their own, and every other error (the commands holding the common one in a `Command` variant, the session, the authentication, the watch, the client-side sort, the streamed bodies, the greeting, STARTTLS, the raw command, LOGOUT) writes its answers by hand, naming every variant of its own, its `Command` variant asking the common error. `is_connection_lost` SHALL first search the source chain for a lost stream, whatever the variant.
 
 #### Scenario: A variant added later
 
@@ -49,9 +49,9 @@ capability: std-client
 - **WHEN** the FETCH of a client-side sort ends on a BYE
 - **THEN** the client error asks the sort error, which asks its FETCH error, and the connection is lost
 
-#### Scenario: A CAPABILITY chained after a login
+#### Scenario: A CAPABILITY or an ID chained after a login
 
-- **WHEN** the CAPABILITY chained after a LOGIN is refused with NO, or answered with a BYE
+- **WHEN** the CAPABILITY or the ID chained after a LOGIN is refused with NO, or answered with a BYE
 - **THEN** the client error gives no status, and the connection is not lost
 
 ### Requirement: The watch stream tells when its mailbox is open
@@ -113,3 +113,13 @@ Once a command failed with an error whose `is_connection_lost` is true, `ImapCli
 ### Requirement: The async client trait tells of a dropped run
 
 The docs of `ImapClientAsync` SHALL say that a `run` future dropped before it completes (a timeout, a `select`) leaves a reply of its command on the stream, and that an implementation SHALL NOT run the next command on that stream: it opens a new one, or refuses with io-free's `RunGuard`, returned as a lost connection.
+
+### Requirement: The client error holds the commands with no failure of their own in one variant
+
+`ImapClientError` SHALL hold the failure of every command with no failure of its own in one variant, `Command(ImapCommandError)`, and one variant for each coroutine error of its own shape, each with a `From`, so `run` takes any coroutine of the crate. A variant holding a coroutine error SHALL print that error's message and return its source: the client error adds no level to the chain.
+
+#### Scenario: Every command refused through a client
+
+- **GIVEN** each command a client runs on the command exchange, answered a NO, a BAD, a BYE, a continuation request in place of its completion, the end of the stream and a response that does not decode
+- **WHEN** its error chain is walked through `source()`
+- **THEN** it reads `IMAP <COMMAND> failed`, with the refusal after it or the send error as its source, naming the command sent; the status is the one of the NO or the BAD, and the connection is lost on the BYE and on the end of the stream only

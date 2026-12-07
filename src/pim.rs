@@ -48,7 +48,7 @@ use crate::rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error;
 use crate::{
     coroutine::ImapSessionIo,
     rfc3501::{
-        append::{ImapMessageAppendError, ImapMessageAppendOptions, imap_message_append},
+        append::{ImapMessageAppendOptions, imap_message_append},
         login::ImapLoginError,
         logout::imap_logout,
         noop::imap_noop,
@@ -58,6 +58,7 @@ use crate::{
         auth_login::ImapAuthLoginError, auth_plain::ImapAuthPlainError,
         auth_xoauth2::ImapAuthXoauth2Error,
     },
+    send::{ImapCommandError, ImapCommandFailure},
     session::{
         ImapSessionOpenError, ImapSessionOpenOptions, ImapSessionTransport, imap_session_connect,
         imap_session_start,
@@ -225,7 +226,12 @@ async fn imap_pim_message_add<S: PimSecret<V>, V: ImapPimVocab>(
             let id = appenduid.map(|(_, uid)| uid.to_string());
             Ok(PimMailMessageAddOutput { id })
         }
-        Err(err @ (ImapMessageAppendError::No(_) | ImapMessageAppendError::Bad(_))) => {
+        Err(
+            err @ ImapCommandError {
+                failure: ImapCommandFailure::No(_) | ImapCommandFailure::Bad(_),
+                ..
+            },
+        ) => {
             backend.session = Some(session);
             Err(PimError::refused(err))
         }
@@ -384,20 +390,22 @@ fn imap_pim_sasl_forget<S: PimSecret<V>, V>(sasl: &ImapPimSasl<S>) {
 /// Whether the server refused the credentials of a session with NO, as
 /// opposed to failing to answer.
 fn imap_pim_auth_refused(err: &ImapSessionOpenError) -> bool {
-    match err {
-        ImapSessionOpenError::Login(ImapLoginError::No(_))
-        | ImapSessionOpenError::AuthLogin(ImapAuthLoginError::No(_))
-        | ImapSessionOpenError::AuthPlain(ImapAuthPlainError::No(_))
-        | ImapSessionOpenError::AuthOauthbearer(
-            ImapAuthOauthbearerError::No(_) | ImapAuthOauthbearerError::NoWithError { .. },
-        )
-        | ImapSessionOpenError::AuthXoauth2(
-            ImapAuthXoauth2Error::No(_) | ImapAuthXoauth2Error::NoWithError { .. },
-        ) => true,
+    let command = match err {
+        ImapSessionOpenError::Login(ImapLoginError::Command(err))
+        | ImapSessionOpenError::AuthLogin(ImapAuthLoginError::Command(err))
+        | ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(err))
+        | ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::Command(err))
+        | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::Command(err)) => err,
         #[cfg(feature = "scram")]
-        ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::No(_)) => true,
-        _ => false,
-    }
+        ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::Command(err)) => err,
+        ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::NoWithError { .. })
+        | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::NoWithError { .. }) => {
+            return true;
+        }
+        _ => return false,
+    };
+
+    matches!(command.failure, ImapCommandFailure::No(_))
 }
 
 /// A mailbox name or a flag IMAP cannot carry.

@@ -57,9 +57,7 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -71,57 +69,11 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{ImapSendBudget, ImapSendError, ImapStatusError, imap_command_error, imap_send_with},
+    send::{ImapCommandError, ImapSendBudget, imap_send_ok_with},
 };
 
 /// The identification parameters of an ID exchange, `None` for `NIL`.
 pub type ImapServerIdParameters = Option<Vec<(IString<'static>, NString<'static>)>>;
-
-/// Failure causes during the IMAP ID flow.
-#[derive(Clone, Debug)]
-pub enum ImapServerIdError {
-    /// The server rejected the ID command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the ID command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapServerIdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP ID failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP ID failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP ID failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP ID failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP ID failed"),
-        }
-    }
-}
-
-impl Error for ImapServerIdError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapServerIdError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapServerIdError);
 
 /// Options for [`imap_server_id`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -137,15 +89,14 @@ pub async fn imap_server_id<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     opts: ImapServerIdOptions,
-) -> Result<ImapServerIdParameters, ImapServerIdError> {
+) -> Result<ImapServerIdParameters, ImapCommandError> {
     let body = CommandBody::Id {
         parameters: opts.parameters,
     };
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
-    out.completed::<ImapServerIdError>()?;
+    let out = imap_send_ok_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
 
     let server_id = out.data.into_iter().rev().find_map(|data| match data {
         Data::Id { parameters } => Some(parameters),
@@ -165,9 +116,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc2971::id::*,
+        send::ImapCommandFailure,
     };
 
-    fn id(steps: &[Step<'_>]) -> Result<ImapServerIdParameters, ImapServerIdError> {
+    fn id(steps: &[Step<'_>]) -> Result<ImapServerIdParameters, ImapCommandError> {
         let opts = ImapServerIdOptions::default();
         script(imap_server_id(Io::<Imap>::new(), HANDLE, opts), steps)
     }
@@ -194,8 +146,8 @@ mod tests {
         let reply = b"A1 NO ID rejected\r\n";
         let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapServerIdError::No(text) = err else {
-            panic!("expected ImapServerIdError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "ID rejected");
     }
@@ -205,8 +157,8 @@ mod tests {
         let reply = b"A1 BAD ID not supported\r\n";
         let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapServerIdError::Bad(text) = err else {
-            panic!("expected ImapServerIdError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "ID not supported");
     }
@@ -216,8 +168,8 @@ mod tests {
         let reply = b"* BYE shutting down\r\n";
         let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapServerIdError::Bye(text) = err else {
-            panic!("expected ImapServerIdError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "shutting down");
     }

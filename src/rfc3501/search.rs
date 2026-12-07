@@ -69,9 +69,9 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32};
+use core::num::NonZeroU32;
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::{
     CommandCodec,
@@ -88,54 +88,8 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP SEARCH flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageSearchError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageSearchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP SEARCH failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP SEARCH failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP SEARCH failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP SEARCH failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP SEARCH failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageSearchError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageSearchError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageSearchError);
 
 /// Options for [`imap_message_search`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -157,7 +111,7 @@ pub async fn imap_message_search<V: ImapIo>(
     handle: Handle,
     criteria: Vec1<SearchKey<'_>>,
     opts: ImapMessageSearchOptions,
-) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageSearchError> {
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapCommandError> {
     let mut command = Command {
         tag: Tag::try_from("A").expect("A is a valid tag"),
         body: CommandBody::Search {
@@ -179,8 +133,7 @@ pub async fn imap_message_search<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageSearchError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
 
     let ids = out.data.drain(..).fold(Vec::new(), |ids, data| match data {
         Data::Search(ids, _) => ids,
@@ -201,19 +154,20 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::search::*,
+        send::ImapCommandFailure,
     };
 
     fn search(
         criteria: Vec1<SearchKey<'static>>,
         uid: bool,
         steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageSearchError> {
+    ) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapCommandError> {
         let opts = ImapMessageSearchOptions { uid };
         let search = imap_message_search(Io::<Imap>::new(), HANDLE, criteria, opts);
         script(search, steps)
     }
 
-    fn all(uid: bool, steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapMessageSearchError> {
+    fn all(uid: bool, steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
         let out = search(Vec1::from(SearchKey::All), uid, steps)?;
         Ok(out.data)
     }
@@ -262,8 +216,8 @@ mod tests {
         ];
         let err = all(false, &steps).unwrap_err();
 
-        let ImapMessageSearchError::No(text) = err else {
-            panic!("expected ImapMessageSearchError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -273,8 +227,8 @@ mod tests {
         let steps = [Write(b"A1 SEARCH ALL\r\n"), Read(b"* BYE going down\r\n")];
         let err = all(false, &steps).unwrap_err();
 
-        let ImapMessageSearchError::Bye(text) = err else {
-            panic!("expected ImapMessageSearchError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

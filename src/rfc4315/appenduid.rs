@@ -90,13 +90,9 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    rfc3501::{append::ImapMessageAppendError, mailbox::encode_inplace},
-    send::imap_send,
+    rfc3501::mailbox::encode_inplace,
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the APPENDUID-only APPEND flow: those of the
-/// buffered APPEND, the command being the same.
-pub type ImapAppendUidError = ImapMessageAppendError;
 
 /// Options for [`imap_append_uid`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -119,7 +115,7 @@ pub async fn imap_append_uid<V: ImapIo>(
     mut mailbox: Mailbox<'_>,
     message: LiteralOrLiteral8<'_>,
     opts: ImapAppendUidOptions,
-) -> Result<Option<(NonZeroU32, NonZeroU32)>, ImapAppendUidError> {
+) -> Result<Option<(NonZeroU32, NonZeroU32)>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Append {
@@ -131,10 +127,10 @@ pub async fn imap_append_uid<V: ImapIo>(
 
     trace!("send IMAP command {}", body.name());
 
-    let out = imap_send(io, handle, body).await?;
+    let out = imap_send_ok(io, handle, body).await?;
 
-    match out.completed::<ImapAppendUidError>()?.code {
-        Some(Code::AppendUid { uid_validity, uid }) => Ok(Some((uid_validity, uid))),
+    match out.code() {
+        Some(Code::AppendUid { uid_validity, uid }) => Ok(Some((*uid_validity, *uid))),
         _ => Ok(None),
     }
 }
@@ -150,9 +146,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc4315::appenduid::*,
+        send::ImapCommandFailure,
     };
 
-    fn append(steps: &[Step<'_>]) -> Result<Option<(NonZeroU32, NonZeroU32)>, ImapAppendUidError> {
+    fn append(steps: &[Step<'_>]) -> Result<Option<(NonZeroU32, NonZeroU32)>, ImapCommandError> {
         let mailbox = "INBOX".try_into().expect("valid mailbox");
         let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(b"x"));
         let opts = ImapAppendUidOptions::default();
@@ -189,8 +186,8 @@ mod tests {
         let reply = b"A1 NO mailbox is read-only\r\n";
         let err = append(&steps(reply)).unwrap_err();
 
-        let ImapAppendUidError::No(text) = err else {
-            panic!("expected ImapAppendUidError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox is read-only");
     }
@@ -199,8 +196,8 @@ mod tests {
     fn bye_returns_bye_error() {
         let err = append(&steps(b"* BYE going down\r\n")).unwrap_err();
 
-        let ImapAppendUidError::Bye(text) = err else {
-            panic!("expected ImapAppendUidError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

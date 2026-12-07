@@ -112,7 +112,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 
 use imap_codec::{
     CommandCodec,
@@ -139,7 +139,10 @@ use crate::{
         fetch_stream::imap_body_request,
         mailbox::encode_inplace,
     },
-    send::{ImapSendBudget, ImapSendError, ImapStatusError, imap_command_error, imap_receive},
+    send::{
+        ImapCommandError, ImapCommandFailure, ImapSendBudget, ImapSendError, ImapStatusError,
+        imap_receive,
+    },
 };
 
 imap_body_request! {
@@ -165,34 +168,20 @@ impl<V: ImapIo + Yields<ImapMessageBodyWrite>> ImapMessageAppendStreamIo for V {
 /// Failure causes during the IMAP APPEND streaming flow.
 #[derive(Clone, Debug)]
 pub enum ImapMessageAppendStreamError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The message source delivered fewer octets than the declared
     /// literal length.
     ShortMessage,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
 }
 
 impl fmt::Display for ImapMessageAppendStreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP APPEND failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP APPEND failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP APPEND failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP APPEND failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::ShortMessage => f.write_str(
                 "IMAP APPEND failed: message source delivered fewer octets than declared",
             ),
-            Self::Send(_) => f.write_str("IMAP APPEND failed"),
         }
     }
 }
@@ -200,27 +189,33 @@ impl fmt::Display for ImapMessageAppendStreamError {
 impl Error for ImapMessageAppendStreamError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::ShortMessage => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapMessageAppendStreamError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapMessageAppendStreamError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-imap_command_error!(ImapMessageAppendStreamError);
-
 impl ImapMessageAppendStreamError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::ShortMessage => None,
+        }
+    }
+
     /// Whether the server closed the session with BYE, or the source
     /// ran short, leaving the literal half sent.
     pub(crate) fn ends_session(&self) -> bool {
         match self {
-            Self::Bye(_) | Self::ShortMessage => true,
-            Self::No(_) | Self::Bad(_) | Self::MissingTagged | Self::Send(_) => false,
+            Self::Command(err) => err.is_bye(),
+            Self::ShortMessage => true,
         }
     }
 }
@@ -258,6 +253,13 @@ pub async fn imap_message_append_stream<V: ImapMessageAppendStreamIo>(
 
     trace!("send IMAP command {body:?}");
 
+    let name = body.name();
+    let failed = |failure| ImapCommandError {
+        command: name,
+        failure,
+    };
+    let broken = |err| failed(ImapCommandFailure::Send(err));
+
     let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
     let command = Command {
         tag: tag.clone(),
@@ -265,18 +267,19 @@ pub async fn imap_message_append_stream<V: ImapMessageAppendStreamIo>(
     };
     let (header, crlf) = header_split(command, len, opts.non_sync);
 
-    io.write_owned(handle, header)
-        .await
-        .map_err(ImapSendError::Net)?;
+    let written = io.write_owned(handle, header).await;
+    written.map_err(|err| broken(ImapSendError::Net(err)))?;
 
     if !opts.non_sync {
         debug!("await append continuation");
         let budget = ImapSendBudget::default();
-        let out = imap_receive(io, handle, tag.clone(), budget).await?;
+        let received = imap_receive(io, handle, tag.clone(), budget).await;
+        let out = received.map_err(broken)?;
 
         if out.continuation_request.is_none() {
-            let status = out.completed::<ImapMessageAppendStreamError>()?;
-            return Err(ImapMessageAppendStreamError::Bad(status.clone().into()));
+            let status = out.completed(name)?;
+            let status = Box::new(status.clone().into());
+            return Err(failed(ImapCommandFailure::Bad(status)).into());
         }
     }
 
@@ -286,17 +289,16 @@ pub async fn imap_message_append_stream<V: ImapMessageAppendStreamIo>(
     match body.await {
         Ok(()) => {}
         Err(NetError::Eof) => return Err(ImapMessageAppendStreamError::ShortMessage),
-        Err(err) => return Err(ImapSendError::Net(err).into()),
+        Err(err) => return Err(broken(ImapSendError::Net(err)).into()),
     }
 
-    io.write_owned(handle, crlf)
-        .await
-        .map_err(ImapSendError::Net)?;
+    let written = io.write_owned(handle, crlf).await;
+    written.map_err(|err| broken(ImapSendError::Net(err)))?;
 
-    let out = imap_receive(io, handle, tag, ImapSendBudget::default()).await?;
-    let completion = out.completed::<ImapMessageAppendStreamError>()?;
+    let received = imap_receive(io, handle, tag, ImapSendBudget::default()).await;
+    let out = received.map_err(broken)?;
 
-    let appenduid = match completion.code {
+    let appenduid = match out.completed(name)?.code {
         Some(Code::AppendUid { uid_validity, uid }) => Some((uid_validity.get(), uid.get())),
         _ => None,
     };
@@ -348,12 +350,16 @@ fn header_split(command: Command<'_>, len: u32, non_sync: bool) -> (Vec<u8>, Vec
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
+    use alloc::{
+        string::{String, ToString},
+        vec,
+    };
 
     use imap_codec::imap_types::response::StatusKind;
     use io_free::io::Io;
 
     use crate::{
+        client::ImapClientError,
         coroutine::script::HANDLE,
         rfc3501::{
             append_stream::*,
@@ -417,8 +423,12 @@ mod tests {
 
         assert_eq!("IMAP APPEND failed: NO over quota", err.to_string());
 
-        let ImapMessageAppendStreamError::No(status) = err else {
-            panic!("expected ImapMessageAppendStreamError::No, got {err:?}");
+        let ImapMessageAppendStreamError::Command(ImapCommandError {
+            command: "APPEND",
+            failure: ImapCommandFailure::No(status),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(StatusKind::No, status.kind);
         assert_eq!(Some(Code::OverQuota), status.code);
@@ -449,8 +459,12 @@ mod tests {
         ];
         let err = append(Default::default(), &steps).unwrap_err();
 
-        let ImapMessageAppendStreamError::Bye(text) = err else {
-            panic!("expected ImapMessageAppendStreamError::Bye, got {err:?}");
+        let ImapMessageAppendStreamError::Command(ImapCommandError {
+            command: "APPEND",
+            failure: ImapCommandFailure::Bye(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "shutting down");
     }
@@ -481,7 +495,131 @@ mod tests {
         ];
         let err = append(Default::default(), &steps).unwrap_err();
 
-        assert!(matches!(err, ImapMessageAppendStreamError::Bad(_)));
+        assert!(matches!(
+            err,
+            ImapMessageAppendStreamError::Command(ImapCommandError {
+                command: "APPEND",
+                failure: ImapCommandFailure::Bad(_)
+            })
+        ));
+    }
+
+    /// The script failing an APPEND, the messages of its error, the kind
+    /// of its status and whether the connection is lost.
+    type Failure<'a> = (Vec<Step<'a>>, &'a [&'a str], Option<StatusKind>, bool);
+
+    /// A failed streamed APPEND names the command and says each level
+    /// once, before its literal and after it; the client reads its status
+    /// and its lost connection.
+    #[test]
+    fn a_failed_append_names_itself_and_says_each_level_once() {
+        const NO: Option<StatusKind> = Some(StatusKind::No);
+        const BAD: Option<StatusKind> = Some(StatusKind::Bad);
+
+        let refused = |reply| vec![Write(b"A1 APPEND INBOX {15}\r\n"), Read(reply)];
+        let sent = |reply| {
+            vec![
+                Write(b"A1 APPEND INBOX {15}\r\n"),
+                Read(b"+ go\r\n"),
+                Upload(15),
+                Write(b"\r\n"),
+                Read(reply),
+            ]
+        };
+
+        let rows: [Failure<'_>; 11] = [
+            (
+                refused(b"A1 NO [OVERQUOTA] refused\r\n"),
+                &["IMAP APPEND failed: NO refused"],
+                NO,
+                false,
+            ),
+            (
+                refused(b"A1 BAD refused\r\n"),
+                &["IMAP APPEND failed: BAD refused"],
+                BAD,
+                false,
+            ),
+            (
+                refused(b"* BYE going down\r\n"),
+                &["IMAP APPEND failed: BYE going down"],
+                None,
+                true,
+            ),
+            (
+                refused(b""),
+                &[
+                    "IMAP APPEND failed",
+                    "Reached unexpected EOF on IMAP stream",
+                ],
+                None,
+                true,
+            ),
+            (
+                refused(b"A1 ?\r\n"),
+                &["IMAP APPEND failed", "Decode IMAP response error"],
+                None,
+                false,
+            ),
+            (
+                sent(b"A1 NO [OVERQUOTA] refused\r\n"),
+                &["IMAP APPEND failed: NO refused"],
+                NO,
+                false,
+            ),
+            (
+                sent(b"A1 BAD refused\r\n"),
+                &["IMAP APPEND failed: BAD refused"],
+                BAD,
+                false,
+            ),
+            (
+                sent(b"* BYE going down\r\n"),
+                &["IMAP APPEND failed: BYE going down"],
+                None,
+                true,
+            ),
+            (
+                sent(b"+ go ahead\r\n"),
+                &["IMAP APPEND failed: server did not return a tagged response"],
+                None,
+                false,
+            ),
+            (
+                sent(b""),
+                &[
+                    "IMAP APPEND failed",
+                    "Reached unexpected EOF on IMAP stream",
+                ],
+                None,
+                true,
+            ),
+            (
+                sent(b"A1 ?\r\n"),
+                &["IMAP APPEND failed", "Decode IMAP response error"],
+                None,
+                false,
+            ),
+        ];
+
+        for (steps, messages, status, lost) in rows {
+            let err = append(Default::default(), &steps).unwrap_err();
+            let mut chain: Vec<String> = Vec::new();
+            let mut level: Option<&dyn Error> = Some(&err);
+
+            while let Some(err) = level {
+                chain.push(err.to_string());
+                level = err.source();
+            }
+
+            assert_eq!(messages, chain, "{err:?}");
+
+            let err = ImapClientError::from(err);
+            let kind = err.status().map(|status| status.kind);
+
+            assert_eq!(status, kind, "status of {err:?}");
+            assert_eq!(lost, err.is_connection_lost(), "lost on {err:?}");
+        }
     }
 
     /// The completion's bytes are read up to its line end: what follows

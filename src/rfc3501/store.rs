@@ -139,9 +139,9 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32};
+use core::num::NonZeroU32;
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -156,57 +156,8 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{
-        ImapCommandOutput, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
-        imap_send,
-    },
+    send::{ImapCommandError, ImapCommandOutput, ImapSendOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP STORE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageStoreError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP STORE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP STORE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP STORE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP STORE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP STORE failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageStoreError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageStoreError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageStoreError);
 
 /// Options for the IMAP STORE coroutines.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -224,10 +175,8 @@ pub async fn imap_message_store<V: ImapIo>(
     kind: StoreType,
     flags: Vec<Flag<'_>>,
     opts: ImapMessageStoreOptions,
-) -> Result<
-    ImapCommandOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>>,
-    ImapMessageStoreError,
-> {
+) -> Result<ImapCommandOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>>, ImapCommandError>
+{
     let response = StoreResponse::Answer;
     let mut out = store(io, handle, sequence_set, kind, response, flags, opts).await?;
 
@@ -250,7 +199,7 @@ pub async fn imap_message_store_silent<V: ImapIo>(
     kind: StoreType,
     flags: Vec<Flag<'_>>,
     opts: ImapMessageStoreOptions,
-) -> Result<(), ImapMessageStoreError> {
+) -> Result<(), ImapCommandError> {
     let response = StoreResponse::Silent;
     store(io, handle, sequence_set, kind, response, flags, opts).await?;
     Ok(())
@@ -265,7 +214,7 @@ async fn store<V: ImapIo>(
     response: StoreResponse,
     flags: Vec<Flag<'_>>,
     opts: ImapMessageStoreOptions,
-) -> Result<ImapSendOutput, ImapMessageStoreError> {
+) -> Result<ImapSendOutput, ImapCommandError> {
     let body = CommandBody::Store {
         modifiers: Default::default(),
         sequence_set,
@@ -277,9 +226,7 @@ async fn store<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageStoreError>()?;
-    Ok(out)
+    imap_send_ok(io, handle, body).await
 }
 
 #[cfg(test)]
@@ -294,6 +241,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::store::*,
+        send::ImapCommandFailure,
     };
 
     fn opts(uid: bool) -> ImapMessageStoreOptions {
@@ -304,7 +252,7 @@ mod tests {
         sequence_set: &str,
         uid: bool,
         steps: &[Step<'_>],
-    ) -> Result<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>, ImapMessageStoreError> {
+    ) -> Result<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>, ImapCommandError> {
         let sequence_set = sequence_set.try_into().expect("valid sequence set");
         let flags = vec![Flag::Seen];
         let io = Io::<Imap>::new();
@@ -353,8 +301,8 @@ mod tests {
         ];
         let err = echo("1", false, &steps).unwrap_err();
 
-        let ImapMessageStoreError::No(text) = err else {
-            panic!("expected ImapMessageStoreError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox is read-only");
     }

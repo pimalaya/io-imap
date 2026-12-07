@@ -58,76 +58,26 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::command::CommandBody;
 use io_free::{io::Io, net::Handle};
 use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    rfc3501::create::imap_send_ok,
-    send::{ImapSendError, ImapStatusError, imap_command_error},
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP UNSELECT flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxUnselectError {
-    /// The server rejected the UNSELECT command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the UNSELECT command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxUnselectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP UNSELECT failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP UNSELECT failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP UNSELECT failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP UNSELECT failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP UNSELECT failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxUnselectError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxUnselectError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxUnselectError);
 
 /// Unselects the selected mailbox with `UNSELECT`, without expunging its
 /// `\Deleted` messages.
 pub async fn imap_mailbox_unselect<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<(), ImapMailboxUnselectError> {
+) -> Result<(), ImapCommandError> {
     let body = CommandBody::Unselect;
     trace!("send IMAP command {body:?}");
 
-    imap_send_ok(io, handle, body).await
+    imap_send_ok(io, handle, body).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -140,9 +90,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3691::unselect::*,
+        send::ImapCommandFailure,
     };
 
-    fn unselect(steps: &[Step<'_>]) -> Result<(), ImapMailboxUnselectError> {
+    fn unselect(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
         script(imap_mailbox_unselect(Io::<Imap>::new(), HANDLE), steps)
     }
 
@@ -157,8 +108,8 @@ mod tests {
         let reply = b"A1 NO no mailbox selected\r\n";
         let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxUnselectError::No(text) = err else {
-            panic!("expected ImapMailboxUnselectError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -168,8 +119,8 @@ mod tests {
         let reply = b"A1 BAD UNSELECT not supported\r\n";
         let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxUnselectError::Bad(text) = err else {
-            panic!("expected ImapMailboxUnselectError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "UNSELECT not supported");
     }
@@ -179,8 +130,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxUnselectError::Bye(text) = err else {
-            panic!("expected ImapMailboxUnselectError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

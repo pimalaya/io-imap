@@ -59,10 +59,6 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::{
     command::CommandBody,
     mailbox::{ListMailbox, Mailbox},
@@ -76,54 +72,8 @@ use crate::{
         list::{ImapMailboxListing, imap_send_listing},
         mailbox::{encode_inplace, encode_list_inplace},
     },
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error},
+    send::{ImapCommandError, ImapCommandOutput},
 };
-
-/// Failure causes during the IMAP LSUB flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxLsubError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxLsubError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP LSUB failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP LSUB failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP LSUB failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP LSUB failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP LSUB failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxLsubError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxLsubError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxLsubError);
 
 /// Lists the subscribed mailboxes matching `mailbox_wildcard` under
 /// `reference` with `LSUB`.
@@ -132,7 +82,7 @@ pub async fn imap_mailbox_lsub<V: ImapIo>(
     handle: Handle,
     mut reference: Mailbox<'_>,
     mut mailbox_wildcard: ListMailbox<'_>,
-) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapMailboxLsubError> {
+) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapCommandError> {
     encode_inplace(&mut reference);
     encode_list_inplace(&mut mailbox_wildcard);
 
@@ -156,11 +106,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::lsub::*,
+        send::ImapCommandFailure,
     };
 
-    fn lsub(
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapMailboxLsubError> {
+    fn lsub(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapCommandError> {
         let reference = "".try_into().expect("valid reference");
         let pattern = "*".try_into().expect("valid pattern");
         script(
@@ -195,8 +144,8 @@ mod tests {
         let reply = b"A1 NO not allowed\r\n";
         let err = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxLsubError::No(text) = err else {
-            panic!("expected ImapMailboxLsubError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "not allowed");
     }
@@ -206,8 +155,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxLsubError::Bye(text) = err else {
-            panic!("expected ImapMailboxLsubError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

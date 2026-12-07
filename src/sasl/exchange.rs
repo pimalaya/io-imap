@@ -5,7 +5,7 @@
 //!
 //! Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-6.2.2>
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 
 use imap_codec::{
     AuthenticateDataCodec,
@@ -23,9 +23,12 @@ use log::{debug, trace};
 
 use crate::{
     coroutine::ImapIo,
-    rfc2971::id::{ImapServerIdError, ImapServerIdOptions, imap_server_id},
+    rfc2971::id::{ImapServerIdOptions, imap_server_id},
     rfc3501::capability::{ImapCapabilityGetError, capability_from, imap_capability_get},
-    send::{ImapCommandError, ImapSendBudget, ImapStatusError, imap_send_message, imap_send_with},
+    send::{
+        ImapCommandError, ImapCommandFailure, ImapSendBudget, ImapStatusError, imap_send_message,
+        imap_send_with,
+    },
 };
 
 /// The ID parameters sent after authentication: an empty list sends
@@ -33,16 +36,30 @@ use crate::{
 pub(crate) type ImapAutoId = Option<Vec<(IString<'static>, NString<'static>)>>;
 
 /// How the error of an AUTHENTICATE coroutine reports its failures.
+///
+/// The failure of the command itself converts into it; the failure of
+/// the ID chained after it is the same type and never converts: it goes
+/// through [`server_id`](Self::server_id).
 pub(crate) trait ImapAuthFailure<M: SaslCoroutine>:
-    ImapCommandError + From<M::Error> + From<ImapCapabilityGetError> + From<ImapServerIdError>
+    From<ImapCommandError> + From<M::Error> + From<ImapCapabilityGetError>
 {
+    /// The command as its failure names it, such as `AUTHENTICATE PLAIN`.
+    const COMMAND: &'static str;
+
+    /// The ID chained after the authentication failed.
+    fn server_id(err: ImapCommandError) -> Self;
+
     /// The server refused the exchange with NO.
     ///
     /// A mechanism holding why (the JSON of a rejected token, sent in a
     /// challenge) gives it up once told the exchange is over.
     fn refused(mechanism: &mut M, status: ImapStatusError) -> Self {
         let _ = mechanism;
-        Self::no(status)
+
+        Self::from(ImapCommandError {
+            command: Self::COMMAND,
+            failure: ImapCommandFailure::No(Box::new(status)),
+        })
     }
 
     /// The server completed the command without the continuation request
@@ -101,6 +118,13 @@ where
     E: ImapAuthFailure<M>,
 {
     let budget = ImapSendBudget::PRE_AUTH;
+    let failed = |failure| {
+        E::from(ImapCommandError {
+            command: E::COMMAND,
+            failure,
+        })
+    };
+
     let payload = sasl_resume::<M, E>(&mut mechanism, SaslArg::None)?;
 
     let (initial_response, mut pending) = match payload {
@@ -116,12 +140,13 @@ where
     };
 
     trace!("send IMAP command {}", body.name());
-    let mut out = imap_send_with(io, handle, body, budget).await?;
+    let sent = imap_send_with(io, handle, body, budget).await;
+    let mut out = sent.map_err(|err| failed(ImapCommandFailure::Send(err)))?;
     let mut first = true;
 
     loop {
         if let Some(bye) = &out.bye {
-            return Err(E::bye(bye.text.to_string()));
+            return Err(failed(ImapCommandFailure::Bye(bye.text.to_string())));
         }
 
         if let Some(cr) = out.continuation_request.take() {
@@ -136,7 +161,8 @@ where
             debug!("send authentication data");
             let data = AuthenticateData::r#continue(payload);
             let codec = AuthenticateDataCodec::new();
-            out = imap_send_message(io, handle, &codec, &data, out.tag, budget).await?;
+            let sent = imap_send_message(io, handle, &codec, &data, out.tag, budget).await;
+            out = sent.map_err(|err| failed(ImapCommandFailure::Send(err)))?;
             first = false;
             continue;
         }
@@ -144,7 +170,7 @@ where
         let Some(tagged) = &out.tagged else {
             return Err(match first {
                 true => E::expected_continuation(),
-                false => E::missing_tagged(),
+                false => failed(ImapCommandFailure::MissingTagged),
             });
         };
 
@@ -157,35 +183,38 @@ where
                 let status = tagged.body.clone().into();
                 return Err(E::refused(&mut mechanism, status));
             }
-            StatusKind::Bad => return Err(E::bad(tagged.body.clone().into())),
+            StatusKind::Bad => {
+                let status = Box::new(tagged.body.clone().into());
+                return Err(failed(ImapCommandFailure::Bad(status)));
+            }
         }
 
         sasl_resume::<M, E>(&mut mechanism, SaslArg::Done)?;
 
         let observed = capability_from(tagged.body.code.as_ref(), &out);
-        return imap_auth_done(
-            io,
-            handle,
-            observed,
-            policy.ensure_capabilities,
-            policy.auto_id,
-        )
-        .await;
+        let ensure = policy.ensure_capabilities;
+
+        return imap_auth_done(io, handle, observed, ensure, policy.auto_id, E::server_id).await;
     }
 }
 
 /// Ends a successful authentication: fetches the capabilities when asked
 /// and none were observed, then sends ID when asked.
+///
+/// A failed ID is handed to `server_id`, never converted: its error is
+/// the type of a failed command, which the caller holds for its own
+/// command too.
 pub(crate) async fn imap_auth_done<V, E>(
     io: Io<V>,
     handle: Handle,
     observed: Option<Vec<Capability<'static>>>,
     ensure_capabilities: bool,
     auto_id: ImapAutoId,
+    server_id: fn(ImapCommandError) -> E,
 ) -> Result<Vec<Capability<'static>>, E>
 where
     V: ImapIo,
-    E: From<ImapCapabilityGetError> + From<ImapServerIdError>,
+    E: From<ImapCapabilityGetError>,
 {
     debug!("authenticated");
     let mut capability = observed.unwrap_or_default();
@@ -198,7 +227,8 @@ where
     if let Some(parameters) = auto_id {
         debug!("send id");
         let parameters = (!parameters.is_empty()).then_some(parameters);
-        imap_server_id(io, handle, ImapServerIdOptions { parameters }).await?;
+        let id = imap_server_id(io, handle, ImapServerIdOptions { parameters }).await;
+        id.map_err(server_id)?;
     }
 
     Ok(capability)

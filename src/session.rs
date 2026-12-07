@@ -115,7 +115,7 @@ use crate::{
     rfc3501::{authenticate::*, capability::*, greeting::*, login::*, starttls::*},
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    send::{ImapCommandError, ImapStatusError},
+    send::ImapStatusError,
 };
 
 /// Failure causes while opening an IMAP session.
@@ -694,6 +694,7 @@ mod tests {
             Imap,
             script::{HANDLE, Step, Step::*, script},
         },
+        send::{ImapCommandError, ImapCommandFailure},
         session::*,
     };
 
@@ -909,8 +910,12 @@ mod tests {
         ];
         let err = open(tcp(), Some(sasl.into()), opts, &steps).unwrap_err();
 
-        let ImapSessionOpenError::AuthPlain(ImapAuthPlainError::No(status)) = err else {
-            panic!("expected ImapAuthPlainError::No, got {err:?}");
+        let ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(ImapCommandError {
+            command: "AUTHENTICATE PLAIN",
+            failure: ImapCommandFailure::No(status),
+        })) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(status.text, "account disabled");
     }

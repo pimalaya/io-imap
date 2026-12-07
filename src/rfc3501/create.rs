@@ -59,10 +59,6 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
 use io_free::{io::Io, net::Handle};
 use log::trace;
@@ -70,80 +66,21 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::mailbox::encode_inplace,
-    send::{ImapCommandError, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP CREATE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxCreateError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxCreateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP CREATE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP CREATE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP CREATE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP CREATE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP CREATE failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxCreateError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxCreateError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxCreateError);
 
 /// Creates `mailbox` with `CREATE`.
 pub async fn imap_mailbox_create<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     mut mailbox: Mailbox<'_>,
-) -> Result<(), ImapMailboxCreateError> {
+) -> Result<(), ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Create { mailbox };
     trace!("send IMAP command {body:?}");
 
-    imap_send_ok(io, handle, body).await
-}
-
-/// Sends `body` and returns nothing on its tagged OK, or the error of its
-/// BYE, of its NO or BAD, or of its missing completion.
-///
-/// Shared by the commands returning nothing: CREATE, DELETE, RENAME,
-/// SUBSCRIBE, UNSUBSCRIBE, CLOSE and UNSELECT.
-pub(crate) async fn imap_send_ok<V: ImapIo, E: ImapCommandError>(
-    io: Io<V>,
-    handle: Handle,
-    body: CommandBody<'_>,
-) -> Result<(), E> {
-    imap_send(io, handle, body).await?.completed::<E>()?;
+    imap_send_ok(io, handle, body).await?;
     Ok(())
 }
 
@@ -157,9 +94,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::create::*,
+        send::ImapCommandFailure,
     };
 
-    fn create(steps: &[Step<'_>]) -> Result<(), ImapMailboxCreateError> {
+    fn create(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
         let mailbox = "Archive".try_into().expect("valid mailbox");
         script(
             imap_mailbox_create(Io::<Imap>::new(), HANDLE, mailbox),
@@ -178,8 +116,8 @@ mod tests {
         let reply = b"A1 NO mailbox already exists\r\n";
         let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxCreateError::No(text) = err else {
-            panic!("expected ImapMailboxCreateError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox already exists");
     }
@@ -189,8 +127,8 @@ mod tests {
         let reply = b"A1 BAD CREATE syntax error\r\n";
         let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxCreateError::Bad(text) = err else {
-            panic!("expected ImapMailboxCreateError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "CREATE syntax error");
     }
@@ -200,8 +138,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxCreateError::Bye(text) = err else {
-            panic!("expected ImapMailboxCreateError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

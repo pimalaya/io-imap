@@ -32,12 +32,12 @@ The untagged responses read between `DONE` and its tagged completion SHALL be ha
 
 ### Requirement: IDLE handles a BYE and an undecodable line as a send does
 
-A BYE read while idling SHALL end the coroutine with `ImapIdleError::Bye` carrying the server's text. An untagged response that does not decode SHALL be skipped.
+A BYE read while idling SHALL end the coroutine with the `Command` variant of `ImapIdleError`, its failure a `Bye` carrying the server's text and its command `IDLE`. An untagged response that does not decode SHALL be skipped.
 
 #### Scenario: Autologout
 
 - **WHEN** an idling coroutine reads `* BYE Autologout`
-- **THEN** it fails with `Bye` and the text `Autologout`
+- **THEN** it fails with a `Bye` failure and the text `Autologout`
 
 #### Scenario: Undecodable untagged line
 

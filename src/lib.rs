@@ -40,7 +40,7 @@
 //! Public functions follow the Imap-Target-Verb naming scheme in snake
 //! case (`imap_mailbox_create`, `imap_message_fetch_stream`), their
 //! types in camel case with Options, Error and Output companions
-//! (`ImapMailboxCreateError`).
+//! (`ImapMessageFetchError`).
 //!
 //! ## The coroutine contract
 //!
@@ -82,6 +82,12 @@
 //! [`send::imap_send_message`] with the tag of the command they continue,
 //! and [`send::imap_receive`] reads the response of a command whose bytes
 //! were written apart (the streamed APPEND).
+//!
+//! A command with no failure of its own fails with
+//! [`send::ImapCommandError`], which names the command and holds how it
+//! failed, a [`send::ImapCommandFailure`]: a NO or BAD, a BYE, a missing
+//! completion, or the exchange. A command with a failure of its own
+//! declares an error holding that one in a `Command` variant.
 //!
 //! ## Authentication
 //!

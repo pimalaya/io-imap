@@ -59,78 +59,29 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
 use io_free::{io::Io, net::Handle};
 use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    rfc3501::{create::imap_send_ok, mailbox::encode_inplace},
-    send::{ImapSendError, ImapStatusError, imap_command_error},
+    rfc3501::mailbox::encode_inplace,
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP UNSUBSCRIBE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxUnsubscribeError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxUnsubscribeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP UNSUBSCRIBE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP UNSUBSCRIBE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP UNSUBSCRIBE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP UNSUBSCRIBE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP UNSUBSCRIBE failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxUnsubscribeError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxUnsubscribeError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxUnsubscribeError);
 
 /// Removes `mailbox` from the subscription list with `UNSUBSCRIBE`.
 pub async fn imap_mailbox_unsubscribe<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     mut mailbox: Mailbox<'_>,
-) -> Result<(), ImapMailboxUnsubscribeError> {
+) -> Result<(), ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Unsubscribe { mailbox };
     trace!("send IMAP command {body:?}");
 
-    imap_send_ok(io, handle, body).await
+    imap_send_ok(io, handle, body).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,9 +94,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::unsubscribe::*,
+        send::ImapCommandFailure,
     };
 
-    fn unsubscribe(steps: &[Step<'_>]) -> Result<(), ImapMailboxUnsubscribeError> {
+    fn unsubscribe(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
         let mailbox = "Archive".try_into().expect("valid mailbox");
         script(
             imap_mailbox_unsubscribe(Io::<Imap>::new(), HANDLE, mailbox),
@@ -165,8 +117,8 @@ mod tests {
         let steps = [Write(b"A1 UNSUBSCRIBE Archive\r\n"), Read(reply)];
         let err = unsubscribe(&steps).unwrap_err();
 
-        let ImapMailboxUnsubscribeError::No(text) = err else {
-            panic!("expected ImapMailboxUnsubscribeError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "not subscribed");
     }
@@ -177,8 +129,8 @@ mod tests {
         let steps = [Write(b"A1 UNSUBSCRIBE Archive\r\n"), Read(reply)];
         let err = unsubscribe(&steps).unwrap_err();
 
-        let ImapMailboxUnsubscribeError::Bye(text) = err else {
-            panic!("expected ImapMailboxUnsubscribeError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

@@ -116,9 +116,9 @@ use crate::{
     coroutine::ImapIo,
     rfc3501::{
         fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
-        search::{ImapMessageSearchError, ImapMessageSearchOptions, imap_message_search},
+        search::{ImapMessageSearchOptions, imap_message_search},
     },
-    send::{ImapCommandError, ImapCommandOutput, ImapSendError, ImapStatusError, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, ImapStatusError, imap_send_ok},
 };
 
 /// FETCH chunk size for the fallback, matching the legacy imap-client.
@@ -127,22 +127,14 @@ const MAX_CHUNK: usize = 255;
 /// Failure causes during the IMAP SORT flow.
 #[derive(Clone, Debug)]
 pub enum ImapMessageSortError {
-    /// The server rejected the SORT command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the SORT command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
+    /// The SORT command failed.
+    Command(ImapCommandError),
     /// The server returned OK without any SORT data.
     MissingData,
     /// A chunk of searched ids could not form a valid sequence set.
     InvalidSequenceSet,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
     /// The SEARCH step of the fallback failed.
-    Search(ImapMessageSearchError),
+    Search(ImapCommandError),
     /// The FETCH step of the fallback failed.
     Fetch(ImapMessageFetchError),
 }
@@ -150,17 +142,11 @@ pub enum ImapMessageSortError {
 impl fmt::Display for ImapMessageSortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP SORT failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP SORT failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP SORT failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP SORT failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::MissingData => f.write_str("IMAP SORT failed: server did not return any data"),
             Self::InvalidSequenceSet => {
                 f.write_str("IMAP SORT failed: could not build the fetch sequence set")
             }
-            Self::Send(_) => f.write_str("IMAP SORT failed"),
             Self::Search(err) => fmt::Display::fmt(err, f),
             Self::Fetch(err) => fmt::Display::fmt(err, f),
         }
@@ -170,23 +156,18 @@ impl fmt::Display for ImapMessageSortError {
 impl Error for ImapMessageSortError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            Self::Search(err) => err.source(),
+            Self::Command(err) | Self::Search(err) => err.source(),
             Self::Fetch(err) => err.source(),
-            _ => None,
+            Self::MissingData | Self::InvalidSequenceSet => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapMessageSortError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-impl From<ImapMessageSearchError> for ImapMessageSortError {
-    fn from(err: ImapMessageSearchError) -> Self {
-        Self::Search(err)
+/// The failure of the SORT command itself: the SEARCH of the fallback
+/// fails with the same type, and is mapped to `Search` by name.
+impl From<ImapCommandError> for ImapMessageSortError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -196,49 +177,24 @@ impl From<ImapMessageFetchError> for ImapMessageSortError {
     }
 }
 
-impl ImapCommandError for ImapMessageSortError {
-    fn no(status: ImapStatusError) -> Self {
-        Self::No(status)
-    }
-
-    fn bad(status: ImapStatusError) -> Self {
-        Self::Bad(status)
-    }
-
-    fn bye(text: String) -> Self {
-        Self::Bye(text)
-    }
-
-    fn missing_tagged() -> Self {
-        Self::MissingTagged
-    }
-
+impl ImapMessageSortError {
     /// The status of the NO or BAD that refused the SORT, or the SEARCH
     /// or FETCH of its fallback.
-    fn status(&self) -> Option<&ImapStatusError> {
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
         match self {
-            Self::No(status) | Self::Bad(status) => Some(status),
-            Self::Search(err) => err.status(),
+            Self::Command(err) | Self::Search(err) => err.status(),
             Self::Fetch(err) => err.status(),
-            Self::Bye(_)
-            | Self::MissingTagged
-            | Self::MissingData
-            | Self::InvalidSequenceSet
-            | Self::Send(_) => None,
+            Self::MissingData | Self::InvalidSequenceSet => None,
         }
     }
 
-    fn is_bye(&self) -> bool {
+    /// Whether the server closed the session with BYE, on the SORT or on
+    /// the SEARCH or FETCH of its fallback.
+    pub(crate) fn is_bye(&self) -> bool {
         match self {
-            Self::Bye(_) => true,
-            Self::Search(err) => err.is_bye(),
+            Self::Command(err) | Self::Search(err) => err.is_bye(),
             Self::Fetch(err) => err.is_bye(),
-            Self::No(_)
-            | Self::Bad(_)
-            | Self::MissingTagged
-            | Self::MissingData
-            | Self::InvalidSequenceSet
-            | Self::Send(_) => false,
+            Self::MissingData | Self::InvalidSequenceSet => false,
         }
     }
 }
@@ -286,8 +242,7 @@ pub async fn imap_message_sort<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageSortError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
 
     let ids = out.data.drain(..).fold(None, |ids, data| match data {
         Data::Sort(found, _) => Some(found),
@@ -308,7 +263,8 @@ async fn sort_locally<V: ImapIo>(
     uid: bool,
 ) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageSortError> {
     let opts = ImapMessageSearchOptions { uid };
-    let search = imap_message_search(io, handle, search_criteria, opts).await?;
+    let searched = imap_message_search(io, handle, search_criteria, opts).await;
+    let search = searched.map_err(ImapMessageSortError::Search)?;
 
     let mut output = ImapCommandOutput {
         data: Vec::new(),
@@ -658,6 +614,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc5256::sort::*,
+        send::ImapCommandFailure,
     };
 
     std::thread_local! {
@@ -742,8 +699,12 @@ mod tests {
         ];
         let err = sort(arrival(false), Default::default(), &steps).unwrap_err();
 
-        let ImapMessageSortError::No(text) = err else {
-            panic!("expected ImapMessageSortError::No, got {err:?}");
+        let ImapMessageSortError::Command(ImapCommandError {
+            command: "SORT",
+            failure: ImapCommandFailure::No(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "no mailbox selected");
     }
@@ -836,8 +797,12 @@ mod tests {
         ];
         let err = fallback(false, &steps).unwrap_err();
 
-        let ImapMessageSortError::Fetch(ImapMessageFetchError::No(status)) = err else {
-            panic!("expected ImapMessageFetchError::No, got {err:?}");
+        let ImapMessageSortError::Fetch(ImapMessageFetchError::Command(ImapCommandError {
+            command: "FETCH",
+            failure: ImapCommandFailure::No(status),
+        })) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(status.code_bytes().as_deref(), Some(&b"UNAVAILABLE"[..]));
     }

@@ -67,10 +67,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{string::ToString, vec::Vec};
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -84,45 +81,30 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    rfc2971::id::ImapServerIdError,
     rfc3501::capability::{ImapCapabilityGetError, capability_from},
     sasl::exchange::imap_auth_done,
-    send::{ImapSendBudget, ImapSendError, ImapStatusError, imap_command_error, imap_send_with},
+    send::{ImapCommandError, ImapSendBudget, ImapStatusError, imap_send_ok_with},
 };
 
 /// Failure causes during the IMAP LOGIN flow.
 #[derive(Clone, Debug)]
 pub enum ImapLoginError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
+    /// The LOGIN command failed: a NO refuses the credentials.
+    Command(ImapCommandError),
     /// The user or password failed imap-types validation: a NUL, which
     /// no IMAP string carries. Nothing was written.
     InvalidCredentials(ValidationError),
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
     /// The post-login CAPABILITY round-trip failed.
     Capability(ImapCapabilityGetError),
     /// The post-login ID round-trip failed.
-    ServerId(ImapServerIdError),
+    ServerId(ImapCommandError),
 }
 
 impl fmt::Display for ImapLoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP LOGIN failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP LOGIN failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP LOGIN failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP LOGIN failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::InvalidCredentials(_) => f.write_str("Invalid IMAP LOGIN credentials"),
-            Self::Send(_) => f.write_str("IMAP LOGIN failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
             Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
@@ -132,18 +114,17 @@ impl fmt::Display for ImapLoginError {
 impl Error for ImapLoginError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::InvalidCredentials(err) => Some(err),
-            Self::Send(err) => Some(err),
             Self::Capability(err) => err.source(),
             Self::ServerId(err) => err.source(),
-            _ => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapLoginError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapLoginError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -153,13 +134,23 @@ impl From<ImapCapabilityGetError> for ImapLoginError {
     }
 }
 
-impl From<ImapServerIdError> for ImapLoginError {
-    fn from(err: ImapServerIdError) -> Self {
-        Self::ServerId(err)
+impl ImapLoginError {
+    /// The status of the NO or BAD that refused the LOGIN.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => false,
+        }
     }
 }
-
-imap_command_error!(ImapLoginError);
 
 /// Optional post-authentication round-trips.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -201,11 +192,13 @@ pub async fn imap_login<V: ImapIo>(
 
     trace!("send IMAP command {}", body.name());
 
-    let out = imap_send_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
-    let completion = out.completed::<ImapLoginError>()?;
-    let observed = capability_from(completion.code.as_ref(), &out);
+    let out = imap_send_ok_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
+    let observed = capability_from(out.code(), &out);
 
-    imap_auth_done(io, handle, observed, opts.ensure_capabilities, opts.auto_id).await
+    let ensure = opts.ensure_capabilities;
+    let server_id = ImapLoginError::ServerId;
+
+    imap_auth_done(io, handle, observed, ensure, opts.auto_id, server_id).await
 }
 
 #[cfg(test)]
@@ -218,6 +211,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::login::*,
+        send::ImapCommandFailure,
     };
 
     fn login(
@@ -248,8 +242,12 @@ mod tests {
         ];
         let err = login("wrong", &steps).unwrap_err();
 
-        let ImapLoginError::No(text) = err else {
-            panic!("expected ImapLoginError::No, got {err:?}");
+        let ImapLoginError::Command(ImapCommandError {
+            command: "LOGIN",
+            failure: ImapCommandFailure::No(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "authentication failed");
     }
@@ -262,8 +260,12 @@ mod tests {
         ];
         let err = login("secret", &steps).unwrap_err();
 
-        let ImapLoginError::Bad(text) = err else {
-            panic!("expected ImapLoginError::Bad, got {err:?}");
+        let ImapLoginError::Command(ImapCommandError {
+            command: "LOGIN",
+            failure: ImapCommandFailure::Bad(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "LOGIN disabled");
     }

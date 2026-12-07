@@ -73,9 +73,9 @@
 //! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32};
+use core::num::NonZeroU32;
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{command::CommandBody, sequence::SequenceSet};
 use io_free::{io::Io, net::Handle};
@@ -84,54 +84,8 @@ use log::trace;
 use crate::{
     coroutine::ImapIo,
     rfc3501::expunge::expunged,
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, imap_send_ok},
 };
-
-/// Failure causes during the IMAP UID EXPUNGE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageExpungeUidError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageExpungeUidError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP UID EXPUNGE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP UID EXPUNGE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP UID EXPUNGE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP UID EXPUNGE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP UID EXPUNGE failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageExpungeUidError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageExpungeUidError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageExpungeUidError);
 
 /// Removes the `\Deleted` messages whose UID is in `sequence_set` from
 /// the selected mailbox.
@@ -139,13 +93,12 @@ pub async fn imap_message_expunge_uid<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     sequence_set: SequenceSet,
-) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapMessageExpungeUidError> {
+) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapCommandError> {
     let body = CommandBody::ExpungeUid { sequence_set };
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    out.completed::<ImapMessageExpungeUidError>()?;
+    let mut out = imap_send_ok(io, handle, body).await?;
     let expunged = expunged(&mut out);
 
     Ok(out.output(expunged))
@@ -161,9 +114,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc4315::expunge_uid::*,
+        send::ImapCommandFailure,
     };
 
-    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapMessageExpungeUidError> {
+    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
         let sequence_set = "1:3".try_into().expect("valid sequence set");
         let expunge = imap_message_expunge_uid(Io::<Imap>::new(), HANDLE, sequence_set);
         Ok(script(expunge, steps)?.data)
@@ -191,8 +145,8 @@ mod tests {
         let reply = b"A1 NO mailbox is read-only\r\n";
         let err = expunge(&[Write(b"A1 UID EXPUNGE 1:3\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMessageExpungeUidError::No(text) = err else {
-            panic!("expected ImapMessageExpungeUidError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox is read-only");
     }

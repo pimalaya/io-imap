@@ -103,7 +103,7 @@ use crate::{
     coroutine::ImapIo,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    send::{ImapCommandError, ImapStatusError},
+    send::ImapStatusError,
 };
 
 /// Options for [`imap_authenticate`], handed to the coroutine of the

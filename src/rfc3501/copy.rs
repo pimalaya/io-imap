@@ -70,9 +70,9 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{error::Error, fmt, num::NonZeroU32, ops::RangeInclusive};
+use core::{num::NonZeroU32, ops::RangeInclusive};
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::CommandBody,
@@ -88,7 +88,7 @@ use log::{debug, trace};
 use crate::{
     coroutine::ImapIo,
     rfc3501::mailbox::encode_inplace,
-    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, imap_send_ok},
 };
 
 /// COPYUID response code of COPY and MOVE: the UIDs of the copied
@@ -136,52 +136,6 @@ impl ImapCopyUid {
     }
 }
 
-/// Failure causes during the IMAP COPY flow.
-#[derive(Clone, Debug)]
-pub enum ImapMessageCopyError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMessageCopyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP COPY failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP COPY failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP COPY failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP COPY failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP COPY failed"),
-        }
-    }
-}
-
-impl Error for ImapMessageCopyError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMessageCopyError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMessageCopyError);
-
 /// Options for [`imap_message_copy`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMessageCopyOptions {
@@ -197,7 +151,7 @@ pub async fn imap_message_copy<V: ImapIo>(
     sequence_set: SequenceSet,
     mut mailbox: Mailbox<'_>,
     opts: ImapMessageCopyOptions,
-) -> Result<Option<ImapCopyUid>, ImapMessageCopyError> {
+) -> Result<Option<ImapCopyUid>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Copy {
@@ -208,10 +162,9 @@ pub async fn imap_message_copy<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
-    let completion = out.completed::<ImapMessageCopyError>()?;
+    let out = imap_send_ok(io, handle, body).await?;
 
-    Ok(copyuid_from_code(completion.code.clone()))
+    Ok(copyuid_from_code(out.code().cloned()))
 }
 
 /// Extracts the COPYUID from a response code, whether it rode a tagged
@@ -333,13 +286,14 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::copy::*,
+        send::ImapCommandFailure,
     };
 
     fn copy(
         sequence_set: &str,
         uid: bool,
         steps: &[Step<'_>],
-    ) -> Result<Option<ImapCopyUid>, ImapMessageCopyError> {
+    ) -> Result<Option<ImapCopyUid>, ImapCommandError> {
         let sequence_set = sequence_set.try_into().expect("valid sequence set");
         let mailbox = "Archive".try_into().expect("valid mailbox");
         let opts = ImapMessageCopyOptions { uid };
@@ -489,8 +443,8 @@ mod tests {
         ];
         let err = copy("1", false, &steps).unwrap_err();
 
-        let ImapMessageCopyError::No(text) = err else {
-            panic!("expected ImapMessageCopyError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "destination mailbox does not exist");
     }
@@ -503,8 +457,8 @@ mod tests {
         ];
         let err = copy("1", false, &steps).unwrap_err();
 
-        let ImapMessageCopyError::Bye(text) = err else {
-            panic!("expected ImapMessageCopyError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

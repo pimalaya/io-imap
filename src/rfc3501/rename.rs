@@ -60,65 +60,15 @@
 //! output.unwrap();
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::string::String;
-
 use imap_codec::imap_types::{command::CommandBody, mailbox::Mailbox};
 use io_free::{io::Io, net::Handle};
 use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    rfc3501::{create::imap_send_ok, mailbox::encode_inplace},
-    send::{ImapSendError, ImapStatusError, imap_command_error},
+    rfc3501::mailbox::encode_inplace,
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP RENAME flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxRenameError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxRenameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP RENAME failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP RENAME failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP RENAME failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP RENAME failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP RENAME failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxRenameError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxRenameError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxRenameError);
 
 /// Renames mailbox `from` to `to` with `RENAME`.
 pub async fn imap_mailbox_rename<V: ImapIo>(
@@ -126,14 +76,15 @@ pub async fn imap_mailbox_rename<V: ImapIo>(
     handle: Handle,
     mut from: Mailbox<'_>,
     mut to: Mailbox<'_>,
-) -> Result<(), ImapMailboxRenameError> {
+) -> Result<(), ImapCommandError> {
     encode_inplace(&mut from);
     encode_inplace(&mut to);
 
     let body = CommandBody::Rename { from, to };
     trace!("send IMAP command {body:?}");
 
-    imap_send_ok(io, handle, body).await
+    imap_send_ok(io, handle, body).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -146,9 +97,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::rename::*,
+        send::ImapCommandFailure,
     };
 
-    fn rename(steps: &[Step<'_>]) -> Result<(), ImapMailboxRenameError> {
+    fn rename(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
         let from = "Old".try_into().expect("valid mailbox");
         let to = "New".try_into().expect("valid mailbox");
         script(
@@ -168,8 +120,8 @@ mod tests {
         let reply = b"A1 NO target mailbox already exists\r\n";
         let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxRenameError::No(text) = err else {
-            panic!("expected ImapMailboxRenameError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "target mailbox already exists");
     }
@@ -179,8 +131,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxRenameError::Bye(text) = err else {
-            panic!("expected ImapMailboxRenameError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

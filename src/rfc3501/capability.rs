@@ -59,7 +59,7 @@
 
 use core::{error::Error, fmt};
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     auth::AuthMechanism,
@@ -72,43 +72,26 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{
-        ImapSendBudget, ImapSendError, ImapSendOutput, ImapStatusError, imap_command_error,
-        imap_send_with,
-    },
+    send::{ImapCommandError, ImapSendBudget, ImapSendOutput, ImapStatusError, imap_send_ok_with},
 };
 
 /// Failure causes during the IMAP CAPABILITY flow.
 #[derive(Clone, Debug)]
 pub enum ImapCapabilityGetError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The response carried no capability list, neither as untagged
     /// data nor as a response code.
     MissingCapability,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
 }
 
 impl fmt::Display for ImapCapabilityGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP CAPABILITY failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP CAPABILITY failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP CAPABILITY failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP CAPABILITY failed: server did not return a tagged response")
-            }
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::MissingCapability => {
                 f.write_str("IMAP CAPABILITY failed: server did not advertise any capability")
             }
-            Self::Send(_) => f.write_str("IMAP CAPABILITY failed"),
         }
     }
 }
@@ -116,19 +99,35 @@ impl fmt::Display for ImapCapabilityGetError {
 impl Error for ImapCapabilityGetError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::MissingCapability => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapCapabilityGetError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapCapabilityGetError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-imap_command_error!(ImapCapabilityGetError);
+impl ImapCapabilityGetError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingCapability => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingCapability => false,
+        }
+    }
+}
 
 /// Requests the advertised capability list with `CAPABILITY`, within the
 /// budget of the commands sent before authentication.
@@ -139,10 +138,9 @@ pub async fn imap_capability_get<V: ImapIo>(
     let body = CommandBody::Capability;
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
-    let completion = out.completed::<ImapCapabilityGetError>()?;
+    let out = imap_send_ok_with(io, handle, body, ImapSendBudget::PRE_AUTH).await?;
 
-    capability_from(completion.code.as_ref(), &out).ok_or(ImapCapabilityGetError::MissingCapability)
+    capability_from(out.code(), &out).ok_or(ImapCapabilityGetError::MissingCapability)
 }
 
 /// The capability list an exchange announced: in the response code of
@@ -239,6 +237,7 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::capability::*,
+        send::{ImapCommandFailure, ImapSendError},
     };
 
     fn capability(steps: &[Step<'_>]) -> Result<Vec<Capability<'static>>, ImapCapabilityGetError> {
@@ -278,7 +277,11 @@ mod tests {
         let steps = [Write(b"A1 CAPABILITY\r\n"), Read(reply.as_bytes())];
         let err = capability(&steps).unwrap_err();
 
-        let ImapCapabilityGetError::Send(ImapSendError::ResponseTooLong(budget)) = err else {
+        let ImapCapabilityGetError::Command(ImapCommandError {
+            command: "CAPABILITY",
+            failure: ImapCommandFailure::Send(ImapSendError::ResponseTooLong(budget)),
+        }) = err
+        else {
             panic!("expected ImapSendError::ResponseTooLong, got {err:?}");
         };
         assert_eq!(ImapSendBudget::PRE_AUTH, budget);
@@ -289,8 +292,12 @@ mod tests {
         let reply = b"A1 NO server is sulking\r\n";
         let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapCapabilityGetError::No(text) = err else {
-            panic!("expected ImapCapabilityGetError::No, got {err:?}");
+        let ImapCapabilityGetError::Command(ImapCommandError {
+            command: "CAPABILITY",
+            failure: ImapCommandFailure::No(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "server is sulking");
     }
@@ -300,8 +307,12 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapCapabilityGetError::Bye(text) = err else {
-            panic!("expected ImapCapabilityGetError::Bye, got {err:?}");
+        let ImapCapabilityGetError::Command(ImapCommandError {
+            command: "CAPABILITY",
+            failure: ImapCommandFailure::Bye(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

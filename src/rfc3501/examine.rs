@@ -66,9 +66,7 @@
 //! println!("{:?}", output.unwrap().data.exists);
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::{CommandBody, SelectParameter},
@@ -83,7 +81,7 @@ use crate::{
         mailbox::encode_inplace,
         select::{ImapMailboxSelectData, ImapMailboxSelectFetch},
     },
-    send::{ImapCommandOutput, ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, ImapCommandOutput, imap_send_ok},
 };
 
 /// Decoded EXAMINE response (alias of [`ImapMailboxSelectData`]).
@@ -91,52 +89,6 @@ pub type ExamineData = ImapMailboxSelectData;
 /// Implicit FETCH item from a QRESYNC EXAMINE (alias of
 /// [`ImapMailboxSelectFetch`]).
 pub type ExamineFetch = ImapMailboxSelectFetch;
-
-/// Failure causes during the IMAP EXAMINE flow.
-#[derive(Clone, Debug)]
-pub enum ImapMailboxExamineError {
-    /// The server rejected the command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    MissingTagged,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapMailboxExamineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP EXAMINE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP EXAMINE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP EXAMINE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP EXAMINE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP EXAMINE failed"),
-        }
-    }
-}
-
-impl Error for ImapMailboxExamineError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapMailboxExamineError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapMailboxExamineError);
 
 /// Options for [`imap_mailbox_examine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -152,7 +104,7 @@ pub async fn imap_mailbox_examine<V: ImapIo>(
     handle: Handle,
     mut mailbox: Mailbox<'_>,
     opts: ImapMailboxExamineOptions,
-) -> Result<ImapCommandOutput<ExamineData>, ImapMailboxExamineError> {
+) -> Result<ImapCommandOutput<ExamineData>, ImapCommandError> {
     encode_inplace(&mut mailbox);
 
     let body = CommandBody::Examine {
@@ -162,8 +114,8 @@ pub async fn imap_mailbox_examine<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let mut out = imap_send(io, handle, body).await?;
-    let completion = out.completed::<ImapMailboxExamineError>()?.code.clone();
+    let mut out = imap_send_ok(io, handle, body).await?;
+    let completion = out.code().cloned();
     let mailbox = ExamineData::from_exchange(&mut out, completion.as_ref());
 
     Ok(out.output(mailbox))
@@ -179,11 +131,10 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc3501::examine::*,
+        send::ImapCommandFailure,
     };
 
-    fn examine(
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ExamineData>, ImapMailboxExamineError> {
+    fn examine(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ExamineData>, ImapCommandError> {
         let opts = ImapMailboxExamineOptions::default();
         let examine = imap_mailbox_examine(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
         script(examine, steps)
@@ -212,8 +163,8 @@ mod tests {
         let reply = b"A1 NO mailbox does not exist\r\n";
         let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxExamineError::No(text) = err else {
-            panic!("expected ImapMailboxExamineError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "mailbox does not exist");
     }
@@ -223,8 +174,8 @@ mod tests {
         let reply = b"A1 BAD EXAMINE syntax error\r\n";
         let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxExamineError::Bad(text) = err else {
-            panic!("expected ImapMailboxExamineError::Bad, got {err:?}");
+        let ImapCommandFailure::Bad(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "EXAMINE syntax error");
     }
@@ -234,8 +185,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapMailboxExamineError::Bye(text) = err else {
-            panic!("expected ImapMailboxExamineError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }

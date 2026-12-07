@@ -82,6 +82,7 @@
 use core::{error::Error, fmt};
 
 use alloc::{
+    boxed::Box,
     string::{String, ToString},
     vec::Vec,
 };
@@ -100,17 +101,17 @@ use secrecy::SecretString;
 
 use crate::{
     coroutine::ImapIo,
-    rfc2971::id::ImapServerIdError,
     rfc3501::capability::ImapCapabilityGetError,
     sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
-    send::{ImapSendError, ImapStatusError, imap_command_error},
+    send::{ImapCommandError, ImapCommandFailure, ImapStatusError},
 };
 
 /// Failure causes during the SASL XOAUTH2 flow.
 #[derive(Clone, Debug)]
 pub enum ImapAuthXoauth2Error {
-    /// The server rejected authentication with a tagged NO.
-    No(ImapStatusError),
+    /// The AUTHENTICATE command failed: a NO refuses the credentials,
+    /// a BAD the command.
+    Command(ImapCommandError),
     /// The server rejected authentication with a tagged NO after
     /// returning an error payload in a challenge.
     NoWithError {
@@ -119,12 +120,6 @@ pub enum ImapAuthXoauth2Error {
         /// The error payload extracted from the challenge.
         err: String,
     },
-    /// The server rejected the AUTHENTICATE command with a tagged BAD.
-    Bad(ImapStatusError),
-    /// The server closed the connection with an untagged BYE.
-    Bye(String),
-    /// The server never returned the final tagged response.
-    MissingTagged,
     /// The server never sent the expected continuation request.
     ExpectedContinuationRequest,
     /// The server returned OK before the mechanism could complete.
@@ -135,26 +130,20 @@ pub enum ImapAuthXoauth2Error {
     /// other than a tagged NO lands here, carrying the JSON it sent,
     /// as does a challenge arriving out of order.
     Mechanism(SaslXoauth2Error),
-    /// The underlying send coroutine failed.
-    Send(ImapSendError),
     /// The follow-up CAPABILITY command failed.
     Capability(ImapCapabilityGetError),
     /// The follow-up ID command failed.
-    ServerId(ImapServerIdError),
+    ServerId(ImapCommandError),
 }
 
 impl fmt::Display for ImapAuthXoauth2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: NO {status}"),
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::NoWithError { info, err } => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: NO {info} ({err})"),
-            Self::Bad(status) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP AUTHENTICATE XOAUTH2 failed: BYE {text}"),
-            Self::MissingTagged => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server did not return a tagged response"),
             Self::ExpectedContinuationRequest => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server did not send the expected continuation request"),
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed"),
-            Self::Send(_) => f.write_str("IMAP AUTHENTICATE XOAUTH2 failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
             Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
@@ -164,8 +153,8 @@ impl fmt::Display for ImapAuthXoauth2Error {
 impl Error for ImapAuthXoauth2Error {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::Mechanism(err) => Some(err),
-            Self::Send(err) => Some(err),
             Self::Capability(err) => err.source(),
             Self::ServerId(err) => err.source(),
             _ => None,
@@ -179,9 +168,9 @@ impl From<SaslXoauth2Error> for ImapAuthXoauth2Error {
     }
 }
 
-impl From<ImapSendError> for ImapAuthXoauth2Error {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapAuthXoauth2Error {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -191,15 +180,41 @@ impl From<ImapCapabilityGetError> for ImapAuthXoauth2Error {
     }
 }
 
-impl From<ImapServerIdError> for ImapAuthXoauth2Error {
-    fn from(err: ImapServerIdError) -> Self {
-        Self::ServerId(err)
+impl ImapAuthXoauth2Error {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::NoWithError { .. }
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::NoWithError { .. }
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
     }
 }
 
-imap_command_error!(ImapAuthXoauth2Error);
-
 impl ImapAuthFailure<SaslXoauth2> for ImapAuthXoauth2Error {
+    const COMMAND: &'static str = "AUTHENTICATE XOAUTH2";
+
+    fn server_id(err: ImapCommandError) -> Self {
+        Self::ServerId(err)
+    }
+
     /// Turns a NO into the reason the mechanism holds, when it holds
     /// one: the JSON explaining a rejected token was sent in a
     /// challenge, and the mechanism gives it up once told the exchange
@@ -210,7 +225,10 @@ impl ImapAuthFailure<SaslXoauth2> for ImapAuthXoauth2Error {
                 let info = status.text;
                 Self::NoWithError { info, err }
             }
-            _ => Self::No(status),
+            _ => Self::Command(ImapCommandError {
+                command: Self::COMMAND,
+                failure: ImapCommandFailure::No(Box::new(status)),
+            }),
         }
     }
 
@@ -346,8 +364,12 @@ mod tests {
         ];
         let err = xoauth2("oauth-token", true, &steps).unwrap_err();
 
-        let ImapAuthXoauth2Error::Bad(text) = err else {
-            panic!("expected ImapAuthXoauth2Error::Bad, got {err:?}");
+        let ImapAuthXoauth2Error::Command(ImapCommandError {
+            command: "AUTHENTICATE XOAUTH2",
+            failure: ImapCommandFailure::Bad(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(text.text, "AUTHENTICATE not enabled");
     }

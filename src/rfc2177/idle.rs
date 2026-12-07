@@ -120,7 +120,7 @@
 
 use core::{error::Error, fmt, future::Future, time::Duration};
 
-use alloc::{boxed::Box, string::String, string::ToString, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 
 use imap_codec::{
     IdleDoneCodec, ResponseCodec,
@@ -149,8 +149,9 @@ use log::{debug, trace};
 use crate::{
     coroutine::ImapIo,
     send::{
-        IMAP_MAX_MESSAGE_LEN, ImapMessageEnd, ImapSendBudget, ImapSendError, ImapStatusError,
-        decode_lossy_tagged, error_bytes, imap_command_error, imap_send, imap_send_message,
+        IMAP_MAX_MESSAGE_LEN, ImapCommandError, ImapCommandFailure, ImapMessageEnd, ImapSendBudget,
+        ImapSendError, ImapStatusError, decode_lossy_tagged, error_bytes, imap_send,
+        imap_send_message,
     },
 };
 
@@ -191,20 +192,14 @@ impl<V: ImapIo + Yields<TimeNow>> ImapIdleIo for V {}
 /// Failure causes during the IMAP IDLE flow.
 #[derive(Clone, Debug)]
 pub enum ImapIdleError {
-    /// The server rejected the IDLE command or its DONE with a NO
-    /// response.
-    No(ImapStatusError),
-    /// The server rejected the IDLE command or its DONE with a BAD
-    /// response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
+    /// The IDLE command or its DONE failed, a missing completion being
+    /// that of DONE; or the server closed the session, or the host
+    /// failed a read, while idling.
+    Command(ImapCommandError),
     /// The server sent a tagged OK before the continuation request.
     UnexpectedTagged,
     /// The server never sent the continuation request after IDLE.
     ExpectedContinuationRequest,
-    /// The server never answered DONE with a tagged response.
-    MissingTagged,
     /// The stream reached EOF while idling.
     Eof,
     /// A server response read while idling could not be decoded; carries
@@ -213,24 +208,17 @@ pub enum ImapIdleError {
     /// A server response read while idling grew past
     /// [`IMAP_MAX_MESSAGE_LEN`] octets; carries its first octets.
     MessageTooLong(Secret<Box<[u8]>>),
-    /// The IDLE or DONE exchange failed, or the host failed a read while
-    /// idling.
-    Send(ImapSendError),
 }
 
 impl fmt::Display for ImapIdleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::No(status) => write!(f, "IMAP IDLE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP IDLE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP IDLE failed: BYE {text}"),
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::UnexpectedTagged => f.write_str("IMAP IDLE failed: server returned a tagged response before the continuation request"),
             Self::ExpectedContinuationRequest => f.write_str("IMAP IDLE failed: server did not send the expected continuation request"),
-            Self::MissingTagged => f.write_str("IMAP IDLE failed: server did not return a tagged response to DONE"),
             Self::Eof => f.write_str("IMAP IDLE failed: reached unexpected EOF on stream"),
             Self::DecodingFailure(_) => f.write_str("IMAP IDLE failed: decode response error"),
             Self::MessageTooLong(_) => f.write_str("IMAP IDLE failed: parse response error: message is too long"),
-            Self::Send(_) => f.write_str("IMAP IDLE failed"),
         }
     }
 }
@@ -238,34 +226,45 @@ impl fmt::Display for ImapIdleError {
 impl Error for ImapIdleError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::UnexpectedTagged
+            | Self::ExpectedContinuationRequest
+            | Self::Eof
+            | Self::DecodingFailure(_)
+            | Self::MessageTooLong(_) => None,
         }
     }
 }
 
-impl From<ImapSendError> for ImapIdleError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
+impl From<ImapCommandError> for ImapIdleError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-imap_command_error!(ImapIdleError);
-
 impl ImapIdleError {
+    /// The status of the NO or BAD that refused the IDLE or its DONE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::UnexpectedTagged
+            | Self::ExpectedContinuationRequest
+            | Self::Eof
+            | Self::DecodingFailure(_)
+            | Self::MessageTooLong(_) => None,
+        }
+    }
+
     /// Whether the server closed the session with BYE, or the stream
     /// ended while idling.
     pub(crate) fn ends_session(&self) -> bool {
         match self {
-            Self::Bye(_) | Self::Eof => true,
-            Self::No(_)
-            | Self::Bad(_)
-            | Self::UnexpectedTagged
+            Self::Command(err) => err.is_bye(),
+            Self::Eof => true,
+            Self::UnexpectedTagged
             | Self::ExpectedContinuationRequest
-            | Self::MissingTagged
             | Self::DecodingFailure(_)
-            | Self::MessageTooLong(_)
-            | Self::Send(_) => false,
+            | Self::MessageTooLong(_) => false,
         }
     }
 }
@@ -338,17 +337,18 @@ pub async fn imap_idle_start<V: ImapIo>(
 
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
+    let sent = imap_send(io, handle, body).await;
+    let out = sent.map_err(|err| idle_failed(ImapCommandFailure::Send(err)))?;
 
     if let Some(bye) = out.bye {
-        return Err(ImapIdleError::Bye(bye.text.to_string()));
+        return Err(idle_failed(ImapCommandFailure::Bye(bye.text.to_string())));
     }
 
     if let Some(Tagged { body, .. }) = out.tagged {
         return Err(match body.kind {
             StatusKind::Ok => ImapIdleError::UnexpectedTagged,
-            StatusKind::No => ImapIdleError::No(body.into()),
-            StatusKind::Bad => ImapIdleError::Bad(body.into()),
+            StatusKind::No => idle_failed(ImapCommandFailure::No(Box::new(body.into()))),
+            StatusKind::Bad => idle_failed(ImapCommandFailure::Bad(Box::new(body.into()))),
         });
     }
 
@@ -410,7 +410,10 @@ pub async fn imap_idle_wait<V: ImapIdleIo>(
             Err(NetError::TimedOut) => return Ok(ImapIdleWake::TimedOut),
             Err(NetError::Interrupted) => return Ok(ImapIdleWake::Interrupted),
             Err(NetError::Eof) => return Err(ImapIdleError::Eof),
-            Err(err) => return Err(ImapSendError::Net(err).into()),
+            Err(err) => {
+                let failure = ImapCommandFailure::Send(ImapSendError::Net(err));
+                return Err(idle_failed(failure));
+            }
         }
     }
 }
@@ -426,8 +429,9 @@ pub async fn imap_idle_done<V: ImapIo>(
 
     let codec = IdleDoneCodec::new();
     let budget = ImapSendBudget::default();
-    let out = imap_send_message(io, handle, &codec, &IdleDone, idling.tag, budget).await?;
-    out.completed::<ImapIdleError>()?;
+    let sent = imap_send_message(io, handle, &codec, &IdleDone, idling.tag, budget).await;
+    let out = sent.map_err(|err| idle_failed(ImapCommandFailure::Send(err)))?;
+    out.completed(IDLE)?;
 
     debug!("idle done");
 
@@ -477,6 +481,19 @@ where
         let event = imap_idle_done(io, handle, idling).await?;
         emit(io, event).await;
     }
+}
+
+/// The command the failures of an IDLE name, its DONE and the reads
+/// while idling included.
+const IDLE: &str = "IDLE";
+
+/// The failure of the IDLE command, of its DONE or of a read while
+/// idling.
+fn idle_failed(failure: ImapCommandFailure) -> ImapIdleError {
+    ImapIdleError::Command(ImapCommandError {
+        command: IDLE,
+        failure,
+    })
 }
 
 /// Hands `event` over, unless the server said nothing.
@@ -532,7 +549,8 @@ impl EventReader {
                     event.untagged.push(status.into_static());
                 }
                 Ok(([], Response::Status(Status::Bye(bye)))) => {
-                    return Err(ImapIdleError::Bye(bye.text.to_string()));
+                    let failure = ImapCommandFailure::Bye(bye.text.to_string());
+                    return Err(idle_failed(failure));
                 }
                 Ok(([], _)) => {}
                 _ if bytes.starts_with(b"* ") => {
@@ -555,16 +573,24 @@ impl EventReader {
 mod tests {
     use core::{future::Future, pin::pin};
 
-    use alloc::{format, string::String, vec, vec::Vec};
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::{ReadBuffer, ReadBufferFull},
         net::{NetRead, NetWrite},
         pump::{Pump, PumpState},
         vocab,
     };
 
-    use crate::{coroutine::ImapTagNext, coroutine::script::HANDLE, rfc2177::idle::*};
+    use crate::{
+        client::ImapClientError, coroutine::ImapTagNext, coroutine::script::HANDLE,
+        rfc2177::idle::*, watch::ImapMailboxWatchError,
+    };
 
     vocab! {
         IdleTest, IdleTestYield, IdleTestOutput {
@@ -906,7 +932,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ImapIdleError::Send(ImapSendError::Net(NetError::Interrupted))
+            ImapIdleError::Command(ImapCommandError {
+                command: "IDLE",
+                failure: ImapCommandFailure::Send(ImapSendError::Net(NetError::Interrupted))
+            })
         ));
     }
 
@@ -944,8 +973,12 @@ mod tests {
         ];
         let err = run(idle(), &steps).output.unwrap_err();
 
-        let ImapIdleError::Bye(text) = err else {
-            panic!("expected ImapIdleError::Bye, got {err:?}");
+        let ImapIdleError::Command(ImapCommandError {
+            command: "IDLE",
+            failure: ImapCommandFailure::Bye(text),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "Autologout");
     }
@@ -1050,8 +1083,12 @@ mod tests {
         ];
         let err = run(idle(), &steps).output.unwrap_err();
 
-        let ImapIdleError::Bad(status) = err else {
-            panic!("expected ImapIdleError::Bad, got {err:?}");
+        let ImapIdleError::Command(ImapCommandError {
+            command: "IDLE",
+            failure: ImapCommandFailure::Bad(status),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::Bad, got {err:?}");
         };
         assert_eq!(status.text, "IDLE not supported");
     }
@@ -1080,8 +1117,12 @@ mod tests {
         ];
         let err = run(idle_then_done(), &steps).output.unwrap_err();
 
-        let ImapIdleError::No(status) = err else {
-            panic!("expected ImapIdleError::No, got {err:?}");
+        let ImapIdleError::Command(ImapCommandError {
+            command: "IDLE",
+            failure: ImapCommandFailure::No(status),
+        }) = err
+        else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(status.text, "IDLE aborted");
     }
@@ -1096,7 +1137,151 @@ mod tests {
             .output
             .unwrap_err();
 
-        assert!(matches!(err, ImapIdleError::MissingTagged), "got {err:?}");
+        assert!(
+            matches!(
+                err,
+                ImapIdleError::Command(ImapCommandError {
+                    command: "IDLE",
+                    failure: ImapCommandFailure::MissingTagged
+                })
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// The script failing an IDLE, the messages of its error, the kind of
+    /// its status and whether the connection is lost.
+    type Failure<'a> = (Vec<Step<'a>>, &'a [&'a str], Option<StatusKind>, bool);
+
+    /// A failed IDLE names the command and says each level once, on the
+    /// IDLE exchange, while idling and on the DONE exchange; the client
+    /// reads its status and its lost connection through the watch.
+    #[test]
+    fn a_failed_idle_names_itself_and_says_each_level_once() {
+        const NO: Option<StatusKind> = Some(StatusKind::No);
+        const BAD: Option<StatusKind> = Some(StatusKind::Bad);
+
+        let start = |reply| vec![Write(b"A1 IDLE\r\n"), Read(reply)];
+        let idling = |woken| {
+            vec![
+                Write(b"A1 IDLE\r\n"),
+                Read(b"+ idling\r\n"),
+                Now(0),
+                Now(0),
+                woken,
+            ]
+        };
+        let done = |reply| {
+            let mut steps = idling(Fail(NetError::Interrupted));
+            steps.extend([Write(b"DONE\r\n"), Read(reply)]);
+            steps
+        };
+        let full = NetError::BufferFull(ReadBufferFull(8));
+
+        let rows: [Failure<'_>; 13] = [
+            (
+                start(b"A1 NO [CANNOT] refused\r\n"),
+                &["IMAP IDLE failed: NO refused"],
+                NO,
+                false,
+            ),
+            (
+                start(b"A1 BAD refused\r\n"),
+                &["IMAP IDLE failed: BAD refused"],
+                BAD,
+                false,
+            ),
+            (
+                start(b"* BYE going down\r\n"),
+                &["IMAP IDLE failed: BYE going down"],
+                None,
+                true,
+            ),
+            (
+                start(b""),
+                &["IMAP IDLE failed", "Reached unexpected EOF on IMAP stream"],
+                None,
+                true,
+            ),
+            (
+                start(b"A1 ?\r\n"),
+                &["IMAP IDLE failed", "Decode IMAP response error"],
+                None,
+                false,
+            ),
+            (
+                idling(Read(b"* BYE going down\r\n")),
+                &["IMAP IDLE failed: BYE going down"],
+                None,
+                true,
+            ),
+            (
+                idling(Fail(full)),
+                &[
+                    "IMAP IDLE failed",
+                    "IMAP command failed",
+                    "Network read buffer full",
+                    "Read buffer full at 8 bytes",
+                ],
+                None,
+                true,
+            ),
+            (
+                done(b"A1 NO [CANNOT] refused\r\n"),
+                &["IMAP IDLE failed: NO refused"],
+                NO,
+                false,
+            ),
+            (
+                done(b"A1 BAD refused\r\n"),
+                &["IMAP IDLE failed: BAD refused"],
+                BAD,
+                false,
+            ),
+            (
+                done(b"* BYE going down\r\n"),
+                &["IMAP IDLE failed: BYE going down"],
+                None,
+                true,
+            ),
+            (
+                done(b"+ go ahead\r\n"),
+                &["IMAP IDLE failed: server did not return a tagged response"],
+                None,
+                false,
+            ),
+            (
+                done(b""),
+                &["IMAP IDLE failed", "Reached unexpected EOF on IMAP stream"],
+                None,
+                true,
+            ),
+            (
+                done(b"A1 ?\r\n"),
+                &["IMAP IDLE failed", "Decode IMAP response error"],
+                None,
+                false,
+            ),
+        ];
+
+        for (steps, messages, status, lost) in rows {
+            let err = run(idle_then_done(), &steps).output.unwrap_err();
+            let mut chain: Vec<String> = Vec::new();
+            let mut level: Option<&dyn Error> = Some(&err);
+
+            while let Some(err) = level {
+                chain.push(err.to_string());
+                level = err.source();
+            }
+
+            assert_eq!(messages, chain, "{err:?}");
+
+            let err = ImapClientError::MailboxWatch(ImapMailboxWatchError::Idle(err));
+            let kind = err.status().map(|status| status.kind);
+
+            assert_eq!(status, kind, "status of {err:?}");
+            assert_eq!(lost, err.is_connection_lost(), "lost on {err:?}");
+        }
     }
 
     /// The bytes past the completion of DONE are left for the next

@@ -62,9 +62,7 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{error::Error, fmt};
-
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use imap_codec::imap_types::{
     command::CommandBody, core::Vec1, extensions::enable::CapabilityEnable, response::Data,
@@ -74,54 +72,8 @@ use log::trace;
 
 use crate::{
     coroutine::ImapIo,
-    send::{ImapSendError, ImapStatusError, imap_command_error, imap_send},
+    send::{ImapCommandError, imap_send_ok},
 };
-
-/// Failure causes during the IMAP ENABLE flow.
-#[derive(Clone, Debug)]
-pub enum ImapExtensionEnableError {
-    /// The server rejected the ENABLE command with a NO response.
-    No(ImapStatusError),
-    /// The server rejected the ENABLE command with a BAD response.
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    Bye(String),
-    /// The server never answered with a tagged response.
-    MissingTagged,
-    /// The underlying exchange failed.
-    Send(ImapSendError),
-}
-
-impl fmt::Display for ImapExtensionEnableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::No(status) => write!(f, "IMAP ENABLE failed: NO {status}"),
-            Self::Bad(status) => write!(f, "IMAP ENABLE failed: BAD {status}"),
-            Self::Bye(text) => write!(f, "IMAP ENABLE failed: BYE {text}"),
-            Self::MissingTagged => {
-                f.write_str("IMAP ENABLE failed: server did not return a tagged response")
-            }
-            Self::Send(_) => f.write_str("IMAP ENABLE failed"),
-        }
-    }
-}
-
-impl Error for ImapExtensionEnableError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ImapSendError> for ImapExtensionEnableError {
-    fn from(err: ImapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-imap_command_error!(ImapExtensionEnableError);
 
 /// Enables `capabilities` with `ENABLE`, returning the server's ENABLED
 /// list, `None` when it sent none.
@@ -129,12 +81,11 @@ pub async fn imap_extension_enable<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     capabilities: Vec1<CapabilityEnable<'_>>,
-) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapExtensionEnableError> {
+) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapCommandError> {
     let body = CommandBody::Enable { capabilities };
     trace!("send IMAP command {body:?}");
 
-    let out = imap_send(io, handle, body).await?;
-    out.completed::<ImapExtensionEnableError>()?;
+    let out = imap_send_ok(io, handle, body).await?;
 
     let enabled = out.data.into_iter().rev().find_map(|data| match data {
         Data::Enabled { capabilities } => Some(capabilities),
@@ -156,11 +107,12 @@ mod tests {
             script::{HANDLE, Step, Step::*, script},
         },
         rfc5161::enable::*,
+        send::ImapCommandFailure,
     };
 
     fn enable(
         steps: &[Step<'_>],
-    ) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapExtensionEnableError> {
+    ) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapCommandError> {
         let caps = Vec1::try_from(vec![CapabilityEnable::CondStore]).expect("one cap");
         script(
             imap_extension_enable(Io::<Imap>::new(), HANDLE, caps),
@@ -191,8 +143,8 @@ mod tests {
         let reply = b"A1 NO CONDSTORE not supported\r\n";
         let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapExtensionEnableError::No(text) = err else {
-            panic!("expected ImapExtensionEnableError::No, got {err:?}");
+        let ImapCommandFailure::No(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(text.text, "CONDSTORE not supported");
     }
@@ -202,8 +154,8 @@ mod tests {
         let reply = b"* BYE going down\r\n";
         let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
 
-        let ImapExtensionEnableError::Bye(text) = err else {
-            panic!("expected ImapExtensionEnableError::Bye, got {err:?}");
+        let ImapCommandFailure::Bye(text) = &err.failure else {
+            panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
     }
