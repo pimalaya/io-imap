@@ -2877,7 +2877,6 @@ mod tests {
                 LOST,
             ),
             (Client::MailboxWatch(Watch::MissingUidValidity), KEPT),
-            (Client::MailboxWatch(Watch::MissingHighestModSeq), KEPT),
             (
                 Client::MailboxWatch(Watch::UidValidityChanged {
                     known: uid,

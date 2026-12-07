@@ -24,6 +24,11 @@
 //!     → emit deltas → IDLE → ...
 //! ```
 //!
+//! A mailbox with QRESYNC but no resync point yet (`HIGHESTMODSEQ 0` on a
+//! mailbox never written, or `NOMODSEQ`) is re-read the same way, with
+//! EXAMINE (CONDSTORE), until the server names a HIGHESTMODSEQ after a
+//! complete re-read; the watch then resyncs from it with QRESYNC.
+//!
 //! Both paths re-EXAMINE before resyncing, so a UIDVALIDITY change ends
 //! the watch rather than keying deltas on UIDs that now mean something
 //! else. The caller reconnects and rebaselines.
@@ -328,9 +333,6 @@ pub enum ImapMailboxWatchError {
     /// The EXAMINE response carried no UIDVALIDITY, so deltas cannot be
     /// keyed safely.
     MissingUidValidity,
-    /// The EXAMINE response carried no HIGHESTMODSEQ, so there is no
-    /// QRESYNC resync point.
-    MissingHighestModSeq,
     /// The mailbox was recreated under the same name, so every known UID
     /// now means something else and the watch cannot continue.
     UidValidityChanged {
@@ -354,9 +356,6 @@ impl fmt::Display for ImapMailboxWatchError {
         match self {
             Self::MissingUidValidity => {
                 f.write_str("IMAP server did not return UIDVALIDITY in EXAMINE response")
-            }
-            Self::MissingHighestModSeq => {
-                f.write_str("IMAP server did not return HIGHESTMODSEQ in EXAMINE response")
             }
             Self::UidValidityChanged { known, seen } => {
                 write!(f, "IMAP mailbox UIDVALIDITY changed from {known} to {seen}")
@@ -401,9 +400,7 @@ impl ImapMailboxWatchError {
             Self::Fetch(err) => err.status(),
             Self::Idle(err) => err.status(),
             Self::Enable(err) => err.status(),
-            Self::MissingUidValidity
-            | Self::MissingHighestModSeq
-            | Self::UidValidityChanged { .. } => None,
+            Self::MissingUidValidity | Self::UidValidityChanged { .. } => None,
         }
     }
 
@@ -415,9 +412,7 @@ impl ImapMailboxWatchError {
             Self::Fetch(err) => err.is_bye(),
             Self::Idle(err) => err.ends_session(),
             Self::Enable(err) => err.is_bye(),
-            Self::MissingUidValidity
-            | Self::MissingHighestModSeq
-            | Self::UidValidityChanged { .. } => false,
+            Self::MissingUidValidity | Self::UidValidityChanged { .. } => false,
         }
     }
 }
@@ -428,7 +423,8 @@ impl ImapMailboxWatchError {
 pub struct ImapMailboxWatchState {
     /// The UIDVALIDITY the UIDs are keyed on.
     pub uid_validity: NonZeroU32,
-    /// The QRESYNC resync point, `0` on the whole-mailbox fallback.
+    /// The QRESYNC resync point, `0` while there is none: on the
+    /// whole-mailbox fallback, or until the server names one.
     pub highest_mod_seq: u64,
     /// The flags of every known message, by UID.
     pub flags: BTreeMap<NonZeroU32, Vec<Flag<'static>>>,
@@ -584,17 +580,17 @@ impl Watch<'_> {
 
         trace!("uid_validity: {uid_validity}");
 
-        let highest_mod_seq = match self.qresync {
-            true => {
-                let Some(highest_mod_seq) = data.highest_mod_seq else {
-                    return Err(ImapMailboxWatchError::MissingHighestModSeq);
-                };
-
+        let highest_mod_seq = match (self.qresync, data.highest_mod_seq) {
+            (true, Some(highest_mod_seq)) => {
                 debug!("examined mailbox with condstore");
                 trace!("highest_mod_seq: {highest_mod_seq}");
                 highest_mod_seq
             }
-            false => {
+            (true, None) => {
+                debug!("examined mailbox with no resync point yet");
+                0
+            }
+            (false, _) => {
                 debug!("examined mailbox");
                 0
             }
@@ -627,47 +623,25 @@ impl Watch<'_> {
     }
 
     /// Re-reads what changed since `known` and hands it over: QRESYNC when
-    /// the server can name what changed, a plain EXAMINE and a whole
+    /// the server can name what changed since a resync point, a whole
     /// re-read when not.
     async fn resync<V: ImapMailboxWatchIo>(
         &mut self,
         io: Io<V>,
         known: &mut ImapMailboxWatchState,
     ) -> Result<(), ImapMailboxWatchError> {
-        if !self.qresync {
-            let examined = self.examine(io, Vec::new()).await?;
-            check_uid_validity(known.uid_validity, &examined.data)?;
-            self.open(io).await;
+        let point = match self.qresync {
+            true => NonZeroU64::new(known.highest_mod_seq),
+            false => None,
+        };
 
-            let fetched = fetch_uid_flags(io, self.handle).await?;
-            let unreadable = unreadable(&fetched.partial);
-            let mut snapshot = BTreeMap::new();
-
-            for (seq, items) in fetched.data {
-                if unreadable.contains(&seq) {
-                    continue;
-                }
-
-                let items = items.into_inner();
-
-                if let (Some(uid), _) = extract_uid_flags(&items) {
-                    snapshot.insert(uid, items);
-                }
-            }
-
-            debug!("re-read the whole mailbox");
-            trace!("uids: {}", snapshot.len());
-
-            let complete = fetched.skipped.is_empty() && unreadable.is_empty();
-            let deltas = snapshot_deltas(&known.flags, snapshot, complete);
-            hand_over(io, known, deltas).await;
-
-            return Ok(());
-        }
+        let Some(point) = point else {
+            return self.reread(io, known).await;
+        };
 
         let parameters = vec![SelectParameter::QResync {
             uid_validity: known.uid_validity,
-            mod_sequence_value: NonZeroU64::new(known.highest_mod_seq).unwrap_or(NonZeroU64::MIN),
+            mod_sequence_value: point,
             known_uids: None,
             seq_match_data: None,
         }];
@@ -675,6 +649,12 @@ impl Watch<'_> {
         let examined = self.examine(io, parameters).await?;
         check_uid_validity(known.uid_validity, &examined.data)?;
         self.open(io).await;
+
+        if examined.data.no_mod_seq {
+            debug!("mailbox keeps no modseq any more, dropping the resync point");
+            known.highest_mod_seq = 0;
+            return self.read_whole(io, known, None).await;
+        }
 
         let unreadable = unreadable(&examined.partial);
         let complete = examined.skipped.is_empty() && unreadable.is_empty();
@@ -690,6 +670,83 @@ impl Watch<'_> {
             Some(modseq) if complete => known.highest_mod_seq = modseq,
             Some(_) => debug!("incomplete resync, keeping the resync point"),
             None => {}
+        }
+
+        Ok(())
+    }
+
+    /// Re-reads the whole mailbox and hands over what differs from `known`.
+    ///
+    /// On the QRESYNC path, the mailbox has no resync point yet: it is
+    /// examined with CONDSTORE, and the HIGHESTMODSEQ it announces becomes
+    /// the resync point once the re-read is complete. Taken before the
+    /// re-read, that value covers every change the re-read saw, so the
+    /// first QRESYNC loses none, and one it reports again agrees with the
+    /// known flags.
+    async fn reread<V: ImapMailboxWatchIo>(
+        &mut self,
+        io: Io<V>,
+        known: &mut ImapMailboxWatchState,
+    ) -> Result<(), ImapMailboxWatchError> {
+        let parameters = match self.qresync {
+            true => vec![SelectParameter::CondStore],
+            false => Vec::new(),
+        };
+
+        let examined = self.examine(io, parameters).await?;
+        check_uid_validity(known.uid_validity, &examined.data)?;
+        self.open(io).await;
+
+        self.read_whole(io, known, examined.data.highest_mod_seq)
+            .await
+    }
+
+    /// Reads every UID and flags of the examined mailbox and hands over
+    /// what differs from `known`, taking `named` as the resync point on the
+    /// QRESYNC path once the read was complete.
+    ///
+    /// A FETCH reply may carry an EXPUNGE or a VANISHED, which shifts the
+    /// sequence numbers of the lines after it, so two messages can come
+    /// under one number: such a message is left out, and the read counts
+    /// as incomplete.
+    async fn read_whole<V: ImapMailboxWatchIo>(
+        &mut self,
+        io: Io<V>,
+        known: &mut ImapMailboxWatchState,
+        named: Option<u64>,
+    ) -> Result<(), ImapMailboxWatchError> {
+        let fetched = fetch_uid_flags(io, self.handle).await?;
+        let unreadable = unreadable(&fetched.partial);
+        let ambiguous = ambiguous(&fetched.data);
+        let mut snapshot = BTreeMap::new();
+
+        for (seq, items) in fetched.data {
+            if unreadable.contains(&seq) || ambiguous.contains(&seq) {
+                continue;
+            }
+
+            let items = items.into_inner();
+
+            if let (Some(uid), _) = extract_uid_flags(&items) {
+                snapshot.insert(uid, items);
+            }
+        }
+
+        debug!("re-read the whole mailbox");
+        trace!("uids: {}", snapshot.len());
+
+        let complete = fetched.skipped.is_empty() && unreadable.is_empty() && ambiguous.is_empty();
+        let deltas = snapshot_deltas(&known.flags, snapshot, complete);
+        hand_over(io, known, deltas).await;
+
+        match (self.qresync, named) {
+            (true, Some(modseq)) if complete => {
+                debug!("adopted the resync point the server named");
+                trace!("highest_mod_seq: {modseq}");
+                known.highest_mod_seq = modseq;
+            }
+            (true, Some(_)) => debug!("incomplete re-read, no resync point yet"),
+            _ => {}
         }
 
         Ok(())
@@ -968,6 +1025,28 @@ fn unreadable(partial: &[ImapFetchPartial]) -> BTreeSet<NonZeroU32> {
         .iter()
         .filter(|partial| partial.failed.iter().any(|item| watched(&item.name)))
         .map(|partial| partial.seq)
+        .collect()
+}
+
+/// The sequence numbers under which the reply names two different UIDs,
+/// two messages merged by an EXPUNGE or a VANISHED read between their
+/// lines.
+fn ambiguous(data: &BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>) -> BTreeSet<NonZeroU32> {
+    let names_two = |items: &Vec1<MessageDataItem<'static>>| {
+        let mut uids = items.as_ref().iter().filter_map(|item| match item {
+            MessageDataItem::Uid(uid) => Some(*uid),
+            _ => None,
+        });
+
+        match uids.next() {
+            Some(first) => uids.any(|uid| uid != first),
+            None => false,
+        }
+    };
+
+    data.iter()
+        .filter(|(_, items)| names_two(items))
+        .map(|(seq, _)| *seq)
         .collect()
 }
 
@@ -1969,5 +2048,216 @@ mod tests {
 
         let flags = vec![Flag::Flagged, Flag::Draft];
         assert_eq!(known(0, &[(1, flags)]), state);
+    }
+
+    /// The EXAMINE (CONDSTORE) reply of a mailbox announcing `code`.
+    fn examined_with(tag: &str, code: &str) -> String {
+        format!(
+            "* 1 EXISTS\r\n\
+             * OK [UIDVALIDITY {UID_VALIDITY}] uid validity\r\n\
+             * OK [{code}] modseq\r\n\
+             {tag} OK [READ-ONLY] EXAMINE completed\r\n",
+        )
+    }
+
+    /// A mailbox never written answers `HIGHESTMODSEQ 0`: the watch reads
+    /// the whole mailbox until the server names a resync point, then
+    /// resyncs from it.
+    #[test]
+    fn a_mailbox_at_modseq_zero_is_re_read_until_it_names_a_resync_point() {
+        let mut state = None;
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 0")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A3", &[])),
+            Write("A4 IDLE\r\n"),
+            Read("+ idling\r\n"),
+            Read("* 1 EXISTS\r\n"),
+            Write("DONE\r\n"),
+            Read("A4 OK IDLE terminated\r\n"),
+            Write("A5 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A5", "HIGHESTMODSEQ 7")),
+            Write("A6 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A6", &[(1, "")])),
+            Write("A7 IDLE\r\n"),
+            Read("+ idling\r\n"),
+            Read("* 2 EXISTS\r\n"),
+            Write("DONE\r\n"),
+            Read("A7 OK IDLE terminated\r\n"),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(
+            Some("A8 EXAMINE INBOX (QRESYNC (1700 7))\r\n"),
+            run.next.as_deref()
+        );
+        assert_eq!(uids(&run.events), [("added", 1)]);
+        assert_eq!(known(7, &[(1, Vec::new())]), state);
+    }
+
+    /// The first QRESYNC after the resync point was adopted may report
+    /// again a change the re-read already saw: it agrees with the known
+    /// flags, so nothing is emitted twice.
+    #[test]
+    fn a_change_the_re_read_saw_is_not_emitted_again_by_the_first_qresync() {
+        let mut state = None;
+        let resynced = format!(
+            "* 1 EXISTS\r\n\
+             * OK [UIDVALIDITY {UID_VALIDITY}] uid validity\r\n\
+             * OK [HIGHESTMODSEQ 8] modseq\r\n\
+             * 1 FETCH (UID 1 FLAGS () MODSEQ (8))\r\n\
+             A8 OK [READ-ONLY] EXAMINE completed\r\n",
+        );
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 0")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A3", &[])),
+            Write("A4 IDLE\r\n"),
+            Read("+ idling\r\n"),
+            Read("* 1 EXISTS\r\n"),
+            Write("DONE\r\n"),
+            Read("A4 OK IDLE terminated\r\n"),
+            Write("A5 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A5", "HIGHESTMODSEQ 7")),
+            Write("A6 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A6", &[(1, "")])),
+            Write("A7 IDLE\r\n"),
+            Read("+ idling\r\n"),
+            Read("* 1 FETCH (FLAGS ())\r\n"),
+            Write("DONE\r\n"),
+            Read("A7 OK IDLE terminated\r\n"),
+            Write("A8 EXAMINE INBOX (QRESYNC (1700 7))\r\n"),
+            Read(&resynced),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A9 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("added", 1)]);
+        assert_eq!(known(8, &[(1, Vec::new())]), state);
+    }
+
+    /// An EXPUNGE or VANISHED the server sends inside the reply of the
+    /// whole re-read shifts the sequence numbers, so two messages may come
+    /// under one: the re-read removes nothing and adopts no resync point.
+    #[test]
+    fn a_re_read_merging_two_messages_under_one_number_adopts_nothing() {
+        let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
+        let reread = "* 1 FETCH (UID 5 FLAGS ())\r\n\
+            * 2 FETCH (UID 6 FLAGS ())\r\n\
+            * VANISHED 5\r\n\
+            * 2 FETCH (UID 7 FLAGS ())\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert!(run.events.is_empty(), "got {:?}", run.events);
+        assert_eq!(known(0, &[(5, Vec::new()), (6, Vec::new())]), state);
+    }
+
+    /// A server that named a resync point and then answers a QRESYNC with
+    /// `NOMODSEQ` keeps none any more: the watch drops its point and
+    /// re-reads the mailbox it just examined.
+    #[test]
+    fn a_qresync_answered_nomodseq_drops_the_resync_point() {
+        let mut state = known(7, &[(1, Vec::new())]);
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (QRESYNC (1700 7))\r\n"),
+            Read(&examined_with("A2", "NOMODSEQ")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A3", &[(1, ""), (2, "")])),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("added", 2)]);
+        assert_eq!(known(0, &[(1, Vec::new()), (2, Vec::new())]), state);
+    }
+
+    /// A mailbox keeping no modification sequences answers `NOMODSEQ`:
+    /// the watch reads the whole mailbox on every wake.
+    #[test]
+    fn a_mailbox_without_modseq_is_re_read_on_every_wake() {
+        let mut state = None;
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "NOMODSEQ")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A3", &[(1, "")])),
+            Write("A4 IDLE\r\n"),
+            Read("+ idling\r\n"),
+            Read("* 2 EXISTS\r\n"),
+            Write("DONE\r\n"),
+            Read("A4 OK IDLE terminated\r\n"),
+            Write("A5 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A5", "NOMODSEQ")),
+            Write("A6 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A6", &[(1, ""), (2, "")])),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A7 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("added", 2)]);
+        assert_eq!(known(0, &[(1, Vec::new()), (2, Vec::new())]), state);
+    }
+
+    /// A state with no resync point resumed on a QRESYNC session re-reads
+    /// the whole mailbox: QRESYNC has no point to start from.
+    #[test]
+    fn a_resumed_state_without_a_resync_point_re_reads_the_whole_mailbox() {
+        let mut state = known(0, &[(1, Vec::new())]);
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(&fetched("A3", &[(2, "")])),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("removed", 1), ("added", 2)]);
+        assert_eq!(known(9, &[(2, Vec::new())]), state);
+    }
+
+    /// A whole re-read that skipped a line adopts no resync point, so the
+    /// next resync reads the whole mailbox again.
+    #[test]
+    fn an_incomplete_re_read_adopts_no_resync_point() {
+        let mut state = known(0, &[(1, Vec::new())]);
+        let reread = "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n\
+            * 2 FETCH (UID 2 FLAGS (OIB-Seen-[Gmail]/All Mail))\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("flagged", 1)]);
+        assert_eq!(known(0, &[(1, vec![Flag::Seen])]), state);
     }
 }

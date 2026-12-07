@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   A caller keeping its message holds two copies of it through a buffered APPEND, its own and the encoder's: `ImapClient::append` copies it no more, nor does the `pim` backend.
 - **BREAKING**: Replaced `ImapClient::auth_anonymous`, `auth_login`, `auth_plain`, `auth_oauthbearer`, `auth_xoauth2` and `auth_scram_sha256`, and their async twins, with one `authenticate(sasl, opts)` taking io-sasl's `Sasl` and `rfc3501::authenticate::ImapAuthenticateOptions` (`initial_request`, `ensure_capabilities`, `auto_id`, `scram`): `client.auth_plain(None, "alice", "secret", opts)` becomes `client.authenticate(Sasl::Plain(SaslPlainCreds { authzid: None, authcid: "alice".into(), passwd: "secret".into() }), opts)`, LOGIN credentials running `AUTHENTICATE LOGIN`. The six `ImapClientError::Auth*` variants become `ImapClientError::Authenticate(ImapAuthenticateError)`, its variants `Anonymous`, `Login`, `Plain`, `Oauthbearer`, `Xoauth2` and `ScramSha256` holding the same errors; `status()` and `is_connection_lost()` read them as before. `ImapSessionOpenError` keeps its variants.
 - **BREAKING**: Changed `ImapClient::login` and `ImapClientAsync::login` to take the password as `&SecretString`: `client.login("alice", "secret", opts)` becomes `client.login("alice", &SecretString::from("secret"), opts)`.
+- **BREAKING**: Removed `watch::ImapMailboxWatchError::MissingHighestModSeq`: a QRESYNC watch on a mailbox naming no HIGHESTMODSEQ no longer fails (see Fixed), so nothing builds it.
 
 ### Added
 
@@ -57,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed the QRESYNC mailbox watch on a mailbox with no resync point: a mailbox never written answers `HIGHESTMODSEQ 0`, which imap-types reads as no HIGHESTMODSEQ, and one keeping no modification sequences answers `NOMODSEQ`; the watch failed with `MissingHighestModSeq` on every retry. It now re-reads the whole mailbox with `EXAMINE (CONDSTORE)` until the server names a HIGHESTMODSEQ after a complete re-read, then resyncs from it with QRESYNC. A resumed state whose resync point is `0` is re-read the same way, where the watch sent `QRESYNC (uidvalidity 1)`, and a QRESYNC answered with `NOMODSEQ` drops the point and re-reads the mailbox, where the watch kept asking QRESYNC.
+- Fixed the watch's whole-mailbox re-read when the server sends an EXPUNGE or a VANISHED inside the FETCH reply: the sequence numbers of the lines after it shift, and two messages came under one number, so the hidden one was reported removed. Such a number is now left out and the re-read removes nothing; on the QRESYNC path it adopts no resync point.
 - Fixed `ImapClientError::is_connection_lost` after an error leaving the stream inside a response: it is true for `MessageTooLong`, `ResponseTooLong`, the failures of a FETCH body stream other than NO and BAD, a streamed APPEND whose source ran short, any network failure of the host (a read deadline passed included) and `ConnectionLost`.
 - Fixed a LOGOUT reading a BYE past its completion: it takes the BYE, and completes when the stream fails after it.
 
