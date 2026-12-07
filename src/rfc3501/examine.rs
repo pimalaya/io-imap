@@ -1,3 +1,5 @@
+//! # EXAMINE
+//!
 //! IMAP EXAMINE coroutine: read-only counterpart of SELECT.
 //!
 //! # Example
@@ -119,75 +121,4 @@ pub async fn imap_mailbox_examine<V: ImapIo>(
     let mailbox = ExamineData::from_exchange(&mut out, completion.as_ref());
 
     Ok(out.output(mailbox))
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::examine::*,
-        send::ImapCommandFailure,
-    };
-
-    fn examine(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ExamineData>, ImapCommandError> {
-        let opts = ImapMailboxExamineOptions::default();
-        let examine = imap_mailbox_examine(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
-        script(examine, steps)
-    }
-
-    #[test]
-    fn success_collects_response() {
-        let reply = b"* FLAGS (\\Seen)\r\n\
-            * 42 EXISTS\r\n\
-            * 7 RECENT\r\n\
-            * OK [UIDVALIDITY 1700] uid validity\r\n\
-            A1 OK [READ-ONLY] EXAMINE completed\r\n";
-        let data = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)])
-            .unwrap()
-            .data;
-
-        assert_eq!(Some(42), data.exists);
-        assert_eq!(Some(7), data.recent);
-        assert_eq!(1700, data.uid_validity.expect("uid validity").get());
-        assert!(data.flags.is_some());
-        assert_eq!(Some(true), data.read_only);
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox does not exist\r\n";
-        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox does not exist");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD EXAMINE syntax error\r\n";
-        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "EXAMINE syntax error");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = examine(&[Write(b"A1 EXAMINE INBOX\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

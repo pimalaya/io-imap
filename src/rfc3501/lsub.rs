@@ -1,3 +1,5 @@
+//! # LSUB
+//!
 //! IMAP LSUB coroutine returning subscribed mailbox rows.
 //!
 //! # Example
@@ -94,70 +96,4 @@ pub async fn imap_mailbox_lsub<V: ImapIo>(
     trace!("send IMAP command {body:?}");
 
     imap_send_listing(io, handle, body).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::lsub::*,
-        send::ImapCommandFailure,
-    };
-
-    fn lsub(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapCommandError> {
-        let reference = "".try_into().expect("valid reference");
-        let pattern = "*".try_into().expect("valid pattern");
-        script(
-            imap_mailbox_lsub(Io::<Imap>::new(), HANDLE, reference, pattern),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_rows() {
-        let reply = b"* LSUB () \"/\" INBOX\r\nA1 OK LSUB completed\r\n";
-        let rows = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(1, rows.data.len());
-    }
-
-    /// LIST and LSUB share their row reading: each keeps the rows of its
-    /// own kind only.
-    #[test]
-    fn list_rows_are_not_lsub_rows() {
-        let reply = b"* LIST () \"/\" Archive\r\n\
-            * LSUB () \"/\" INBOX\r\n\
-            A1 OK LSUB completed\r\n";
-        let rows = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(1, rows.data.len());
-        assert_eq!(Mailbox::Inbox, rows.data[0].0);
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO not allowed\r\n";
-        let err = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "not allowed");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = lsub(&[Write(b"A1 LSUB \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

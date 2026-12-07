@@ -1,3 +1,5 @@
+//! # Tokio session
+//!
 //! Full tokio session: answer every request of [`imap_session_open`]
 //! with tokio sockets and tokio-rustls, then implement
 //! [`ImapClientAsync`] over the same socket so the forty-odd commands
@@ -23,7 +25,7 @@ use std::{env, error::Error, io, pin::pin, sync::Arc};
 
 use io_free::{buffer::*, net::*, pump::*};
 use io_imap::{
-    client::{HANDLE, IO, ImapClientAsync, ImapClientError},
+    client::{HANDLE, IO, ImapClientAsync, error::ImapClientError},
     coroutine::*,
     session::*,
     types::{

@@ -1,3 +1,5 @@
+//! # Greeting
+//!
 //! IMAP server greeting reader; optionally forces a CAPABILITY
 //! round-trip if the greeting carries none.
 //!
@@ -110,6 +112,20 @@ pub enum ImapGreetingGetError {
     Net(NetError),
 }
 
+impl ImapGreetingGetError {
+    /// Whether the server refused the connection with BYE, or the stream
+    /// ended before the greeting.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::Eof => true,
+            Self::DecodingFailure(_)
+            | Self::MessageTooLong(_)
+            | Self::Capability(_)
+            | Self::Net(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapGreetingGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -144,20 +160,6 @@ impl From<ImapCapabilityGetError> for ImapGreetingGetError {
 impl From<NetError> for ImapGreetingGetError {
     fn from(err: NetError) -> Self {
         Self::Net(err)
-    }
-}
-
-impl ImapGreetingGetError {
-    /// Whether the server refused the connection with BYE, or the stream
-    /// ended before the greeting.
-    pub(crate) fn ends_session(&self) -> bool {
-        match self {
-            Self::Bye(_) | Self::Eof => true,
-            Self::DecodingFailure(_)
-            | Self::MessageTooLong(_)
-            | Self::Capability(_)
-            | Self::Net(_) => false,
-        }
     }
 }
 
@@ -262,107 +264,5 @@ async fn greeting_read<V: ImapIo>(
         Ok(greeting) => greeting,
         Err(NetError::Eof) => Err(ImapGreetingGetError::Eof),
         Err(err) => Err(ImapGreetingGetError::Net(err)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::greeting::*,
-    };
-
-    fn greeting(
-        ensure_capabilities: bool,
-        steps: &[Step<'_>],
-    ) -> Result<ImapGreetingOk, ImapGreetingGetError> {
-        let opts = ImapGreetingGetOptions {
-            ensure_capabilities,
-        };
-        script(imap_greeting_get(Io::<Imap>::new(), HANDLE, opts), steps)
-    }
-
-    #[test]
-    fn ok_with_inline_capability_returns_ok() {
-        let reply = b"* OK [CAPABILITY IMAP4REV1 IDLE] hello\r\n";
-        let ok = greeting(true, &[Read(reply)]).unwrap();
-
-        assert!(!ok.pre_authenticated);
-        assert_eq!(2, ok.capability.len());
-    }
-
-    #[test]
-    fn ok_without_inline_capability_triggers_extra_round_trip() {
-        let steps = [
-            Read(b"* OK hello\r\n"),
-            Write(b"A1 CAPABILITY\r\n"),
-            Read(b"* CAPABILITY IMAP4REV1\r\nA1 OK done\r\n"),
-        ];
-        let ok = greeting(true, &steps).unwrap();
-
-        assert_eq!([Capability::Imap4Rev1], *ok.capability);
-    }
-
-    #[test]
-    fn preauth_sets_flag() {
-        let reply = b"* PREAUTH [CAPABILITY IMAP4REV1] welcome\r\n";
-        let ok = greeting(false, &[Read(reply)]).unwrap();
-
-        assert!(ok.pre_authenticated);
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let err = greeting(false, &[Read(b"* BYE service unavailable\r\n")]).unwrap_err();
-
-        let ImapGreetingGetError::Bye(text) = err else {
-            panic!("expected ImapGreetingGetError::Bye, got {err:?}");
-        };
-        assert_eq!(text, "service unavailable");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let err = greeting(false, &[Read(b"")]).unwrap_err();
-        assert!(matches!(err, ImapGreetingGetError::Eof));
-    }
-
-    #[test]
-    fn literal_returns_decoding_failure() {
-        let err = greeting(false, &[Read(b"* OK {3}\r\nabc\r\n")]).unwrap_err();
-        assert!(matches!(err, ImapGreetingGetError::DecodingFailure(_)));
-    }
-
-    #[test]
-    fn literal_announcement_fails_before_its_octets() {
-        let err = greeting(false, &[Read(b"* OK {4294967295}\r\n")]).unwrap_err();
-        assert!(matches!(err, ImapGreetingGetError::DecodingFailure(_)));
-    }
-
-    /// The greeting is one line: the bytes past it stay for the next
-    /// exchange, and a line cut across reads waits for its end.
-    #[test]
-    fn a_greeting_split_across_reads_leaves_the_bytes_past_it() {
-        let steps = [Read(b"* OK hel"), Read(b"lo\r\n* 1 EXISTS\r\n")];
-        let run = crate::coroutine::script::run(
-            imap_greeting_get(Io::<Imap>::new(), HANDLE, Default::default()),
-            &steps,
-        );
-
-        assert!(run.output.is_ok());
-        assert_eq!(b"* 1 EXISTS\r\n", &*run.unread);
-    }
-
-    #[test]
-    fn an_endless_greeting_line_returns_too_long_error() {
-        let line = [b'x'; 64 * 1024];
-        let err = greeting(false, &[ReadForever(&line)]).unwrap_err();
-
-        assert!(matches!(err, ImapGreetingGetError::MessageTooLong(_)));
     }
 }

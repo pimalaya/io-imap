@@ -1,3 +1,5 @@
+//! # SASL exchange
+//!
 //! The AUTHENTICATE exchange shared by every SASL mechanism (RFC 3501
 //! §6.2.2, RFC 4959): the mechanism computes, this module writes and
 //! reads. Also the steps every authentication ends with, LOGIN's
@@ -276,23 +278,51 @@ fn challenge(cr: CommandContinuationRequest<'static>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+
+    use alloc::vec::Vec;
+
     use imap_codec::imap_types::core::Tag;
-    use io_free::io::Io;
+    use io_free::{
+        buffer::ReadBuffer,
+        io::Io,
+        net::{Handle, NetOutput, NetYield},
+        pump::{Pump, PumpState},
+    };
 
     use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step::*, script},
-        },
+        coroutine::{Imap, ImapOutput, ImapYield},
         sasl::exchange::*,
     };
 
+    /// The server ends the stream instead of answering the `*` line.
     #[test]
     fn unanswered_cancellation_returns_the_given_error() {
         let tag = Tag::try_from("A1").expect("valid tag");
-        let cancel = auth_cancel(Io::<Imap>::new(), HANDLE, tag, "refused");
-        let err = script(cancel, &[Write(b"*\r\n"), Read(b"")]);
+        let cancel = pin!(auth_cancel(Io::<Imap>::new(), Handle(0), tag, "refused"));
+        let mut buffer = ReadBuffer::new(1024, 1024);
+        let mut pump = Pump::<Imap, _, _>::new(cancel, &mut buffer);
+        let mut written = Vec::new();
 
+        let err = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ImapYield::Net(NetYield::Write((_, bytes))),
+                    answer,
+                } => {
+                    written.extend_from_slice(&bytes);
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                PumpState::Yielded {
+                    request: ImapYield::Net(NetYield::Read((handle, _))),
+                    answer,
+                } => answer.filled(handle, 0),
+                PumpState::Yielded { .. } => panic!("unexpected request"),
+                PumpState::Complete(err) => break err,
+            }
+        };
+
+        assert_eq!(b"*\r\n", written.as_slice());
         assert_eq!("refused", err);
     }
 }

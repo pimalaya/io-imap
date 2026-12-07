@@ -1,3 +1,5 @@
+//! # SELECT
+//!
 //! IMAP SELECT coroutine; accepts SELECT parameters (RFC 4466) to opt
 //! into CONDSTORE/QRESYNC extras.
 //!
@@ -8,7 +10,7 @@
 //! ([`ImapClientStd`]) is such a host, over pimalaya-stream.
 //!
 //! [`Imap`]: crate::coroutine::Imap
-//! [`ImapClientStd`]: crate::client::ImapClientStd
+//! [`ImapClientStd`]: crate::client::std::ImapClientStd
 //!
 //! ```rust,no_run
 //! use std::{
@@ -249,84 +251,4 @@ pub(crate) fn uid_ranges(
             a.min(b)..=a.max(b)
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::select::*,
-        send::ImapCommandFailure,
-    };
-
-    fn select(
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapCommandError> {
-        let opts = ImapMailboxSelectOptions::default();
-        let select = imap_mailbox_select(Io::<Imap>::new(), HANDLE, Mailbox::Inbox, opts);
-        script(select, steps)
-    }
-
-    #[test]
-    fn success_collects_response() {
-        let reply = b"* FLAGS (\\Seen)\r\n\
-            * 42 EXISTS\r\n\
-            * 7 RECENT\r\n\
-            * OK [UIDVALIDITY 1700] uid validity\r\n\
-            * OK [NOMODSEQ] no modification sequences\r\n\
-            A1 OK [READ-WRITE] SELECT completed\r\n";
-        let data = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)])
-            .unwrap()
-            .data;
-
-        assert_eq!(Some(42), data.exists);
-        assert_eq!(Some(7), data.recent);
-        assert_eq!(1700, data.uid_validity.expect("uid validity").get());
-        assert_eq!(Some(false), data.read_only);
-        assert!(data.no_mod_seq);
-    }
-
-    /// Expanded, the first range would be four billion UIDs.
-    #[test]
-    fn vanished_earlier_keeps_ranges() {
-        let reply = b"* VANISHED (EARLIER) 1:4294967295\r\n\
-            * VANISHED (EARLIER) 9:3,12\r\n\
-            A1 OK [READ-WRITE] SELECT completed\r\n";
-        let data = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)])
-            .unwrap()
-            .data;
-
-        let uid = |n| NonZeroU32::new(n).expect("non-zero");
-        let expected = Vec::from([uid(1)..=NonZeroU32::MAX, uid(3)..=uid(9), uid(12)..=uid(12)]);
-        assert_eq!(expected, data.vanished_earlier);
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox does not exist\r\n";
-        let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox does not exist");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = select(&[Write(b"A1 SELECT INBOX\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

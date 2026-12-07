@@ -1,3 +1,5 @@
+//! # Outlook live tests
+//!
 //! Live end-to-end tests against Exchange Online (Microsoft 365);
 //! ignored by default, need credentials in the environment.
 //!
@@ -34,7 +36,7 @@ use std::{
 };
 
 use io_imap::{
-    client::{IO, ImapClient, ImapClientStd, ImapClientStdConnectOptions},
+    client::{IO, ImapClient, connect::ImapClientConnectOptions, std::ImapClientStd},
     rfc4315::appenduid::imap_append_uid,
     types::{core::Literal, extensions::binary::LiteralOrLiteral8, mailbox::Mailbox},
 };
@@ -78,7 +80,7 @@ fn oauth_xoauth2_rejected() {
         username: user(),
         token: String::from("io-imap-test-not-a-token").into(),
     };
-    let opts = ImapClientStdConnectOptions {
+    let opts = ImapClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         ..Default::default()
     };
@@ -105,7 +107,7 @@ fn oauth_appenduid() {
         username: user(),
         token: token().into(),
     };
-    let opts = ImapClientStdConnectOptions {
+    let opts = ImapClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         ..Default::default()
     };

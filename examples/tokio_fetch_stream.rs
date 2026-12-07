@@ -1,3 +1,5 @@
+//! # Tokio streamed FETCH
+//!
 //! Tokio host for the streaming FETCH, landing a message body in an
 //! `AsyncWrite` instead of a blocking `Write`.
 //!
@@ -30,6 +32,7 @@
 //! default.
 
 use core::num::NonZeroU32;
+
 use std::{env, error::Error, io, pin::pin, sync::Arc};
 
 use io_free::{buffer::*, io::*, net::*, pump::*, vocab};

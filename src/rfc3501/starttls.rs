@@ -1,3 +1,5 @@
+//! # STARTTLS
+//!
 //! IMAP STARTTLS coroutine; refuses the upgrade when the server sent
 //! bytes past its tagged response.
 //!
@@ -75,6 +77,9 @@ use log::{debug, trace};
 
 use crate::coroutine::{ImapIo, ImapTagNext};
 
+/// Longest response line accepted before the upgrade, in octets.
+const MAX_LINE_LEN: usize = 64 * 1024;
+
 /// Failure causes during the IMAP STARTTLS handshake.
 #[derive(Clone, Debug)]
 pub enum ImapStartTlsError {
@@ -97,6 +102,19 @@ pub enum ImapStartTlsError {
     Injection,
     /// The host failed a network request.
     Net(NetError),
+}
+
+impl ImapStartTlsError {
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended during the exchange.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Bye(_) | Self::Eof => true,
+            Self::No(_) | Self::Bad(_) | Self::LineTooLong(_) | Self::Injection | Self::Net(_) => {
+                false
+            }
+        }
+    }
 }
 
 impl fmt::Display for ImapStartTlsError {
@@ -135,22 +153,6 @@ impl From<NetError> for ImapStartTlsError {
         }
     }
 }
-
-impl ImapStartTlsError {
-    /// Whether the server closed the session with BYE, or the stream
-    /// ended during the exchange.
-    pub(crate) fn ends_session(&self) -> bool {
-        match self {
-            Self::Bye(_) | Self::Eof => true,
-            Self::No(_) | Self::Bad(_) | Self::LineTooLong(_) | Self::Injection | Self::Net(_) => {
-                false
-            }
-        }
-    }
-}
-
-/// Longest response line accepted before the upgrade, in octets.
-const MAX_LINE_LEN: usize = 64 * 1024;
 
 /// Discards the plaintext greeting, sends `STARTTLS` and reads its tagged
 /// response, failing with [`ImapStartTlsError::Injection`] when the
@@ -263,98 +265,4 @@ fn strip_word(line: &[u8], word: &[u8]) -> Option<String> {
     }
 
     Some(String::from_utf8_lossy(rest).trim().into())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::starttls::*,
-    };
-
-    fn starttls(steps: &[Step<'_>]) -> Result<(), ImapStartTlsError> {
-        script(imap_start_tls(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    fn after_command<'a>(reads: &[Step<'a>]) -> Vec<Step<'a>> {
-        let mut steps = Vec::from([Read(b"* OK ready\r\n"), Write(b"A1 STARTTLS\r\n")]);
-        steps.extend_from_slice(reads);
-        steps
-    }
-
-    #[test]
-    fn tagged_response_completes_without_leftover() {
-        let steps = after_command(&[Read(b"* CAPABILITY IMAP4rev1\r\nA1 OK begin TLS\r\n")]);
-        starttls(&steps).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let steps = after_command(&[Read(b"A1 NO TLS not available\r\n")]);
-        let res = starttls(&steps);
-
-        assert!(matches!(res, Err(ImapStartTlsError::No(text)) if text == "TLS not available"));
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let steps = after_command(&[Read(b"A1 BAD unknown command\r\n")]);
-        let res = starttls(&steps);
-
-        assert!(matches!(res, Err(ImapStartTlsError::Bad(text)) if text == "unknown command"));
-    }
-
-    #[test]
-    fn bye_greeting_returns_bye_error() {
-        let res = starttls(&[Read(b"* BYE overloaded\r\n")]);
-        assert!(matches!(res, Err(ImapStartTlsError::Bye(text)) if text == "overloaded"));
-    }
-
-    #[test]
-    fn injected_bytes_refuse_the_upgrade() {
-        let steps = after_command(&[Read(b"A1 OK begin TLS\r\n* injected\r\n")]);
-        let run = crate::coroutine::script::run(imap_start_tls(Io::<Imap>::new(), HANDLE), &steps);
-
-        assert!(matches!(run.output, Err(ImapStartTlsError::Injection)));
-        assert_eq!(b"* injected\r\n", &*run.unread);
-    }
-
-    #[test]
-    fn tag_inside_a_line_is_not_the_tagged_response() {
-        let steps = after_command(&[Read(b"* OK A1 OK fake\r\n"), Read(b"")]);
-        let res = starttls(&steps);
-
-        assert!(matches!(res, Err(ImapStartTlsError::Eof)));
-    }
-
-    #[test]
-    fn endless_greeting_fails_past_the_cap() {
-        let chunk = [b'x'; 1024];
-        let err = starttls(&[ReadForever(&chunk)]).unwrap_err();
-
-        assert!(matches!(err, ImapStartTlsError::LineTooLong(MAX_LINE_LEN)));
-    }
-
-    /// A tagged OK read with the greeting, before STARTTLS was written,
-    /// is not its answer: the coroutine reads on for the server's own.
-    #[test]
-    fn an_ok_read_before_its_command_is_not_its_answer() {
-        let steps = [
-            Read(b"* OK ready\r\nA1 OK begin TLS\r\n"),
-            Write(b"A1 STARTTLS\r\n"),
-            Read(b"A1 OK real\r\n"),
-        ];
-        starttls(&steps).unwrap();
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let err = starttls(&[Read(b"")]).unwrap_err();
-        assert!(matches!(err, ImapStartTlsError::Eof));
-    }
 }

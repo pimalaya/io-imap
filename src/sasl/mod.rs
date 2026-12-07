@@ -1,3 +1,5 @@
+//! # SASL
+//!
 //! SASL mechanisms shared across IMAP authentication flows.
 //!
 //! Framework: <https://www.rfc-editor.org/rfc/rfc4422>

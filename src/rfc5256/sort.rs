@@ -1,3 +1,5 @@
+//! # SORT
+//!
 //! IMAP SORT coroutine ([`imap_message_sort`]) with a client-side
 //! fallback.
 //!
@@ -139,6 +141,28 @@ pub enum ImapMessageSortError {
     Fetch(ImapMessageFetchError),
 }
 
+impl ImapMessageSortError {
+    /// The status of the NO or BAD that refused the SORT, or the SEARCH
+    /// or FETCH of its fallback.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) | Self::Search(err) => err.status(),
+            Self::Fetch(err) => err.status(),
+            Self::MissingData | Self::InvalidSequenceSet => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE, on the SORT or on
+    /// the SEARCH or FETCH of its fallback.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) | Self::Search(err) => err.is_bye(),
+            Self::Fetch(err) => err.is_bye(),
+            Self::MissingData | Self::InvalidSequenceSet => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapMessageSortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -174,28 +198,6 @@ impl From<ImapCommandError> for ImapMessageSortError {
 impl From<ImapMessageFetchError> for ImapMessageSortError {
     fn from(err: ImapMessageFetchError) -> Self {
         Self::Fetch(err)
-    }
-}
-
-impl ImapMessageSortError {
-    /// The status of the NO or BAD that refused the SORT, or the SEARCH
-    /// or FETCH of its fallback.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) | Self::Search(err) => err.status(),
-            Self::Fetch(err) => err.status(),
-            Self::MissingData | Self::InvalidSequenceSet => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE, on the SORT or on
-    /// the SEARCH or FETCH of its fallback.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) | Self::Search(err) => err.is_bye(),
-            Self::Fetch(err) => err.is_bye(),
-            Self::MissingData | Self::InvalidSequenceSet => false,
-        }
     }
 }
 
@@ -635,209 +637,18 @@ fn strip_blob(subject: &str) -> Option<&str> {
 mod tests {
     extern crate std;
 
-    use core::{cell::Cell, str};
+    use core::{cell::Cell, num::NonZeroU32, str};
 
-    use alloc::{format, string::ToString, vec, vec::Vec};
+    use alloc::{collections::BTreeMap, format, vec, vec::Vec};
 
-    use io_free::io::Io;
+    use chrono::DateTime;
+    use imap_codec::imap_types::{core::Vec1, fetch::MessageDataItem};
 
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5256::sort::*,
-        send::ImapCommandFailure,
-    };
+    use crate::rfc5256::sort::*;
 
     std::thread_local! {
         /// Calls to `strip_blob` made by the current test.
         pub(crate) static STRIP_BLOB_CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    type SortOutput = ImapCommandOutput<Vec<NonZeroU32>>;
-
-    fn arrival(reverse: bool) -> Vec1<SortCriterion> {
-        Vec1::from(SortCriterion {
-            reverse,
-            key: SortKey::Arrival,
-        })
-    }
-
-    fn sort(
-        sort_criteria: Vec1<SortCriterion>,
-        opts: ImapMessageSortOptions,
-        steps: &[Step<'_>],
-    ) -> Result<SortOutput, ImapMessageSortError> {
-        let search_criteria = Vec1::from(SearchKey::All);
-        let io = Io::<Imap>::new();
-        let sort = imap_message_sort(io, HANDLE, sort_criteria, search_criteria, opts);
-        script(sort, steps)
-    }
-
-    /// The fallback in UID mode, by arrival.
-    fn fallback(reverse: bool, steps: &[Step<'_>]) -> Result<SortOutput, ImapMessageSortError> {
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        sort(arrival(reverse), opts, steps)
-    }
-
-    #[test]
-    fn sort_success_returns_ids() {
-        let steps = [
-            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
-            Read(b"* SORT 3 1 2\r\nA1 OK SORT completed\r\n"),
-        ];
-        let ids = sort(arrival(false), Default::default(), &steps)
-            .unwrap()
-            .data;
-
-        assert_eq!(
-            vec![nz(3), nz(1), nz(2)],
-            ids,
-            "server order preserved verbatim"
-        );
-    }
-
-    #[test]
-    fn sort_uid_variant_sends_uid_sort() {
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            ..Default::default()
-        };
-        let steps = [
-            Write(b"A1 UID SORT (ARRIVAL) UTF-8 ALL\r\n"),
-            Read(b"* SORT\r\nA1 OK SORT completed\r\n"),
-        ];
-        assert!(sort(arrival(false), opts, &steps).unwrap().data.is_empty());
-    }
-
-    #[test]
-    fn sort_missing_data_returns_missing_data_error() {
-        let steps = [
-            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
-            Read(b"A1 OK SORT completed\r\n"),
-        ];
-        let err = sort(arrival(false), Default::default(), &steps).unwrap_err();
-        assert!(matches!(err, ImapMessageSortError::MissingData));
-    }
-
-    #[test]
-    fn sort_tagged_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 SORT (ARRIVAL) UTF-8 ALL\r\n"),
-            Read(b"A1 NO no mailbox selected\r\n"),
-        ];
-        let err = sort(arrival(false), Default::default(), &steps).unwrap_err();
-
-        let ImapMessageSortError::Command(ImapCommandError {
-            command: "SORT",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    /// UID 1 arrived later than UID 2, so arrival-ascending sorts to
-    /// [2, 1].
-    #[test]
-    fn fallback_searches_then_fetches_then_sorts() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let ids = fallback(false, &steps).unwrap().data;
-        assert_eq!(vec![nz(2), nz(1)], ids);
-    }
-
-    /// The SEARCH completion and an untagged response arrive in one read:
-    /// the response is left for the FETCH, which reads it as its own.
-    #[test]
-    fn fallback_leaves_bytes_past_the_search_to_the_fetch() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1\r\nA1 OK SEARCH completed\r\n* OK [ALERT] late\r\n"),
-            Write(b"A2 UID FETCH 1 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let out = fallback(false, &steps).unwrap();
-
-        assert_eq!(vec![nz(1)], out.data);
-        assert_eq!(["late"], *out.alerts);
-    }
-
-    #[test]
-    fn fallback_returns_lines_skipped_by_search_and_fetch() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\n* SEARCH x\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE oops)\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let out = fallback(false, &steps).unwrap();
-
-        assert_eq!(vec![nz(1)], out.data);
-        assert_eq!(2, out.skipped.len());
-    }
-
-    #[test]
-    fn fallback_returns_fetch_lines_recovered_in_part() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE \"oops\")\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let out = fallback(false, &steps).unwrap();
-
-        assert_eq!(2, out.data.len());
-        assert!(out.skipped.is_empty());
-        assert_eq!(1, out.partial.len());
-        assert_eq!(Some(nz(2)), out.partial[0].uid);
-        assert_eq!("INTERNALDATE", out.partial[0].failed[0].name);
-    }
-
-    /// A refused FETCH fails the sort with the FETCH error, its response
-    /// code kept.
-    #[test]
-    fn fallback_refused_fetch_returns_fetch_error() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1 (INTERNALDATE UID)\r\n"),
-            Read(b"A2 NO [UNAVAILABLE] try later\r\n"),
-        ];
-        let err = fallback(false, &steps).unwrap_err();
-
-        let ImapMessageSortError::Fetch(ImapMessageFetchError::Command(ImapCommandError {
-            command: "FETCH",
-            failure: ImapCommandFailure::No(status),
-        })) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(status.code_bytes().as_deref(), Some(&b"UNAVAILABLE"[..]));
     }
 
     #[test]
@@ -878,173 +689,16 @@ mod tests {
         assert!(calls <= 3 * blobs, "{calls} blob strips for {blobs} blobs");
     }
 
+    /// 11 Nov 2026 is a Wednesday.
     #[test]
-    fn fallback_sorts_subjects_by_base_subject_ignoring_case() {
-        let ids = sort_fetched(
-            SortKey::Subject,
-            false,
-            &[
-                "(NIL \"Bravo two\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"delta four\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"Echo\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"=?UTF-8?B?Q2Fmw6kgZMOpasOgIHZ1?= charlie\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"[list] alpha (fwd)\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"Re: echo thread start\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-            ],
-        );
+    fn date_sort_key_ignores_a_wrong_weekday() {
+        let expected = DateTime::parse_from_rfc3339("2026-11-11T06:00:00Z").expect("rfc3339");
 
-        assert_eq!(ids, [5, 1, 4, 2, 3, 6].map(nz));
-    }
+        let date = date_sort_key(Some(b"Mon, 11 Nov 2026 06:00:00 +0000"));
+        assert_eq!(date, Some(expected));
 
-    /// The third list opens with a group, whose marker carries no host.
-    #[test]
-    fn fallback_sorts_addresses_by_first_mailbox() {
-        let from = |from: &str| format!("(NIL NIL {from} NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::From,
-            false,
-            &[
-                from("((\"Zed\" NIL \"fx\" \"example.org\"))"),
-                from("((\"Ann\" NIL \"Eve\" \"a.example\"))"),
-                from("((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"z.example\")(NIL NIL NIL NIL))"),
-                from("((NIL NIL \"alice\" \"z.example\")(NIL NIL \"aaron\" \"example.org\"))"),
-                from("NIL"),
-            ],
-        );
-
-        assert_eq!(ids, [5, 4, 3, 2, 1].map(nz));
-    }
-
-    #[test]
-    fn fallback_ties_keep_sequence_order_when_reversed() {
-        let from = |from: &str| format!("(NIL NIL (({from})) NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::From,
-            true,
-            &[
-                from("NIL NIL \"alice\" \"example.org\""),
-                from("NIL NIL \"bob\" \"example.org\""),
-                from("NIL NIL \"ALICE\" \"example.net\""),
-                from("NIL NIL \"bob\" \"example.net\""),
-            ],
-        );
-
-        assert_eq!(ids, [2, 4, 1, 3].map(nz));
-    }
-
-    /// The undated 2 and 4 take their internal dates, 2 and 4 Jan.
-    #[test]
-    fn fallback_date_falls_back_to_the_internal_date() {
-        let date = |date: &str| format!("({date} NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::Date,
-            false,
-            &[
-                date("\"Sun, 04 Jan 2026 00:00:00 +0000\""),
-                date("NIL"),
-                date("\"Thu, 01 Jan 2026 00:00:00 +0000\""),
-                date("\"not a date\""),
-            ],
-        );
-
-        assert_eq!(ids, [3, 2, 1, 4].map(nz));
-    }
-
-    /// 3 sorts by its date, not by its internal date, 3 Jan.
-    #[test]
-    fn fallback_date_ignores_a_wrong_weekday() {
-        let date = |date: &str| format!("(\"{date}\" NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::Date,
-            false,
-            &[
-                date("Thu, 01 Jan 2026 08:00:00 +0000"),
-                date("Thu, 01 Jan 2026 12:00:00 +0000"),
-                date("Mon, 01 Jan 2026 06:00:00 +0000"),
-            ],
-        );
-
-        assert_eq!(ids, [3, 1, 2].map(nz));
-    }
-
-    /// Runs the UID fallback over messages whose envelopes are given in
-    /// sequence order, UID `n` and internal date `n` Jan 2026 for the
-    /// `n`th one.
-    fn sort_fetched(key: SortKey, reverse: bool, envelopes: &[impl AsRef<str>]) -> Vec<NonZeroU32> {
-        let ids: Vec<String> = (1..=envelopes.len()).map(|n| n.to_string()).collect();
-        let search_reply = format!("* SEARCH {}\r\nA1 OK SEARCH completed\r\n", ids.join(" "));
-
-        let items = match key {
-            SortKey::Date => "ENVELOPE INTERNALDATE UID",
-            _ => "ENVELOPE UID",
-        };
-        let fetch = format!("A2 UID FETCH 1:{} ({items})\r\n", envelopes.len());
-
-        let mut fetch_reply = String::new();
-        for (i, envelope) in envelopes.iter().enumerate() {
-            let n = i + 1;
-            fetch_reply.push_str(&format!(
-                "* {n} FETCH (UID {n} INTERNALDATE \"{n:02}-Jan-2026 00:00:00 +0000\" \
-                 ENVELOPE {})\r\n",
-                envelope.as_ref()
-            ));
-        }
-        fetch_reply.push_str("A2 OK FETCH completed\r\n");
-
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(search_reply.as_bytes()),
-            Write(fetch.as_bytes()),
-            Read(fetch_reply.as_bytes()),
-        ];
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let criteria = Vec1::from(SortCriterion { reverse, key });
-        sort(criteria, opts, &steps).unwrap().data
-    }
-
-    #[test]
-    fn fallback_reverse_flips_order() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let ids = fallback(true, &steps).unwrap().data;
-        assert_eq!(vec![nz(1), nz(2)], ids);
-    }
-
-    #[test]
-    fn fallback_leaves_out_messages_the_search_did_not_match() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-                * 3 FETCH (UID 3 FLAGS (\\Seen))\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let ids = fallback(false, &steps).unwrap().data;
-        assert_eq!(vec![nz(2), nz(1)], ids);
-    }
-
-    #[test]
-    fn fallback_empty_search_returns_empty_without_fetch() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH\r\nA1 OK SEARCH completed\r\n"),
-        ];
-        assert!(fallback(false, &steps).unwrap().data.is_empty());
+        assert_eq!(date_sort_key(Some(b"Mon, not a date")), None);
+        assert_eq!(date_sort_key(Some(b"Mon,")), None);
     }
 
     /// The format iCloud fixtures use: the weekday leads the string, so a
@@ -1067,42 +721,6 @@ mod tests {
         assert!(date_sort_key(None) < mon);
     }
 
-    /// 11 Nov 2026 is a Wednesday.
-    #[test]
-    fn date_sort_key_ignores_a_wrong_weekday() {
-        let expected = DateTime::parse_from_rfc3339("2026-11-11T06:00:00Z").expect("rfc3339");
-
-        let date = date_sort_key(Some(b"Mon, 11 Nov 2026 06:00:00 +0000"));
-        assert_eq!(date, Some(expected));
-
-        assert_eq!(date_sort_key(Some(b"Mon, not a date")), None);
-        assert_eq!(date_sort_key(Some(b"Mon,")), None);
-    }
-
-    fn nz(n: u32) -> NonZeroU32 {
-        NonZeroU32::new(n).expect("non-zero")
-    }
-
-    /// One chunk of a sort's FETCH, `(seq, uid)` per message.
-    fn chunk(messages: &[(u32, u32)]) -> BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>> {
-        messages
-            .iter()
-            .map(|(seq, uid)| (nz(*seq), Vec1::from(MessageDataItem::Uid(nz(*uid)))))
-            .collect()
-    }
-
-    /// A second chunk renumbered by an EXPUNGE during its `UID FETCH`
-    /// names a sequence number the first chunk holds: both messages stay.
-    #[test]
-    fn a_renumbered_chunk_takes_no_message_of_another() {
-        let mut fetched = BTreeMap::new();
-        join(&mut fetched, chunk(&[(1, 10), (2, 11)]), true);
-        join(&mut fetched, chunk(&[(2, 12)]), true);
-
-        let ids: Vec<u32> = fetched.keys().map(|id| id.get()).collect();
-        assert_eq!(vec![10, 11, 12], ids);
-    }
-
     /// A later chunk carrying the unsolicited FETCH of a message an
     /// earlier chunk read keeps what the earlier one read.
     #[test]
@@ -1122,5 +740,29 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, MessageDataItem::Rfc822Size(42)))
         );
+    }
+
+    /// A second chunk renumbered by an EXPUNGE during its `UID FETCH`
+    /// names a sequence number the first chunk holds: both messages stay.
+    #[test]
+    fn a_renumbered_chunk_takes_no_message_of_another() {
+        let mut fetched = BTreeMap::new();
+        join(&mut fetched, chunk(&[(1, 10), (2, 11)]), true);
+        join(&mut fetched, chunk(&[(2, 12)]), true);
+
+        let ids: Vec<u32> = fetched.keys().map(|id| id.get()).collect();
+        assert_eq!(vec![10, 11, 12], ids);
+    }
+
+    /// One chunk of a sort's FETCH, `(seq, uid)` per message.
+    fn chunk(messages: &[(u32, u32)]) -> BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>> {
+        messages
+            .iter()
+            .map(|(seq, uid)| (nz(*seq), Vec1::from(MessageDataItem::Uid(nz(*uid)))))
+            .collect()
+    }
+
+    fn nz(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("non-zero")
     }
 }

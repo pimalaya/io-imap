@@ -1,8 +1,10 @@
+//! # Light std client
+//!
 //! Light std client: build the TLS stream yourself, implement the one
 //! [`ImapClient::run`] method over it, and every command of the trait
 //! comes with it; here the greeting. Requires the `std` feature.
 //!
-//! [`ImapClientStd`](io_imap::client::ImapClientStd) does the same over
+//! [`ImapClientStd`](io_imap::client::std::ImapClientStd) does the same over
 //! pimalaya-stream's `NetHost`, opening the stream itself; this is the
 //! shape for a stream opened elsewhere (a socket handed over by a proxy,
 //! a TLS stack of the application's choosing).
@@ -20,7 +22,7 @@ use std::{
 
 use io_free::{buffer::*, net::*, pump::*};
 use io_imap::{
-    client::{ImapClient, ImapClientError},
+    client::{ImapClient, error::ImapClientError},
     coroutine::*,
     types::core::TagGenerator,
 };

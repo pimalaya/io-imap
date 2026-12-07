@@ -1,3 +1,5 @@
+//! # CLOSE
+//!
 //! IMAP CLOSE coroutine: expunge \Deleted and unselect.
 //!
 //! # Example
@@ -75,60 +77,4 @@ pub async fn imap_mailbox_close<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::close::*,
-        send::ImapCommandFailure,
-    };
-
-    fn close(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        script(imap_mailbox_close(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        close(&[Write(b"A1 CLOSE\r\n"), Read(b"A1 OK CLOSE completed\r\n")]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO no mailbox selected\r\n";
-        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD CLOSE syntax error\r\n";
-        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "CLOSE syntax error");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = close(&[Write(b"A1 CLOSE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

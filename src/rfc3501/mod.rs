@@ -1,3 +1,5 @@
+//! # RFC 3501
+//!
 //! IMAP4rev1 base protocol.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc3501>

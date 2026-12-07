@@ -1,3 +1,5 @@
+//! # STORE
+//!
 //! IMAP STORE coroutines: echo ([`imap_message_store`]) and silent
 //! ([`imap_message_store_silent`]) variants.
 //!
@@ -227,83 +229,4 @@ async fn store<V: ImapIo>(
     trace!("send IMAP command {body:?}");
 
     imap_send_ok(io, handle, body).await
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::store::*,
-        send::ImapCommandFailure,
-    };
-
-    fn opts(uid: bool) -> ImapMessageStoreOptions {
-        ImapMessageStoreOptions { uid }
-    }
-
-    fn echo(
-        sequence_set: &str,
-        uid: bool,
-        steps: &[Step<'_>],
-    ) -> Result<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>, ImapCommandError> {
-        let sequence_set = sequence_set.try_into().expect("valid sequence set");
-        let flags = vec![Flag::Seen];
-        let io = Io::<Imap>::new();
-        let store = imap_message_store(io, HANDLE, sequence_set, StoreType::Add, flags, opts(uid));
-        Ok(script(store, steps)?.data)
-    }
-
-    #[test]
-    fn echo_success_returns_map() {
-        let steps = [
-            Write(b"A1 STORE 1 +FLAGS (\\Seen)\r\n"),
-            Read(b"* 1 FETCH (FLAGS (\\Seen))\r\nA1 OK STORE completed\r\n"),
-        ];
-        assert_eq!(1, echo("1", false, &steps).unwrap().len());
-    }
-
-    #[test]
-    fn echo_uid_variant_sends_uid_store() {
-        let steps = [
-            Write(b"A1 UID STORE 42 +FLAGS (\\Seen)\r\n"),
-            Read(b"A1 OK STORE completed\r\n"),
-        ];
-        assert!(echo("42", true, &steps).unwrap().is_empty());
-    }
-
-    #[test]
-    fn silent_success_returns_ok() {
-        let steps = [
-            Write(b"A1 STORE 1 +FLAGS.SILENT (\\Seen)\r\n"),
-            Read(b"A1 OK STORE completed\r\n"),
-        ];
-        let sequence_set = "1".try_into().expect("valid sequence set");
-        let flags = vec![Flag::Seen];
-        let io = Io::<Imap>::new();
-        let kind = StoreType::Add;
-        let store = imap_message_store_silent(io, HANDLE, sequence_set, kind, flags, opts(false));
-
-        script(store, &steps).unwrap();
-    }
-
-    #[test]
-    fn echo_tagged_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 STORE 1 +FLAGS (\\Seen)\r\n"),
-            Read(b"A1 NO mailbox is read-only\r\n"),
-        ];
-        let err = echo("1", false, &steps).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox is read-only");
-    }
 }

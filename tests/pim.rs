@@ -1,3 +1,5 @@
+//! # io-pim backend
+//!
 //! The io-pim backend against a local server on the loopback, as an
 //! application runs it: its own vocabulary, secret sources and enum of
 //! backends, and a host answering the network with pimalaya-stream's
@@ -29,7 +31,7 @@ use io_free::{
 };
 use io_imap::{
     coroutine::ImapTagNext,
-    pim::{ImapPimBackend, ImapPimConfig, ImapPimSasl},
+    pim::{ImapPimBackend, ImapPimConfig, sasl::ImapPimSasl},
     session::{ImapSessionOpenOptions, ImapSessionTransport, imap_session_open},
     types::core::TagGenerator,
 };

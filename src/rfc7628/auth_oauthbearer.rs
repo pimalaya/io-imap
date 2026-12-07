@@ -1,3 +1,5 @@
+//! # OAUTHBEARER
+//!
 //! IMAP SASL OAUTHBEARER coroutine; supports both the non-IR and
 //! SASL-IR (RFC 4959) flows.
 //!
@@ -138,6 +140,34 @@ pub enum ImapAuthOauthbearerError {
     ServerId(ImapCommandError),
 }
 
+impl ImapAuthOauthbearerError {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::NoWithError { .. }
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::NoWithError { .. }
+            | Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapAuthOauthbearerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -179,34 +209,6 @@ impl From<ImapCommandError> for ImapAuthOauthbearerError {
 impl From<ImapCapabilityGetError> for ImapAuthOauthbearerError {
     fn from(err: ImapCapabilityGetError) -> Self {
         Self::Capability(err)
-    }
-}
-
-impl ImapAuthOauthbearerError {
-    /// The status of the NO or BAD that refused the AUTHENTICATE.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::NoWithError { .. }
-            | Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::NoWithError { .. }
-            | Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
-        }
     }
 }
 
@@ -290,171 +292,4 @@ pub async fn imap_auth_oauthbearer<V: ImapIo>(
     };
 
     imap_authenticate(io, handle, AuthMechanism::OAuthBearer, mechanism, policy).await
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::format;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc7628::auth_oauthbearer::*,
-    };
-
-    fn oauthbearer(
-        token: &str,
-        initial_request: bool,
-        steps: &[Step<'_>],
-    ) -> Result<Vec<Capability<'static>>, ImapAuthOauthbearerError> {
-        let opts = ImapAuthOauthbearerOptions {
-            initial_request,
-            ..Default::default()
-        };
-        let user = "user@example.org";
-        let auth = imap_auth_oauthbearer(Io::<Imap>::new(), HANDLE, user, HOST, 993, token, opts);
-        script(auth, steps)
-    }
-
-    /// The server the GS2 header names.
-    const HOST: &str = "imap.example.org";
-
-    /// The initial response of `user@example.org` with `oauth-token`.
-    const CREDS: &str = "bixhPXVzZXJAZXhhbXBsZS5vcmcsAWhvc3Q9aW1hcC5leGFtcGxlLm9yZwFwb3J0PTk5MwFhdXRoPUJlYXJlciBvYXV0aC10b2tlbgEB";
-
-    /// The initial response of `user@example.org` with `expired-token`.
-    const EXPIRED: &str = "bixhPXVzZXJAZXhhbXBsZS5vcmcsAWhvc3Q9aW1hcC5leGFtcGxlLm9yZwFwb3J0PTk5MwFhdXRoPUJlYXJlciBleHBpcmVkLXRva2VuAQE=";
-
-    /// The rejection a server sends in a challenge, base64 and decoded.
-    const REJECTION: (&str, &str) = (
-        "eyJzdGF0dXMiOiI0MDEiLCJzY2hlbWVzIjoiQmVhcmVyIiwic2NvcGUiOiJodHRwczovL21haWwuZ29vZ2xlLmNvbS8ifQ==",
-        "{\"status\":\"401\",\"schemes\":\"Bearer\",\"scope\":\"https://mail.google.com/\"}",
-    );
-
-    #[test]
-    fn ir_success_returns_ok() {
-        let command = format!("A1 AUTHENTICATE OAUTHBEARER {CREDS}\r\n");
-        let steps = [
-            Write(command.as_bytes()),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        oauthbearer("oauth-token", true, &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_invalid_token_returns_no_with_error() {
-        let command = format!("A1 AUTHENTICATE OAUTHBEARER {EXPIRED}\r\n");
-        let challenge = format!("+ {}\r\n", REJECTION.0);
-        let steps = [
-            Write(command.as_bytes()),
-            Read(challenge.as_bytes()),
-            Write(b"AQ==\r\n"),
-            Read(b"A1 NO SASL authentication failed\r\n"),
-        ];
-        let err = oauthbearer("expired-token", true, &steps).unwrap_err();
-
-        let ImapAuthOauthbearerError::NoWithError { info, err } = err else {
-            panic!("expected ImapAuthOauthbearerError::NoWithError, got {err:?}");
-        };
-        assert_eq!(info, "SASL authentication failed");
-        assert_eq!(err, REJECTION.1);
-    }
-
-    #[test]
-    fn ir_tagged_bad_returns_bad_error() {
-        let command = format!("A1 AUTHENTICATE OAUTHBEARER {CREDS}\r\n");
-        let steps = [
-            Write(command.as_bytes()),
-            Read(b"A1 BAD AUTHENTICATE not enabled\r\n"),
-        ];
-        let err = oauthbearer("oauth-token", true, &steps).unwrap_err();
-
-        let ImapAuthOauthbearerError::Command(ImapCommandError {
-            command: "AUTHENTICATE OAUTHBEARER",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "AUTHENTICATE not enabled");
-    }
-
-    /// A server answering the acknowledgement with OK contradicts the
-    /// rejection it just sent. The mechanism read that JSON and keeps it,
-    /// so the failure is reported with the reason rather than as a
-    /// success.
-    #[test]
-    fn ir_rejected_token_acknowledged_then_ok_returns_mechanism_error() {
-        let command = format!("A1 AUTHENTICATE OAUTHBEARER {EXPIRED}\r\n");
-        let challenge = format!("+ {}\r\n", REJECTION.0);
-        let steps = [
-            Write(command.as_bytes()),
-            Read(challenge.as_bytes()),
-            Write(b"AQ==\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        let err = oauthbearer("expired-token", true, &steps).unwrap_err();
-
-        let ImapAuthOauthbearerError::Mechanism(SaslOauthbearerError::Rejected(json)) = err else {
-            panic!("expected ImapAuthOauthbearerError::Mechanism, got {err:?}");
-        };
-        assert_eq!(json, REJECTION.1);
-    }
-
-    #[test]
-    fn ir_extra_challenge_returns_mechanism_error() {
-        let command = format!("A1 AUTHENTICATE OAUTHBEARER {EXPIRED}\r\n");
-        let challenge = format!("+ {}\r\n", REJECTION.0);
-        let steps = [
-            Write(command.as_bytes()),
-            Read(challenge.as_bytes()),
-            Write(b"AQ==\r\n"),
-            Read(challenge.as_bytes()),
-            Write(b"*\r\n"),
-            Read(b"A1 BAD AUTHENTICATE cancelled\r\n"),
-        ];
-        let err = oauthbearer("expired-token", true, &steps).unwrap_err();
-
-        let ImapAuthOauthbearerError::Mechanism(SaslOauthbearerError::UnexpectedChallenge) = err
-        else {
-            panic!("expected ImapAuthOauthbearerError::Mechanism, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let creds = format!("{CREDS}\r\n");
-        let steps = [
-            Write(b"A1 AUTHENTICATE OAUTHBEARER\r\n"),
-            Read(b"+ \r\n"),
-            Write(creds.as_bytes()),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        oauthbearer("oauth-token", false, &steps).unwrap();
-    }
-
-    #[test]
-    fn non_ir_invalid_token_returns_no_with_error() {
-        let creds = format!("{EXPIRED}\r\n");
-        let challenge = format!("+ {}\r\n", REJECTION.0);
-        let steps = [
-            Write(b"A1 AUTHENTICATE OAUTHBEARER\r\n"),
-            Read(b"+ \r\n"),
-            Write(creds.as_bytes()),
-            Read(challenge.as_bytes()),
-            Write(b"AQ==\r\n"),
-            Read(b"A1 NO SASL authentication failed\r\n"),
-        ];
-        let err = oauthbearer("expired-token", false, &steps).unwrap_err();
-
-        let ImapAuthOauthbearerError::NoWithError { info, err } = err else {
-            panic!("expected ImapAuthOauthbearerError::NoWithError, got {err:?}");
-        };
-        assert_eq!(info, "SASL authentication failed");
-        assert_eq!(err, REJECTION.1);
-    }
 }

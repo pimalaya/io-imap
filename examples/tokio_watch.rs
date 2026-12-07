@@ -1,3 +1,5 @@
+//! # Tokio mailbox watch
+//!
 //! Tokio host for the mailbox watch, ended by a [`tokio::select!`] race
 //! instead of a polled flag.
 //!

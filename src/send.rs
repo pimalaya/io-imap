@@ -1,3 +1,5 @@
+//! # Command exchange
+//!
 //! The command exchange every IMAP coroutine runs on: asks the tag of
 //! the command, writes it (a synchronising literal only once the server
 //! asked for it), then reads responses until the command's own
@@ -52,6 +54,9 @@ use crate::coroutine::{ImapIo, ImapTagNext};
 /// bodies past it.
 pub const IMAP_MAX_MESSAGE_LEN: usize = 100 * 1024 * 1024;
 
+/// Largest number of octets of a response an error carries.
+const MAX_ERROR_LEN: usize = 1024;
+
 /// Failure causes of a command exchange.
 #[derive(Clone, Debug)]
 pub enum ImapSendError {
@@ -70,6 +75,16 @@ pub enum ImapSendError {
     /// The stream is then mid-exchange, an interruption included: close
     /// it.
     Net(NetError),
+}
+
+impl ImapSendError {
+    /// Turns the failure of a read into an IMAP one, EOF included.
+    pub(crate) fn read(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
 }
 
 impl fmt::Display for ImapSendError {
@@ -105,67 +120,6 @@ impl From<NetError> for ImapSendError {
     }
 }
 
-impl ImapSendError {
-    /// Turns the failure of a read into an IMAP one, EOF included.
-    pub(crate) fn read(err: NetError) -> Self {
-        match err {
-            NetError::Eof => Self::Eof,
-            err => Self::Net(err),
-        }
-    }
-}
-
-/// A NO or BAD completion: its kind, its response code and its text.
-///
-/// Shared by the command errors, so a caller reads the response code
-/// instead of parsing the text. Displays as the text alone.
-///
-/// Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-7.1>
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ImapStatusError {
-    /// Whether the server answered NO or BAD.
-    pub kind: StatusKind,
-    /// The response code, such as `AUTHENTICATIONFAILED` or `TRYCREATE`.
-    pub code: Option<Code<'static>>,
-    /// The human-readable text.
-    pub text: String,
-}
-
-impl From<StatusBody<'static>> for ImapStatusError {
-    fn from(body: StatusBody<'static>) -> Self {
-        Self {
-            kind: body.kind,
-            code: body.code,
-            text: body.text.to_string(),
-        }
-    }
-}
-
-impl ImapStatusError {
-    /// The response code as spelled on the wire, without its brackets,
-    /// such as `COPYUID 7 1:3 4:6`.
-    ///
-    /// Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-7.1>
-    pub fn code_bytes(&self) -> Option<Vec<u8>> {
-        let body = StatusBody {
-            kind: StatusKind::Ok,
-            code: Some(self.code.clone()?),
-            text: Text::unvalidated("x"),
-        };
-
-        let response = Response::Status(Status::Untagged(body));
-        let bytes = ResponseCodec::new().encode(&response).dump();
-
-        Some(bytes[b"* OK [".len()..bytes.len() - b"] x\r\n".len()].to_vec())
-    }
-}
-
-impl fmt::Display for ImapStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
 /// The failure of a command: which one, and how it failed.
 ///
 /// It is the error of every command with no failure of its own, and what
@@ -177,6 +131,29 @@ pub struct ImapCommandError {
     pub command: &'static str,
     /// How the command failed.
     pub failure: ImapCommandFailure,
+}
+
+impl ImapCommandError {
+    /// The status of the NO or BAD that refused the command.
+    pub fn status(&self) -> Option<&ImapStatusError> {
+        match &self.failure {
+            ImapCommandFailure::No(status) | ImapCommandFailure::Bad(status) => Some(status),
+            ImapCommandFailure::Bye(_)
+            | ImapCommandFailure::MissingTagged
+            | ImapCommandFailure::Send(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub fn is_bye(&self) -> bool {
+        match &self.failure {
+            ImapCommandFailure::Bye(_) => true,
+            ImapCommandFailure::No(_)
+            | ImapCommandFailure::Bad(_)
+            | ImapCommandFailure::MissingTagged
+            | ImapCommandFailure::Send(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for ImapCommandError {
@@ -208,26 +185,54 @@ impl Error for ImapCommandError {
     }
 }
 
-impl ImapCommandError {
-    /// The status of the NO or BAD that refused the command.
-    pub fn status(&self) -> Option<&ImapStatusError> {
-        match &self.failure {
-            ImapCommandFailure::No(status) | ImapCommandFailure::Bad(status) => Some(status),
-            ImapCommandFailure::Bye(_)
-            | ImapCommandFailure::MissingTagged
-            | ImapCommandFailure::Send(_) => None,
+/// A NO or BAD completion: its kind, its response code and its text.
+///
+/// Shared by the command errors, so a caller reads the response code
+/// instead of parsing the text. Displays as the text alone.
+///
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-7.1>
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImapStatusError {
+    /// Whether the server answered NO or BAD.
+    pub kind: StatusKind,
+    /// The response code, such as `AUTHENTICATIONFAILED` or `TRYCREATE`.
+    pub code: Option<Code<'static>>,
+    /// The human-readable text.
+    pub text: String,
+}
+
+impl ImapStatusError {
+    /// The response code as spelled on the wire, without its brackets,
+    /// such as `COPYUID 7 1:3 4:6`.
+    ///
+    /// Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-7.1>
+    pub fn code_bytes(&self) -> Option<Vec<u8>> {
+        let body = StatusBody {
+            kind: StatusKind::Ok,
+            code: Some(self.code.clone()?),
+            text: Text::unvalidated("x"),
+        };
+
+        let response = Response::Status(Status::Untagged(body));
+        let bytes = ResponseCodec::new().encode(&response).dump();
+
+        Some(bytes[b"* OK [".len()..bytes.len() - b"] x\r\n".len()].to_vec())
+    }
+}
+
+impl From<StatusBody<'static>> for ImapStatusError {
+    fn from(body: StatusBody<'static>) -> Self {
+        Self {
+            kind: body.kind,
+            code: body.code,
+            text: body.text.to_string(),
         }
     }
+}
 
-    /// Whether the server closed the session with BYE.
-    pub fn is_bye(&self) -> bool {
-        match &self.failure {
-            ImapCommandFailure::Bye(_) => true,
-            ImapCommandFailure::No(_)
-            | ImapCommandFailure::Bad(_)
-            | ImapCommandFailure::MissingTagged
-            | ImapCommandFailure::Send(_) => false,
-        }
+impl fmt::Display for ImapStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -912,9 +917,6 @@ fn decode_fetch_items(
     Some((items, ImapFetchPartial { seq, uid, failed }))
 }
 
-/// Largest number of octets of a response an error carries.
-const MAX_ERROR_LEN: usize = 1024;
-
 /// The first octets of the response `bytes`, for an error to carry in
 /// place of a message of any length.
 pub(crate) fn error_bytes(bytes: &[u8]) -> Secret<Box<[u8]>> {
@@ -1255,536 +1257,9 @@ impl ImapSendOutput {
 
 #[cfg(test)]
 mod tests {
-    use core::error::Error;
+    use alloc::vec::Vec;
 
-    use alloc::{
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
-
-    use imap_codec::imap_types::{
-        core::Literal, extensions::binary::LiteralOrLiteral8, mailbox::Mailbox,
-        response::StatusKind,
-    };
-    use io_free::{io::Io, net::NetError};
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step::*, run, script},
-        },
-        rfc3501::select::imap_mailbox_select,
-        send::*,
-    };
-
-    const IO: Io<Imap> = Io::new();
-
-    fn noop_with(steps: &[crate::coroutine::script::Step<'_>]) -> ImapSendOutput {
-        script(imap_send(IO, HANDLE, CommandBody::Noop), steps).unwrap()
-    }
-
-    fn append_hi(mode: LiteralMode) -> CommandBody<'static> {
-        let literal = match mode {
-            LiteralMode::Sync => Literal::unvalidated(b"hi".to_vec()),
-            LiteralMode::NonSync => Literal::unvalidated_non_sync(b"hi".to_vec()),
-        };
-
-        CommandBody::Append {
-            mailbox: Mailbox::Inbox,
-            flags: Vec::new(),
-            date: None,
-            message: LiteralOrLiteral8::Literal(literal),
-        }
-    }
-
-    /// Each message of a failure chain says its own level once: the
-    /// wrapped error is reached through `source()` only.
-    #[test]
-    fn a_failure_chain_says_each_level_once() {
-        let steps = [Write(b"A1 SELECT INBOX\r\n"), Fail(NetError::TimedOut)];
-        let select = imap_mailbox_select(IO, HANDLE, Mailbox::Inbox, Default::default());
-        let err = script(select, &steps).unwrap_err();
-        let mut chain: Vec<String> = Vec::new();
-        let mut level: Option<&dyn Error> = Some(&err);
-
-        while let Some(err) = level {
-            chain.push(err.to_string());
-            level = err.source();
-        }
-
-        assert_eq!(
-            chain,
-            [
-                "IMAP SELECT failed",
-                "IMAP command failed",
-                "Network request timed out",
-            ]
-        );
-    }
-
-    #[test]
-    fn command_tag_answered_writes_tagged_command() {
-        let steps = [Write(b"A1 NOOP\r\n"), Read(b"A1 OK NOOP completed\r\n")];
-        let run = run(imap_send(IO, HANDLE, CommandBody::Noop), &steps);
-
-        assert_eq!(1, run.tags);
-        assert_eq!(
-            StatusKind::Ok,
-            run.output.unwrap().tagged.unwrap().body.kind
-        );
-    }
-
-    /// The foreign completion arrives alone, so that taking it would end
-    /// the exchange before the right one is read.
-    #[test]
-    fn foreign_tagged_completion_is_skipped() {
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"B9 NO not yours\r\n"),
-            Read(b"A1 OK NOOP completed\r\n"),
-        ];
-        let tagged = noop_with(&steps).tagged.expect("tagged completion");
-
-        assert_eq!("A1", tagged.tag.as_ref());
-        assert_eq!(StatusKind::Ok, tagged.body.kind);
-    }
-
-    /// Dovecot echoes a UTF-8 mailbox name in the text of a `NO`, which
-    /// IMAP4rev1 keeps ASCII: the completion still ends the exchange.
-    #[test]
-    fn a_completion_holding_8bit_text_is_read() {
-        let reply = "A1 NO [NONEXISTENT] Mailbox doesn't exist: Été\r\n";
-        let steps = [Write(b"A1 NOOP\r\n"), Read(reply.as_bytes())];
-        let tagged = noop_with(&steps).tagged.expect("tagged completion");
-
-        assert_eq!(StatusKind::No, tagged.body.kind);
-        assert!(tagged.body.text.as_ref().ends_with("exist: ??t??"));
-    }
-
-    #[test]
-    fn a_foreign_completion_holding_8bit_text_is_skipped() {
-        let foreign = "B9 NO [NONEXISTENT] Mailbox doesn't exist: Été\r\n";
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(foreign.as_bytes()),
-            Read(b"A1 OK NOOP completed\r\n"),
-        ];
-        let tagged = noop_with(&steps).tagged.expect("tagged completion");
-
-        assert_eq!(StatusKind::Ok, tagged.body.kind);
-    }
-
-    #[test]
-    fn skipped_untagged_response_is_kept_in_output() {
-        let line = b"* FLAGS (OIB-Seen-[Gmail]/All Mail)\r\n";
-        let reply = [line.as_slice(), b"A1 OK NOOP completed\r\n"].concat();
-        let out = noop_with(&[Write(b"A1 NOOP\r\n"), Read(&reply)]);
-
-        assert_eq!(1, out.skipped.len());
-        assert_eq!(line, &**out.skipped[0].declassify());
-    }
-
-    #[test]
-    fn undecodable_response_error_carries_its_first_octets() {
-        let mut reply = b"A1 ".to_vec();
-        reply.resize(64 * 1024, b'x');
-        reply.extend_from_slice(b"\r\n");
-
-        let steps = [Write(b"A1 NOOP\r\n"), Read(&reply)];
-        let err = script(imap_send(IO, HANDLE, CommandBody::Noop), &steps).unwrap_err();
-
-        let ImapSendError::DecodingFailure(bytes) = err else {
-            panic!("expected ImapSendError::DecodingFailure, got {err:?}");
-        };
-        assert_eq!(&reply[..1024], &**bytes.declassify());
-    }
-
-    #[test]
-    fn alerts_are_read_off_untagged_and_tagged_statuses() {
-        let reply = b"* OK [ALERT] disk almost full\r\n\
-            * OK still here\r\n\
-            A1 OK [ALERT] maintenance at midnight\r\n";
-        let out = noop_with(&[Write(b"A1 NOOP\r\n"), Read(reply)]);
-
-        let expected = ["disk almost full", "maintenance at midnight"];
-        assert_eq!(expected, *out.alerts());
-    }
-
-    #[test]
-    fn responses_over_budget_return_too_long_error() {
-        for budget in [
-            ImapSendBudget {
-                responses: 2,
-                ..Default::default()
-            },
-            ImapSendBudget {
-                octets: 24,
-                ..Default::default()
-            },
-        ] {
-            let steps = [
-                Write(b"A1 NOOP\r\n"),
-                Read(b"* 1 EXISTS\r\n* 2 EXISTS\r\n"),
-                Read(b"* 3 EXISTS\r\n"),
-            ];
-            let send = imap_send_with(IO, HANDLE, CommandBody::Noop, budget);
-            let err = script(send, &steps).unwrap_err();
-
-            let ImapSendError::ResponseTooLong(exceeded) = err else {
-                panic!("expected ImapSendError::ResponseTooLong, got {err:?}");
-            };
-            assert_eq!(budget, exceeded);
-        }
-    }
-
-    #[test]
-    fn responses_filling_budget_are_collected() {
-        let budget = ImapSendBudget {
-            responses: 2,
-            octets: 24,
-            ..Default::default()
-        };
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"* 1 EXISTS\r\n* 2 EXISTS\r\nA1 OK NOOP completed\r\n"),
-        ];
-        let send = imap_send_with(IO, HANDLE, CommandBody::Noop, budget);
-
-        assert_eq!(2, script(send, &steps).unwrap().data.len());
-    }
-
-    /// A response past the bound fails before it ends, whatever reads it
-    /// came in, and so does a literal announced past it.
-    #[test]
-    fn a_response_past_its_bound_returns_too_long_error() {
-        let budget = ImapSendBudget {
-            message: 32,
-            ..Default::default()
-        };
-
-        let line = [b"* OK ".as_slice(), &[b'x'; 40]].concat();
-        let literal = b"* 1 FETCH (BODY[] {99999999999999999999}\r\n";
-
-        for reads in [vec![&line[..20], &line[20..]], vec![&literal[..]]] {
-            let mut steps = vec![Write(b"A1 NOOP\r\n")];
-            steps.extend(reads.into_iter().map(Read));
-
-            let send = imap_send_with(IO, HANDLE, CommandBody::Noop, budget);
-            let err = script(send, &steps).unwrap_err();
-
-            let ImapSendError::MessageTooLong(bytes) = err else {
-                panic!("expected ImapSendError::MessageTooLong, got {err:?}");
-            };
-            assert!(bytes.declassify().starts_with(b"* "));
-        }
-    }
-
-    #[test]
-    fn sync_literal_waits_through_untagged_line() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"* OK [ALERT] mailbox almost full\r\n"),
-            Read(b"+ go\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"A1 OK APPEND completed\r\n"),
-        ];
-        let send = imap_send(IO, HANDLE, append_hi(LiteralMode::Sync));
-        let out = script(send, &steps).unwrap();
-
-        assert_eq!(StatusKind::Ok, out.tagged.unwrap().body.kind);
-        assert_eq!(1, out.untagged.len());
-        assert!(out.continuation_request.is_none());
-    }
-
-    /// The literal is a write of its own, never copied behind or before a
-    /// line.
-    #[test]
-    fn sync_literal_waits_through_split_continuation_request() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"+ g"),
-            Read(b"o\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"A1 OK APPEND completed\r\n"),
-        ];
-        let send = imap_send(IO, HANDLE, append_hi(LiteralMode::Sync));
-        let tagged = script(send, &steps).unwrap().tagged.unwrap();
-
-        assert_eq!(StatusKind::Ok, tagged.body.kind);
-    }
-
-    #[test]
-    fn sync_literal_stays_unsent_on_split_no() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"A1 NO [OVERQUOTA] quota exc"),
-            Read(b"eeded\r\n"),
-        ];
-        let send = imap_send(IO, HANDLE, append_hi(LiteralMode::Sync));
-        let tagged = script(send, &steps).unwrap().tagged.unwrap();
-
-        assert_eq!(StatusKind::No, tagged.body.kind);
-    }
-
-    #[test]
-    fn nonsync_literal_is_written_in_three_writes_without_reading() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2+}\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"A1 OK APPEND completed\r\n"),
-        ];
-        let send = imap_send(IO, HANDLE, append_hi(LiteralMode::NonSync));
-
-        assert!(script(send, &steps).unwrap().tagged.is_some());
-    }
-
-    /// The untagged data read past a completion joins the next command,
-    /// and the bytes of an unended response stay unread past it.
-    #[test]
-    fn bytes_past_the_completion_are_left_for_the_next_exchange() {
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"A1 OK done\r\n* 4 EXISTS\r\n"),
-            Write(b"A2 NOOP\r\n"),
-            Read(b"A2 OK done\r\n* BYE"),
-        ];
-        let sends = async {
-            let first = imap_send(IO, HANDLE, CommandBody::Noop).await;
-            let second = imap_send(IO, HANDLE, CommandBody::Noop).await;
-            (first, second)
-        };
-        let run = run(sends, &steps);
-        let (first, second) = run.output;
-
-        assert!(first.unwrap().data.is_empty());
-        assert!(matches!(second.unwrap().data[..], [Data::Exists(4)]));
-        assert_eq!(b"* BYE", &*run.unread);
-    }
-
-    /// A LOGOUT reads past its BYE, to its completion or to the end of
-    /// the stream.
-    #[test]
-    fn logout_reads_past_bye() {
-        let steps = [
-            Write(b"A1 LOGOUT\r\n"),
-            Read(b"* BYE bye\r\n"),
-            Read(b"A1 OK LOGOUT completed\r\n"),
-        ];
-        let out = script(imap_send(IO, HANDLE, CommandBody::Logout), &steps).unwrap();
-        assert!(out.bye.is_some() && out.tagged.is_some());
-
-        let steps = [Write(b"A1 LOGOUT\r\n"), Read(b"* BYE bye\r\n"), Read(b"")];
-        let out = script(imap_send(IO, HANDLE, CommandBody::Logout), &steps).unwrap();
-        assert!(out.bye.is_some() && out.tagged.is_none());
-    }
-
-    /// A continuation request read before a command was written answers
-    /// no line of it: the synchronising literal waits for one read after
-    /// its line.
-    #[test]
-    fn a_stale_continuation_request_releases_no_literal() {
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"A1 OK done\r\n+ go\r\n"),
-            Write(b"A2 APPEND INBOX {2}\r\n"),
-            Read(b"+ ok\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"A2 OK APPEND completed\r\n"),
-        ];
-        let sends = async {
-            imap_send(IO, HANDLE, CommandBody::Noop).await.unwrap();
-            imap_send(IO, HANDLE, append_hi(LiteralMode::Sync)).await
-        };
-        let tagged = script(sends, &steps).unwrap().tagged.unwrap();
-
-        assert_eq!("APPEND completed", tagged.body.text.as_ref());
-    }
-
-    /// A completion read before its command was written cannot be its
-    /// answer, whatever its tag.
-    #[test]
-    fn a_stale_completion_ends_no_command() {
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"A1 OK done\r\nA2 OK early\r\n"),
-            Write(b"A2 NOOP\r\n"),
-            Read(b"A2 OK real\r\n"),
-        ];
-        let sends = async {
-            imap_send(IO, HANDLE, CommandBody::Noop).await.unwrap();
-            imap_send(IO, HANDLE, CommandBody::Noop).await
-        };
-        let tagged = script(sends, &steps).unwrap().tagged.unwrap();
-
-        assert_eq!("real", tagged.body.text.as_ref());
-    }
-
-    /// A LOGOUT completed before its BYE, both in one read, takes the BYE
-    /// it already holds rather than leaving it to no one.
-    #[test]
-    fn logout_takes_a_bye_read_past_its_completion() {
-        let steps = [
-            Write(b"A1 LOGOUT\r\n"),
-            Read(b"A1 OK LOGOUT completed\r\n* BYE bye\r\n"),
-        ];
-        let run = run(imap_send(IO, HANDLE, CommandBody::Logout), &steps);
-        let out = run.output.unwrap();
-
-        assert!(out.bye.is_some() && out.tagged.is_some());
-        assert!(run.unread.is_empty());
-    }
-
-    /// Over TLS, a server closing after its BYE may fail the read rather
-    /// than end the stream: the LOGOUT is done all the same.
-    #[test]
-    fn logout_completes_on_a_failed_read_after_its_bye() {
-        let reset = core::fmt::Error;
-        let steps = [
-            Write(b"A1 LOGOUT\r\n"),
-            Read(b"* BYE bye\r\n"),
-            Fail(NetError::failed(reset)),
-        ];
-        let out = script(imap_send(IO, HANDLE, CommandBody::Logout), &steps).unwrap();
-
-        assert!(out.bye.is_some() && out.tagged.is_none());
-    }
-
-    /// A response reaching the bound unended fails at once: a host whose
-    /// buffer is as large as the bound would refuse the next read.
-    #[test]
-    fn a_response_reaching_its_bound_fails_without_reading_on() {
-        let budget = ImapSendBudget {
-            message: 32,
-            ..Default::default()
-        };
-        let line = [b"* OK ".as_slice(), &[b'x'; 27]].concat();
-        let steps = [Write(b"A1 NOOP\r\n"), Read(&line)];
-        let send = imap_send_with(IO, HANDLE, CommandBody::Noop, budget);
-
-        let err = script(send, &steps).unwrap_err();
-        assert!(matches!(err, ImapSendError::MessageTooLong(_)));
-    }
-
-    #[test]
-    fn eof_before_completion_returns_eof_error() {
-        let steps = [
-            Write(b"A1 NOOP\r\n"),
-            Read(b"* 1 EXISTS\r\nA1 O"),
-            Read(b""),
-        ];
-        let err = script(imap_send(IO, HANDLE, CommandBody::Noop), &steps).unwrap_err();
-
-        assert!(matches!(err, ImapSendError::Eof));
-    }
-
-    #[test]
-    fn a_failed_read_returns_the_host_error() {
-        let steps = [Write(b"A1 NOOP\r\n"), Fail(NetError::Interrupted)];
-        let err = script(imap_send(IO, HANDLE, CommandBody::Noop), &steps).unwrap_err();
-
-        assert!(matches!(err, ImapSendError::Net(NetError::Interrupted)));
-    }
-
-    /// The end of the first response, searched from the start of `buf`.
-    fn fresh_message_end(buf: &[u8]) -> Option<usize> {
-        let mut at = 0;
-
-        loop {
-            let end = at + buf.get(at..)?.iter().position(|byte| *byte == b'\n')? + 1;
-
-            match literal_len(&buf[at..end]) {
-                None => return Some(end),
-                Some(len) => at = end.saturating_add(len),
-            }
-        }
-    }
-
-    #[test]
-    fn message_end_frames_lines_and_literals() {
-        let cases: [(&[u8], Option<usize>); 7] = [
-            (b"* 1 EXISTS\r\n* 2", Some(12)),
-            (b"* 1 EXISTS", None),
-            (b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n", Some(29)),
-            (b"* 1 FETCH (BODY[] {3}\r\nab", None),
-            (b"* 1 FETCH (BODY[] ~{2}\n\r\n)\n", Some(27)),
-            (b"* OK {x}\r\n", Some(10)),
-            (b"* OK {99999999999999999999999}\r\n", None),
-        ];
-
-        for (buf, expected) in cases {
-            assert_eq!(expected, ImapMessageEnd::default().find(buf), "{buf:?}");
-        }
-    }
-
-    /// A seeded stream of response-like bytes, each cut into seeded reads:
-    /// at every read, the resumed search finds what a fresh one finds.
-    #[test]
-    fn a_resumed_search_matches_a_fresh_one_over_any_reads() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut bytes = Vec::new();
-        let mut found = 0;
-
-        for _ in 0..20_000 {
-            bytes.clear();
-
-            for _ in 0..next() % 30 {
-                let piece: &[u8] = match next() % 12 {
-                    0..=2 => b"* 1 EXISTS\r\n",
-                    3 => b"{3}\r\n",
-                    4 => b"{0+}\r\n",
-                    5 => b"~{2}\n",
-                    6 => b"\n",
-                    7 => b"\r\n",
-                    8 => b"{",
-                    9 => b"}",
-                    10 => b"7",
-                    _ => b"x",
-                };
-                bytes.extend_from_slice(piece);
-            }
-
-            let mut search = ImapMessageEnd::default();
-            let mut len = 0;
-
-            loop {
-                let rest = bytes.len() - len;
-                len += if rest == 0 {
-                    0
-                } else {
-                    1 + (next() as usize) % rest.min(24)
-                };
-
-                let resumed = search.find(&bytes[..len]);
-                assert_eq!(
-                    resumed,
-                    fresh_message_end(&bytes[..len]),
-                    "{bytes:?} at {len}"
-                );
-
-                if resumed.is_some() {
-                    found += 1;
-                    break;
-                }
-
-                if len == bytes.len() {
-                    break;
-                }
-            }
-        }
-
-        assert!(found > 10_000, "only {found} streams held a response");
-    }
+    use crate::send::*;
 
     const FETCH_LINE: &[u8] = b"* 12 fetch (BODY[HEADER.FIELDS (FROM \"TO]\")]<0> {5}\r\nab)cd \
         FLAGS (\\Seen (x) \"a\\\"b)\") X-GM-MSGID 1278455344230334865 \
@@ -1883,26 +1358,98 @@ mod tests {
     }
 
     #[test]
-    fn status_code_bytes_spell_the_wire_code() {
-        let wire: [&[u8]; 4] = [
-            b"COPYUID 7 1:3 4:6",
-            b"TRYCREATE",
-            b"PERMANENTFLAGS (\\Seen \\*)",
-            b"X-WEIRD \xe9t\xe9",
+    fn message_end_frames_lines_and_literals() {
+        let cases: [(&[u8], Option<usize>); 7] = [
+            (b"* 1 EXISTS\r\n* 2", Some(12)),
+            (b"* 1 EXISTS", None),
+            (b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n", Some(29)),
+            (b"* 1 FETCH (BODY[] {3}\r\nab", None),
+            (b"* 1 FETCH (BODY[] ~{2}\n\r\n)\n", Some(27)),
+            (b"* OK {x}\r\n", Some(10)),
+            (b"* OK {99999999999999999999999}\r\n", None),
         ];
 
-        for code in wire {
-            let mut line = b"a1 NO [".to_vec();
-            line.extend_from_slice(code);
-            line.extend_from_slice(b"] refused\r\n");
+        for (buf, expected) in cases {
+            assert_eq!(expected, ImapMessageEnd::default().find(buf), "{buf:?}");
+        }
+    }
 
-            let (_, response) = ResponseCodec::new().decode(&line).unwrap();
-            let Response::Status(Status::Tagged(Tagged { body, .. })) = response else {
-                panic!("expected a tagged status, got {response:?}");
-            };
+    /// A seeded stream of response-like bytes, each cut into seeded reads:
+    /// at every read, the resumed search finds what a fresh one finds.
+    #[test]
+    fn a_resumed_search_matches_a_fresh_one_over_any_reads() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut bytes = Vec::new();
+        let mut found = 0;
 
-            let status = ImapStatusError::from(body.into_static());
-            assert_eq!(status.code_bytes().as_deref(), Some(code));
+        for _ in 0..20_000 {
+            bytes.clear();
+
+            for _ in 0..next() % 30 {
+                let piece: &[u8] = match next() % 12 {
+                    0..=2 => b"* 1 EXISTS\r\n",
+                    3 => b"{3}\r\n",
+                    4 => b"{0+}\r\n",
+                    5 => b"~{2}\n",
+                    6 => b"\n",
+                    7 => b"\r\n",
+                    8 => b"{",
+                    9 => b"}",
+                    10 => b"7",
+                    _ => b"x",
+                };
+                bytes.extend_from_slice(piece);
+            }
+
+            let mut search = ImapMessageEnd::default();
+            let mut len = 0;
+
+            loop {
+                let rest = bytes.len() - len;
+                len += if rest == 0 {
+                    0
+                } else {
+                    1 + (next() as usize) % rest.min(24)
+                };
+
+                let resumed = search.find(&bytes[..len]);
+                assert_eq!(
+                    resumed,
+                    fresh_message_end(&bytes[..len]),
+                    "{bytes:?} at {len}"
+                );
+
+                if resumed.is_some() {
+                    found += 1;
+                    break;
+                }
+
+                if len == bytes.len() {
+                    break;
+                }
+            }
+        }
+
+        assert!(found > 10_000, "only {found} streams held a response");
+    }
+
+    /// The end of the first response, searched from the start of `buf`.
+    fn fresh_message_end(buf: &[u8]) -> Option<usize> {
+        let mut at = 0;
+
+        loop {
+            let end = at + buf.get(at..)?.iter().position(|byte| *byte == b'\n')? + 1;
+
+            match literal_len(&buf[at..end]) {
+                None => return Some(end),
+                Some(len) => at = end.saturating_add(len),
+            }
         }
     }
 }

@@ -1,3 +1,5 @@
+//! # Async client trait
+//!
 //! Proves the async client trait is usable the way an async consumer
 //! actually uses it: one `run` implementation over a runtime transport,
 //! then `tokio::spawn` over a command that came from a default body.
@@ -18,7 +20,7 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_imap::{
-    client::{ImapClientAsync, ImapClientError},
+    client::{ImapClientAsync, error::ImapClientError},
     coroutine::{Imap, ImapOutput, ImapYield},
     types::core::Tag,
 };

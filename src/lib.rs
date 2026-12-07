@@ -143,7 +143,7 @@
 //! watch, the streamed APPEND and FETCHes) are not defaulted: they are
 //! where implementations are expected to differ.
 //!
-//! [`client::ImapClientStd`] (`std` feature) is the in-tree
+//! [`client::std::ImapClientStd`] (`std` feature) is the in-tree
 //! implementation: pimalaya-stream's `NetHost` answering the network
 //! requests, a read buffer living as long as the connection and the
 //! imap-types `TagGenerator` answering every tag request. Its `connect`
@@ -151,6 +151,11 @@
 //! opinionated methods (mailbox watch, streamed APPEND, the two streamed
 //! FETCHes) stay inherent to it because each encodes a runtime-specific
 //! choice.
+//!
+//! [`client::connect::ImapClientConnectOptions::prepare`] (`connect`
+//! feature) holds the steps of a connect no runtime changes: the checks of
+//! the options, the URL, the SCRAM nonce and the session coroutine, so a
+//! client on another runtime only builds its host and pumps.
 //!
 //! ## Conventions
 //!
@@ -228,6 +233,7 @@ pub mod watch;
 /// The imap-codec crate this version of io-imap builds on, re-exported
 /// so consumers encode and decode with the exact same codec version.
 pub use imap_codec as codec;
+
 /// The imap-types crate matching [`codec`], re-exported for the same
 /// version-lock reason.
 ///

@@ -1,3 +1,5 @@
+//! # UNSUBSCRIBE
+//!
 //! IMAP UNSUBSCRIBE coroutine removing a mailbox from the subscription list.
 //!
 //! # Example
@@ -82,56 +84,4 @@ pub async fn imap_mailbox_unsubscribe<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::unsubscribe::*,
-        send::ImapCommandFailure,
-    };
-
-    fn unsubscribe(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        let mailbox = "Archive".try_into().expect("valid mailbox");
-        script(
-            imap_mailbox_unsubscribe(Io::<Imap>::new(), HANDLE, mailbox),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"A1 OK UNSUBSCRIBE completed\r\n";
-        unsubscribe(&[Write(b"A1 UNSUBSCRIBE Archive\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO not subscribed\r\n";
-        let steps = [Write(b"A1 UNSUBSCRIBE Archive\r\n"), Read(reply)];
-        let err = unsubscribe(&steps).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "not subscribed");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let steps = [Write(b"A1 UNSUBSCRIBE Archive\r\n"), Read(reply)];
-        let err = unsubscribe(&steps).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

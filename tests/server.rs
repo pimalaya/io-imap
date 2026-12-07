@@ -1,19 +1,10 @@
+//! # Server session
+//!
 //! Tests for the I/O-free server session: RFC example sessions replayed
 //! byte for byte, the client coroutines of this crate run against it in
 //! memory, literals and limits.
 
 #![cfg(feature = "server")]
-
-use io_imap::{
-    codec::{ResponseCodec, decode::Decoder},
-    server::*,
-    types::{
-        command::{Command, CommandBody},
-        mailbox::Mailbox,
-        response::{Capability, Response},
-    },
-};
-use secrecy::ExposeSecret;
 
 #[cfg(feature = "client")]
 use std::{future::Future, pin::pin, time::Duration};
@@ -27,6 +18,15 @@ use io_free::{
     time::TimeNow,
     vocab,
 };
+use io_imap::{
+    codec::{ResponseCodec, decode::Decoder},
+    server::*,
+    types::{
+        command::{Command, CommandBody},
+        mailbox::Mailbox,
+        response::{Capability, Response},
+    },
+};
 #[cfg(feature = "client")]
 use io_imap::{
     coroutine::ImapTagNext,
@@ -39,6 +39,13 @@ use io_imap::{
         sequence::SequenceSet,
     },
 };
+use secrecy::ExposeSecret;
+
+#[cfg(feature = "client")]
+const IO: Io<Peer> = Io::new();
+
+#[cfg(feature = "client")]
+const H: Handle = Handle(0);
 
 /// The session under test, the bytes it wrote, and what it asked.
 struct Link {
@@ -578,12 +585,6 @@ vocab! {
         Emit(ImapIdleEmit),
     }
 }
-
-#[cfg(feature = "client")]
-const IO: Io<Peer> = Io::new();
-
-#[cfg(feature = "client")]
-const H: Handle = Handle(0);
 
 /// The client end of a [`Link`]: its read buffer, kept from one command to
 /// the next, the tags it gave, and the IDLE events handed over to it.

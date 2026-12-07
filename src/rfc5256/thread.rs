@@ -1,3 +1,5 @@
+//! # THREAD
+//!
 //! IMAP THREAD coroutine returning the server-built thread tree.
 //!
 //! # Example
@@ -105,6 +107,24 @@ pub enum ImapMessageThreadError {
     MissingData,
 }
 
+impl ImapMessageThreadError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingData => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingData => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapMessageThreadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -126,24 +146,6 @@ impl Error for ImapMessageThreadError {
 impl From<ImapCommandError> for ImapMessageThreadError {
     fn from(err: ImapCommandError) -> Self {
         Self::Command(err)
-    }
-}
-
-impl ImapMessageThreadError {
-    /// The status of the NO or BAD that refused the command.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::MissingData => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::MissingData => false,
-        }
     }
 }
 
@@ -181,72 +183,4 @@ pub async fn imap_message_thread<V: ImapIo>(
 
     let threads = threads.ok_or(ImapMessageThreadError::MissingData)?;
     Ok(out.output(threads))
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5256::thread::*,
-        send::ImapCommandFailure,
-    };
-
-    fn thread(steps: &[Step<'_>]) -> Result<Vec<Thread>, ImapMessageThreadError> {
-        let algorithm = ThreadingAlgorithm::OrderedSubject;
-        let criteria = Vec1::from(SearchKey::All);
-        let opts = ImapMessageThreadOptions::default();
-        let thread = imap_message_thread(Io::<Imap>::new(), HANDLE, algorithm, criteria, opts);
-        Ok(script(thread, steps)?.data)
-    }
-
-    const COMMAND: &[u8] = b"A1 THREAD ORDEREDSUBJECT UTF-8 ALL\r\n";
-
-    #[test]
-    fn success_returns_threads() {
-        let reply = b"* THREAD (1)(2 3)\r\nA1 OK THREAD completed\r\n";
-        let threads = thread(&[Write(COMMAND), Read(reply)]).unwrap();
-        assert_eq!(2, threads.len());
-    }
-
-    #[test]
-    fn missing_data_returns_missing_data_error() {
-        let reply = b"A1 OK THREAD completed\r\n";
-        let err = thread(&[Write(COMMAND), Read(reply)]).unwrap_err();
-        assert!(matches!(err, ImapMessageThreadError::MissingData));
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO no mailbox selected\r\n";
-        let err = thread(&[Write(COMMAND), Read(reply)]).unwrap_err();
-
-        let ImapMessageThreadError::Command(ImapCommandError {
-            command: "THREAD",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = thread(&[Write(COMMAND), Read(reply)]).unwrap_err();
-
-        let ImapMessageThreadError::Command(ImapCommandError {
-            command: "THREAD",
-            failure: ImapCommandFailure::Bye(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

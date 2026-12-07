@@ -1,3 +1,5 @@
+//! # Tokio coroutine
+//!
 //! Async, tokio-rustls example: same shape as `std_coroutine` but on
 //! top of `tokio::net::TcpStream` + `tokio_rustls::TlsConnector`. The
 //! coroutine itself is identical; only the I/O glue changes, and the

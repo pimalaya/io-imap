@@ -1,3 +1,5 @@
+//! # LOGOUT
+//!
 //! IMAP LOGOUT coroutine terminating the session.
 //!
 //! # Example
@@ -79,6 +81,16 @@ pub enum ImapLogoutError {
     MissingBye,
 }
 
+impl ImapLogoutError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingBye => None,
+        }
+    }
+}
+
 impl fmt::Display for ImapLogoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -102,16 +114,6 @@ impl Error for ImapLogoutError {
 impl From<ImapCommandError> for ImapLogoutError {
     fn from(err: ImapCommandError) -> Self {
         Self::Command(err)
-    }
-}
-
-impl ImapLogoutError {
-    /// The status of the NO or BAD that refused the command.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::MissingBye => None,
-        }
     }
 }
 
@@ -147,80 +149,4 @@ pub async fn imap_logout<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), Ima
     };
 
     Err(failed(failure).into())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::logout::*,
-        send::ImapSendError,
-    };
-
-    fn logout(steps: &[Step<'_>]) -> Result<(), ImapLogoutError> {
-        script(imap_logout(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"* BYE bye\r\nA1 OK LOGOUT completed\r\n";
-        logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn bye_and_completion_in_two_reads_return_ok() {
-        let steps = [
-            Write(b"A1 LOGOUT\r\n"),
-            Read(b"* BYE bye\r\n"),
-            Read(b"A1 OK LOGOUT completed\r\n"),
-        ];
-        logout(&steps).unwrap();
-    }
-
-    #[test]
-    fn bye_then_eof_returns_ok() {
-        logout(&[Write(b"A1 LOGOUT\r\n"), Read(b"* BYE bye\r\n"), Read(b"")]).unwrap();
-    }
-
-    #[test]
-    fn missing_bye_returns_missing_bye_error() {
-        let reply = b"A1 OK LOGOUT completed\r\n";
-        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap_err();
-
-        assert!(matches!(err, ImapLogoutError::MissingBye));
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"* BYE bye\r\nA1 BAD LOGOUT not allowed\r\n";
-        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapLogoutError::Command(ImapCommandError {
-            command: "LOGOUT",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "LOGOUT not allowed");
-    }
-
-    /// Without a BYE, the end of the stream fails the exchange.
-    #[test]
-    fn eof_before_bye_returns_eof_error() {
-        let err = logout(&[Write(b"A1 LOGOUT\r\n"), Read(b"")]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapLogoutError::Command(ImapCommandError {
-                command: "LOGOUT",
-                failure: ImapCommandFailure::Send(ImapSendError::Eof)
-            })
-        ));
-    }
 }

@@ -1,3 +1,5 @@
+//! # APPENDUID
+//!
 //! IMAP APPEND coroutine returning only the APPENDUID pair (NonZeroU32).
 //! Lighter than [`imap_message_append`]; drops EXISTS, and takes the
 //! message as a literal built by the caller, a `literal8` included.
@@ -132,73 +134,5 @@ pub async fn imap_append_uid<V: ImapIo>(
     match out.code() {
         Some(Code::AppendUid { uid_validity, uid }) => Ok(Some((*uid_validity, *uid))),
         _ => Ok(None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use imap_codec::imap_types::core::Literal;
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc4315::appenduid::*,
-        send::ImapCommandFailure,
-    };
-
-    fn append(steps: &[Step<'_>]) -> Result<Option<(NonZeroU32, NonZeroU32)>, ImapCommandError> {
-        let mailbox = "INBOX".try_into().expect("valid mailbox");
-        let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(b"x"));
-        let opts = ImapAppendUidOptions::default();
-        let append = imap_append_uid(Io::<Imap>::new(), HANDLE, mailbox, message, opts);
-        script(append, steps)
-    }
-
-    fn steps(reply: &[u8]) -> [Step<'_>; 4] {
-        [
-            Write(b"A1 APPEND INBOX {1+}\r\n"),
-            Write(b"x"),
-            Write(b"\r\n"),
-            Read(reply),
-        ]
-    }
-
-    #[test]
-    fn success_with_appenduid_returns_pair() {
-        let reply = b"A1 OK [APPENDUID 1700000000 7] APPEND completed\r\n";
-        let pair = append(&steps(reply)).unwrap().expect("APPENDUID returned");
-
-        assert_eq!(1700000000, pair.0.get());
-        assert_eq!(7, pair.1.get());
-    }
-
-    #[test]
-    fn success_without_appenduid_returns_none() {
-        let reply = b"A1 OK APPEND completed\r\n";
-        assert!(append(&steps(reply)).unwrap().is_none());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox is read-only\r\n";
-        let err = append(&steps(reply)).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox is read-only");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let err = append(&steps(b"* BYE going down\r\n")).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
     }
 }

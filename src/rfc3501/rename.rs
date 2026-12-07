@@ -1,3 +1,5 @@
+//! # RENAME
+//!
 //! IMAP RENAME coroutine renaming a mailbox.
 //!
 //! # Example
@@ -85,55 +87,4 @@ pub async fn imap_mailbox_rename<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::rename::*,
-        send::ImapCommandFailure,
-    };
-
-    fn rename(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        let from = "Old".try_into().expect("valid mailbox");
-        let to = "New".try_into().expect("valid mailbox");
-        script(
-            imap_mailbox_rename(Io::<Imap>::new(), HANDLE, from, to),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"A1 OK RENAME completed\r\n";
-        rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO target mailbox already exists\r\n";
-        let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "target mailbox already exists");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = rename(&[Write(b"A1 RENAME Old New\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

@@ -1,3 +1,5 @@
+//! # Gmail live tests
+//!
 //! Live end-to-end tests against Gmail; ignored by default, need
 //! credentials in the environment.
 //!
@@ -37,7 +39,9 @@ mod common;
 use std::{borrow::Cow, env, fs, time::Duration};
 
 use io_imap::{
-    client::{ImapClient, ImapClientError, ImapClientStd, ImapClientStdConnectOptions},
+    client::{
+        ImapClient, connect::ImapClientConnectOptions, error::ImapClientError, std::ImapClientStd,
+    },
     sasl::auth_xoauth2::ImapAuthXoauth2Error,
     session::ImapSessionOpenError,
 };
@@ -102,7 +106,7 @@ fn oauth_xoauth2_rejected() {
         username: String::from("io-xoauth2-test-nobody@pimalaya.org"),
         token: String::from("io-imap-test-not-a-token").into(),
     };
-    let opts = ImapClientStdConnectOptions {
+    let opts = ImapClientConnectOptions {
         sasl: Some(Sasl::Xoauth2(creds)),
         ..Default::default()
     };
@@ -138,7 +142,7 @@ fn oauth_oauthbearer() {
         port: 993,
         token: token().into(),
     };
-    let opts = ImapClientStdConnectOptions {
+    let opts = ImapClientConnectOptions {
         sasl: Some(Sasl::Oauthbearer(creds)),
         ..Default::default()
     };

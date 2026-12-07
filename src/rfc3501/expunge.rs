@@ -1,3 +1,5 @@
+//! # EXPUNGE
+//!
 //! IMAP EXPUNGE coroutine returning the expunged sequence numbers.
 //!
 //! # Example
@@ -100,62 +102,4 @@ pub(crate) fn expunged(out: &mut ImapSendOutput) -> Vec<NonZeroU32> {
     });
 
     seqs.collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::expunge::*,
-        send::ImapCommandFailure,
-    };
-
-    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
-        Ok(script(imap_mailbox_expunge(Io::<Imap>::new(), HANDLE), steps)?.data)
-    }
-
-    #[test]
-    fn success_collects_expunged_seqs() {
-        let reply = b"* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 7 EXPUNGE\r\nA1 OK EXPUNGE completed\r\n";
-        let seqs = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(3, seqs.len());
-        assert_eq!(3, seqs[0].get());
-        assert_eq!(3, seqs[1].get());
-        assert_eq!(7, seqs[2].get());
-    }
-
-    #[test]
-    fn empty_returns_empty_vec() {
-        let reply = b"A1 OK EXPUNGE completed\r\n";
-        let seqs = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap();
-        assert!(seqs.is_empty());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox is read-only\r\n";
-        let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox is read-only");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = expunge(&[Write(b"A1 EXPUNGE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

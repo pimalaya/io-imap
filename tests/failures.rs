@@ -1,3 +1,5 @@
+//! # Command failures
+//!
 //! How a command fails through a client: the messages of its error,
 //! level by level, the status behind it and whether the connection is
 //! lost.
@@ -9,7 +11,7 @@ mod scripted;
 use std::{borrow::Cow, error::Error};
 
 use io_imap::{
-    client::{HANDLE, IO, ImapClient, ImapClientError},
+    client::{HANDLE, IO, ImapClient, error::ImapClientError},
     rfc3501::{
         append::ImapMessageAppendOptions,
         authenticate::{ImapAuthenticateError, ImapAuthenticateOptions},
@@ -44,27 +46,11 @@ use io_sasl::{
 use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 use secrecy::SecretString;
 
-use crate::scripted::Scripted;
-
-/// What a client error answers: the kind of its status and whether the
-/// connection is lost.
-type Answers = (Option<StatusKind>, bool);
+use crate::scripted::Replies;
 
 const KEPT: Answers = (None, false);
-const LOST: Answers = (None, true);
 
-/// A reply failing the command tagged `{tag}`, and what its error says.
-#[derive(Clone, Copy, Debug)]
-struct Failure {
-    /// The bytes the server answers the command with.
-    reply: &'static str,
-    /// What follows `IMAP <command> failed` in the message of the error.
-    detail: &'static str,
-    /// The message of the source of the error.
-    source: Option<&'static str>,
-    /// What the client error answers.
-    answers: Answers,
-}
+const LOST: Answers = (None, true);
 
 const NO: Failure = Failure {
     reply: "{tag} NO [TRYCREATE] refused\r\n",
@@ -152,8 +138,25 @@ const CHAINED: [Failure; 6] = [
     UNDECODABLE,
 ];
 
+/// What a client error answers: the kind of its status and whether the
+/// connection is lost.
+type Answers = (Option<StatusKind>, bool);
+
+/// A reply failing the command tagged `{tag}`, and what its error says.
+#[derive(Clone, Copy, Debug)]
+struct Failure {
+    /// The bytes the server answers the command with.
+    reply: &'static str,
+    /// What follows `IMAP <command> failed` in the message of the error.
+    detail: &'static str,
+    /// The message of the source of the error.
+    source: Option<&'static str>,
+    /// What the client error answers.
+    answers: Answers,
+}
+
 /// Runs one command on a client and returns its error.
-type Run = fn(&mut Scripted) -> Option<ImapClientError>;
+type Run = fn(&mut Replies) -> Option<ImapClientError>;
 
 /// A command run through a client, and the failures it meets.
 struct Case {
@@ -480,7 +483,7 @@ fn a_failed_command_names_itself_and_says_each_level_once() {
                 case.before.iter().map(|reply| reply.as_bytes()).collect();
             replies.push(reply.as_bytes());
 
-            let mut client = Scripted::new(replies);
+            let mut client = Replies::new(replies);
             let err = (case.run)(&mut client).expect(command);
 
             let mut messages = vec![format!("IMAP {command} failed{}", failure.detail)];
@@ -502,7 +505,7 @@ fn a_failed_command_names_itself_and_says_each_level_once() {
 fn a_refused_chained_id_is_not_a_refused_authentication() {
     let replies = || ["A1 OK done\r\n".as_bytes(), b"A2 NO refused\r\n"];
 
-    let mut client = Scripted::new(replies());
+    let mut client = Replies::new(replies());
     let logged = client.login("alice", &password(), login_then_id());
     let err = logged.expect_err("ID after LOGIN");
 
@@ -514,7 +517,7 @@ fn a_refused_chained_id_is_not_a_refused_authentication() {
     assert!(err.status().is_none(), "{err:?}");
     assert!(!err.is_connection_lost(), "{err:?}");
 
-    let mut client = Scripted::new(replies());
+    let mut client = Replies::new(replies());
     let authenticated = client.authenticate(plain(), inline_then_id());
     let err = authenticated.expect_err("ID after AUTHENTICATE");
 
@@ -536,7 +539,7 @@ fn a_refused_chained_id_is_not_a_refused_authentication() {
 /// the error of its SEARCH step, whose status it gives.
 #[test]
 fn a_refused_fallback_search_is_the_search_step_of_the_sort() {
-    let mut client = Scripted::new(["A1 NO [CANNOT] refused\r\n".as_bytes()]);
+    let mut client = Replies::new(["A1 NO [CANNOT] refused\r\n".as_bytes()]);
     let sorted = client.sort(by_date(), all(), fallback());
     let err = sorted.expect_err("SEARCH of the fallback");
 

@@ -1,3 +1,5 @@
+//! # Streamed APPEND
+//!
 //! IMAP APPEND coroutine streaming the message body and returning the
 //! EXISTS count and APPENDUID pair.
 //!
@@ -145,25 +147,8 @@ use crate::{
     },
 };
 
-imap_body_request! {
-    /// Asks the host to write exactly `len` octets of the message from
-    /// its own source to the stream `handle`: the literal of the APPEND.
-    ///
-    /// The host replies `Ok(())` once `len` octets are written, or
-    /// `Err(NetError::Eof)` when its source holds fewer, which fails the
-    /// coroutine with
-    /// [`ShortMessage`](ImapMessageAppendStreamError::ShortMessage); it
-    /// fails the request with the error of its source or of the stream
-    /// otherwise. Either way the server still waits for the rest of the
-    /// literal: close the stream.
-    ImapMessageBodyWrite((Handle, u32));
-}
-
-/// What a streamed APPEND asks: a command's, plus the body written from
-/// the host's source.
-pub trait ImapMessageAppendStreamIo: ImapIo + Yields<ImapMessageBodyWrite> {}
-
-impl<V: ImapIo + Yields<ImapMessageBodyWrite>> ImapMessageAppendStreamIo for V {}
+/// The empty literal imap-codec announces in place of the message.
+const EMPTY_LITERAL: &[u8] = b"{0+}\r\n";
 
 /// Failure causes during the IMAP APPEND streaming flow.
 #[derive(Clone, Debug)]
@@ -173,6 +158,25 @@ pub enum ImapMessageAppendStreamError {
     /// The message source delivered fewer octets than the declared
     /// literal length.
     ShortMessage,
+}
+
+impl ImapMessageAppendStreamError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::ShortMessage => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE, or the source
+    /// ran short, leaving the literal half sent.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::ShortMessage => true,
+        }
+    }
 }
 
 impl fmt::Display for ImapMessageAppendStreamError {
@@ -201,27 +205,25 @@ impl From<ImapCommandError> for ImapMessageAppendStreamError {
     }
 }
 
-impl ImapMessageAppendStreamError {
-    /// The status of the NO or BAD that refused the command.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::ShortMessage => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE, or the source
-    /// ran short, leaving the literal half sent.
-    pub(crate) fn ends_session(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::ShortMessage => true,
-        }
-    }
+imap_body_request! {
+    /// Asks the host to write exactly `len` octets of the message from
+    /// its own source to the stream `handle`: the literal of the APPEND.
+    ///
+    /// The host replies `Ok(())` once `len` octets are written, or
+    /// `Err(NetError::Eof)` when its source holds fewer, which fails the
+    /// coroutine with
+    /// [`ShortMessage`](ImapMessageAppendStreamError::ShortMessage); it
+    /// fails the request with the error of its source or of the stream
+    /// otherwise. Either way the server still waits for the rest of the
+    /// literal: close the stream.
+    ImapMessageBodyWrite((Handle, u32));
 }
 
-/// The empty literal imap-codec announces in place of the message.
-const EMPTY_LITERAL: &[u8] = b"{0+}\r\n";
+/// What a streamed APPEND asks: a command's, plus the body written from
+/// the host's source.
+pub trait ImapMessageAppendStreamIo: ImapIo + Yields<ImapMessageBodyWrite> {}
+
+impl<V: ImapIo + Yields<ImapMessageBodyWrite>> ImapMessageAppendStreamIo for V {}
 
 /// Appends a `len`-octet message to `mailbox` with `APPEND`, the host
 /// writing its octets.
@@ -346,297 +348,4 @@ fn header_split(command: Command<'_>, len: u32, non_sync: bool) -> (Vec<u8>, Vec
     header.extend_from_slice(format!("{{{len}{plus}}}\r\n").as_bytes());
 
     (header, crlf)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-    };
-
-    use imap_codec::imap_types::response::StatusKind;
-    use io_free::io::Io;
-
-    use crate::{
-        client::ImapClientError,
-        coroutine::script::HANDLE,
-        rfc3501::{
-            append_stream::*,
-            fetch_stream::script::{ImapStream, Step, Step::*, script},
-        },
-    };
-
-    fn append(
-        opts: ImapMessageAppendOptions,
-        steps: &[Step<'_>],
-    ) -> Result<ImapMessageAppendOutput, ImapMessageAppendStreamError> {
-        let io = Io::<ImapStream>::new();
-        let append = imap_message_append_stream(io, HANDLE, Mailbox::Inbox, 15, opts);
-        script(append, steps)
-    }
-
-    fn non_sync() -> ImapMessageAppendOptions {
-        ImapMessageAppendOptions {
-            non_sync: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn sync_success_with_appenduid_returns_pair() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"+ Ready for literal data\r\n"),
-            Upload(15),
-            Write(b"\r\n"),
-            Read(b"* 42 EXISTS\r\nA1 OK [APPENDUID 1700000000 7] APPEND completed\r\n"),
-        ];
-        let (exists, appenduid) = append(Default::default(), &steps).unwrap();
-
-        assert_eq!(Some(42), exists);
-        assert_eq!(Some((1700000000, 7)), appenduid);
-    }
-
-    /// No continuation read: the body streams straight away.
-    #[test]
-    fn non_sync_streams_without_continuation() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15+}\r\n"),
-            Upload(15),
-            Write(b"\r\n"),
-            Read(b"A1 OK APPEND completed\r\n"),
-        ];
-        let (exists, appenduid) = append(non_sync(), &steps).unwrap();
-
-        assert!(exists.is_none());
-        assert!(appenduid.is_none());
-    }
-
-    #[test]
-    fn continuation_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"A1 NO [OVERQUOTA] over quota\r\n"),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        assert_eq!("IMAP APPEND failed: NO over quota", err.to_string());
-
-        let ImapMessageAppendStreamError::Command(ImapCommandError {
-            command: "APPEND",
-            failure: ImapCommandFailure::No(status),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(StatusKind::No, status.kind);
-        assert_eq!(Some(Code::OverQuota), status.code);
-        assert_eq!("over quota", status.text);
-    }
-
-    /// The host's source holds fewer octets than declared.
-    #[test]
-    fn short_stream_returns_short_message_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"+ go\r\n"),
-            UploadShort(15),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        assert!(matches!(err, ImapMessageAppendStreamError::ShortMessage));
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"+ go\r\n"),
-            Upload(15),
-            Write(b"\r\n"),
-            Read(b"* BYE shutting down\r\n"),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        let ImapMessageAppendStreamError::Command(ImapCommandError {
-            command: "APPEND",
-            failure: ImapCommandFailure::Bye(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "shutting down");
-    }
-
-    /// An untagged response before the continuation request leaves the
-    /// body waiting: it streams once `+` is read.
-    #[test]
-    fn untagged_before_continuation_keeps_waiting() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"* OK [ALERT] mailbox almost full\r\n"),
-            Read(b"+ go\r\n"),
-            Upload(15),
-            Write(b"\r\n"),
-            Read(b"A1 OK done\r\n"),
-        ];
-
-        append(Default::default(), &steps).unwrap();
-    }
-
-    /// An OK in place of the continuation request refuses the append,
-    /// the literal never sent.
-    #[test]
-    fn ok_before_continuation_returns_bad_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15}\r\n"),
-            Read(b"A1 OK nothing to do\r\n"),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapMessageAppendStreamError::Command(ImapCommandError {
-                command: "APPEND",
-                failure: ImapCommandFailure::Bad(_)
-            })
-        ));
-    }
-
-    /// The script failing an APPEND, the messages of its error, the kind
-    /// of its status and whether the connection is lost.
-    type Failure<'a> = (Vec<Step<'a>>, &'a [&'a str], Option<StatusKind>, bool);
-
-    /// A failed streamed APPEND names the command and says each level
-    /// once, before its literal and after it; the client reads its status
-    /// and its lost connection.
-    #[test]
-    fn a_failed_append_names_itself_and_says_each_level_once() {
-        const NO: Option<StatusKind> = Some(StatusKind::No);
-        const BAD: Option<StatusKind> = Some(StatusKind::Bad);
-
-        let refused = |reply| vec![Write(b"A1 APPEND INBOX {15}\r\n"), Read(reply)];
-        let sent = |reply| {
-            vec![
-                Write(b"A1 APPEND INBOX {15}\r\n"),
-                Read(b"+ go\r\n"),
-                Upload(15),
-                Write(b"\r\n"),
-                Read(reply),
-            ]
-        };
-
-        let rows: [Failure<'_>; 11] = [
-            (
-                refused(b"A1 NO [OVERQUOTA] refused\r\n"),
-                &["IMAP APPEND failed: NO refused"],
-                NO,
-                false,
-            ),
-            (
-                refused(b"A1 BAD refused\r\n"),
-                &["IMAP APPEND failed: BAD refused"],
-                BAD,
-                false,
-            ),
-            (
-                refused(b"* BYE going down\r\n"),
-                &["IMAP APPEND failed: BYE going down"],
-                None,
-                true,
-            ),
-            (
-                refused(b""),
-                &[
-                    "IMAP APPEND failed",
-                    "Reached unexpected EOF on IMAP stream",
-                ],
-                None,
-                true,
-            ),
-            (
-                refused(b"A1 ?\r\n"),
-                &["IMAP APPEND failed", "Decode IMAP response error"],
-                None,
-                false,
-            ),
-            (
-                sent(b"A1 NO [OVERQUOTA] refused\r\n"),
-                &["IMAP APPEND failed: NO refused"],
-                NO,
-                false,
-            ),
-            (
-                sent(b"A1 BAD refused\r\n"),
-                &["IMAP APPEND failed: BAD refused"],
-                BAD,
-                false,
-            ),
-            (
-                sent(b"* BYE going down\r\n"),
-                &["IMAP APPEND failed: BYE going down"],
-                None,
-                true,
-            ),
-            (
-                sent(b"+ go ahead\r\n"),
-                &["IMAP APPEND failed: server did not return a tagged response"],
-                None,
-                false,
-            ),
-            (
-                sent(b""),
-                &[
-                    "IMAP APPEND failed",
-                    "Reached unexpected EOF on IMAP stream",
-                ],
-                None,
-                true,
-            ),
-            (
-                sent(b"A1 ?\r\n"),
-                &["IMAP APPEND failed", "Decode IMAP response error"],
-                None,
-                false,
-            ),
-        ];
-
-        for (steps, messages, status, lost) in rows {
-            let err = append(Default::default(), &steps).unwrap_err();
-            let mut chain: Vec<String> = Vec::new();
-            let mut level: Option<&dyn Error> = Some(&err);
-
-            while let Some(err) = level {
-                chain.push(err.to_string());
-                level = err.source();
-            }
-
-            assert_eq!(messages, chain, "{err:?}");
-
-            let err = ImapClientError::from(err);
-            let kind = err.status().map(|status| status.kind);
-
-            assert_eq!(status, kind, "status of {err:?}");
-            assert_eq!(lost, err.is_connection_lost(), "lost on {err:?}");
-        }
-    }
-
-    /// The completion's bytes are read up to its line end: what follows
-    /// stays unread for the next exchange.
-    #[test]
-    fn bytes_past_completion_stay_unread() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {15+}\r\n"),
-            Upload(15),
-            Write(b"\r\n"),
-            Read(b"A1 OK done\r\n* 3 EXISTS\r\n"),
-        ];
-        let io = Io::<ImapStream>::new();
-        let append = imap_message_append_stream(io, HANDLE, Mailbox::Inbox, 15, non_sync());
-        let run = crate::rfc3501::fetch_stream::script::run(append, &steps);
-
-        run.output.unwrap();
-        assert_eq!(b"* 3 EXISTS\r\n", run.unread.as_slice());
-    }
 }

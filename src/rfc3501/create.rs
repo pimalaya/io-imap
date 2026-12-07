@@ -1,3 +1,5 @@
+//! # CREATE
+//!
 //! IMAP CREATE coroutine creating a new mailbox.
 //!
 //! # Example
@@ -82,65 +84,4 @@ pub async fn imap_mailbox_create<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::create::*,
-        send::ImapCommandFailure,
-    };
-
-    fn create(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        let mailbox = "Archive".try_into().expect("valid mailbox");
-        script(
-            imap_mailbox_create(Io::<Imap>::new(), HANDLE, mailbox),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"A1 OK CREATE completed\r\n";
-        create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox already exists\r\n";
-        let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox already exists");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD CREATE syntax error\r\n";
-        let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "CREATE syntax error");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = create(&[Write(b"A1 CREATE Archive\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

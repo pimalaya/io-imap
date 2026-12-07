@@ -1,3 +1,5 @@
+//! # STATUS
+//!
 //! IMAP STATUS coroutine returning the requested status items.
 //!
 //! # Example
@@ -106,64 +108,4 @@ pub async fn imap_mailbox_status<'a, V: ImapIo>(
     }
 
     Ok(out.output(items))
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::status::*,
-        send::ImapCommandFailure,
-    };
-
-    fn status(
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<Vec<StatusDataItem>>, ImapCommandError> {
-        let mailbox = "INBOX".try_into().expect("valid mailbox");
-        let items = vec![StatusDataItemName::Messages, StatusDataItemName::Recent];
-        script(
-            imap_mailbox_status(Io::<Imap>::new(), HANDLE, mailbox, items),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_items() {
-        let reply = b"* STATUS INBOX (MESSAGES 42 RECENT 3)\r\nA1 OK STATUS completed\r\n";
-        let steps = [Write(b"A1 STATUS INBOX (MESSAGES RECENT)\r\n"), Read(reply)];
-        let out = status(&steps).unwrap();
-
-        assert_eq!(2, out.data.len());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox does not exist\r\n";
-        let steps = [Write(b"A1 STATUS INBOX (MESSAGES RECENT)\r\n"), Read(reply)];
-        let err = status(&steps).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox does not exist");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let steps = [Write(b"A1 STATUS INBOX (MESSAGES RECENT)\r\n"), Read(reply)];
-        let err = status(&steps).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

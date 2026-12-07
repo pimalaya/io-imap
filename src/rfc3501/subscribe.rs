@@ -1,3 +1,5 @@
+//! # SUBSCRIBE
+//!
 //! IMAP SUBSCRIBE coroutine adding a mailbox to the subscription list.
 //!
 //! # Example
@@ -82,54 +84,4 @@ pub async fn imap_mailbox_subscribe<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::subscribe::*,
-        send::ImapCommandFailure,
-    };
-
-    fn subscribe(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        let mailbox = "Archive".try_into().expect("valid mailbox");
-        script(
-            imap_mailbox_subscribe(Io::<Imap>::new(), HANDLE, mailbox),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"A1 OK SUBSCRIBE completed\r\n";
-        subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox does not exist\r\n";
-        let err = subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox does not exist");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = subscribe(&[Write(b"A1 SUBSCRIBE Archive\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

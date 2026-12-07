@@ -1,3 +1,5 @@
+//! # APPEND
+//!
 //! IMAP APPEND coroutine returning the EXISTS count and APPENDUID pair.
 //!
 //! Buffered: the whole message is held in memory. For large messages,
@@ -152,101 +154,4 @@ pub async fn imap_message_append<V: ImapIo>(
     });
 
     Ok((exists, appenduid))
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use imap_codec::imap_types::response::StatusKind;
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::append::*,
-        send::ImapCommandFailure,
-    };
-
-    fn append(
-        opts: ImapMessageAppendOptions,
-        steps: &[Step<'_>],
-    ) -> Result<ImapMessageAppendOutput, ImapCommandError> {
-        let io = Io::<Imap>::new();
-        let append = imap_message_append(io, HANDLE, Mailbox::Inbox, b"hi", opts);
-        script(append, steps)
-    }
-
-    /// Synchronising literal: the body waits for `+`, a write of its
-    /// own.
-    #[test]
-    fn sync_success_with_appenduid_returns_pair() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"+ go\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"* 1 EXISTS\r\nA1 OK [APPENDUID 1700000000 7] APPEND completed\r\n"),
-        ];
-        let (exists, appenduid) = append(Default::default(), &steps).unwrap();
-
-        assert_eq!(Some(1), exists);
-        assert_eq!(Some((1700000000, 7)), appenduid);
-    }
-
-    #[test]
-    fn non_sync_sends_body_without_waiting() {
-        let opts = ImapMessageAppendOptions {
-            non_sync: true,
-            ..Default::default()
-        };
-        let steps = [
-            Write(b"A1 APPEND INBOX {2+}\r\n"),
-            Write(b"hi"),
-            Write(b"\r\n"),
-            Read(b"A1 OK APPEND completed\r\n"),
-        ];
-        let (exists, appenduid) = append(opts, &steps).unwrap();
-
-        assert!(exists.is_none());
-        assert!(appenduid.is_none());
-    }
-
-    /// The server rejects at the continuation point.
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"A1 NO [TRYCREATE] mailbox does not exist\r\n"),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        assert_eq!(
-            "IMAP APPEND failed: NO mailbox does not exist",
-            err.to_string()
-        );
-
-        let ImapCommandFailure::No(status) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(StatusKind::No, status.kind);
-        assert_eq!(Some(Code::TryCreate), status.code);
-        assert_eq!(status.text, "mailbox does not exist");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let steps = [
-            Write(b"A1 APPEND INBOX {2}\r\n"),
-            Read(b"* BYE shutting down\r\n"),
-        ];
-        let err = append(Default::default(), &steps).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "shutting down");
-    }
 }

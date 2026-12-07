@@ -1,3 +1,5 @@
+//! # CHECK
+//!
 //! IMAP CHECK coroutine requesting a mailbox checkpoint.
 //!
 //! # Example
@@ -75,61 +77,4 @@ pub async fn imap_mailbox_check<V: ImapIo>(
     trace!("send IMAP command {body:?}");
 
     imap_send_updates(io, handle, body).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::check::*,
-        send::ImapCommandFailure,
-    };
-
-    fn check(
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<ImapMailboxUpdates>, ImapCommandError> {
-        script(imap_mailbox_check(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        check(&[Write(b"A1 CHECK\r\n"), Read(b"A1 OK CHECK completed\r\n")]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO no mailbox selected\r\n";
-        let err = check(&[Write(b"A1 CHECK\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD CHECK syntax error\r\n";
-        let err = check(&[Write(b"A1 CHECK\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "CHECK syntax error");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let err = check(&[Write(b"A1 CHECK\r\n"), Read(b"* BYE going down\r\n")]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

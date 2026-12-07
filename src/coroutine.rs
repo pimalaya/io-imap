@@ -1,3 +1,5 @@
+//! # IMAP coroutines
+//!
 //! The IMAP side of the coroutine core: the tag request, the vocabulary
 //! the IMAP coroutines run over, and the capabilities they ask of any
 //! other.
@@ -22,9 +24,6 @@
 //!
 //! The server session (the `server` module) keeps a hand-written state
 //! machine of its own.
-
-#[cfg(test)]
-pub(crate) mod script;
 
 use core::future::Future;
 

@@ -1,3 +1,5 @@
+//! # ID
+//!
 //! IMAP ID coroutine returning the server's identification parameters.
 //!
 //! # Example
@@ -104,73 +106,4 @@ pub async fn imap_server_id<V: ImapIo>(
     });
 
     Ok(server_id.flatten())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc2971::id::*,
-        send::ImapCommandFailure,
-    };
-
-    fn id(steps: &[Step<'_>]) -> Result<ImapServerIdParameters, ImapCommandError> {
-        let opts = ImapServerIdOptions::default();
-        script(imap_server_id(Io::<Imap>::new(), HANDLE, opts), steps)
-    }
-
-    #[test]
-    fn nil_success_returns_none() {
-        let reply = b"* ID NIL\r\nA1 OK ID completed\r\n";
-        let result = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap();
-
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn server_parameters_returns_some() {
-        let reply = b"* ID (\"name\" \"Dovecot\" \"version\" \"2.3\")\r\nA1 OK ID completed\r\n";
-        let result = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap();
-
-        let params = result.expect("server returned parameters");
-        assert_eq!(2, params.len());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO ID rejected\r\n";
-        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "ID rejected");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD ID not supported\r\n";
-        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "ID not supported");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE shutting down\r\n";
-        let err = id(&[Write(b"A1 ID NIL\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "shutting down");
-    }
 }

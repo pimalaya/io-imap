@@ -1,3 +1,5 @@
+//! # AUTHENTICATE
+//!
 //! IMAP AUTHENTICATE coroutine for whichever mechanism the credentials
 //! name: one coroutine over every mechanism this crate frames, each run
 //! by its own coroutine.
@@ -106,24 +108,6 @@ use crate::{
     send::ImapStatusError,
 };
 
-/// Options for [`imap_authenticate`], handed to the coroutine of the
-/// mechanism.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ImapAuthenticateOptions {
-    /// `true` selects SASL-IR (RFC 4959, the initial response inline),
-    /// `false` the upload after the empty challenge.
-    pub initial_request: bool,
-    /// Fetch CAPABILITY after authentication when the tagged response
-    /// carries no capability data.
-    pub ensure_capabilities: bool,
-    /// Chain an RFC 2971 ID round-trip right after authentication, as
-    /// required by some providers; an empty list sends ID NIL.
-    pub auto_id: Option<Vec<(IString<'static>, NString<'static>)>>,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
-}
-
 /// Failure causes of the AUTHENTICATE exchange, the mechanism's own
 /// error.
 #[derive(Clone, Debug)]
@@ -148,6 +132,36 @@ pub enum ImapAuthenticateError {
     /// The SASL SCRAM-SHA-256 coroutine failed.
     #[cfg(feature = "scram")]
     ScramSha256(ImapAuthScramSha256Error),
+}
+
+impl ImapAuthenticateError {
+    /// The status of the NO or BAD that refused the mechanism.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::UnsupportedMechanism(_) => None,
+            Self::Anonymous(err) => err.status(),
+            Self::Login(err) => err.status(),
+            Self::Plain(err) => err.status(),
+            Self::Oauthbearer(err) => err.status(),
+            Self::Xoauth2(err) => err.status(),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => err.status(),
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::UnsupportedMechanism(_) => false,
+            Self::Anonymous(err) => err.is_bye(),
+            Self::Login(err) => err.is_bye(),
+            Self::Plain(err) => err.is_bye(),
+            Self::Oauthbearer(err) => err.is_bye(),
+            Self::Xoauth2(err) => err.is_bye(),
+            #[cfg(feature = "scram")]
+            Self::ScramSha256(err) => err.is_bye(),
+        }
+    }
 }
 
 impl fmt::Display for ImapAuthenticateError {
@@ -221,34 +235,22 @@ impl From<ImapAuthScramSha256Error> for ImapAuthenticateError {
     }
 }
 
-impl ImapAuthenticateError {
-    /// The status of the NO or BAD that refused the mechanism.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::UnsupportedMechanism(_) => None,
-            Self::Anonymous(err) => err.status(),
-            Self::Login(err) => err.status(),
-            Self::Plain(err) => err.status(),
-            Self::Oauthbearer(err) => err.status(),
-            Self::Xoauth2(err) => err.status(),
-            #[cfg(feature = "scram")]
-            Self::ScramSha256(err) => err.status(),
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::UnsupportedMechanism(_) => false,
-            Self::Anonymous(err) => err.is_bye(),
-            Self::Login(err) => err.is_bye(),
-            Self::Plain(err) => err.is_bye(),
-            Self::Oauthbearer(err) => err.is_bye(),
-            Self::Xoauth2(err) => err.is_bye(),
-            #[cfg(feature = "scram")]
-            Self::ScramSha256(err) => err.is_bye(),
-        }
-    }
+/// Options for [`imap_authenticate`], handed to the coroutine of the
+/// mechanism.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ImapAuthenticateOptions {
+    /// `true` selects SASL-IR (RFC 4959, the initial response inline),
+    /// `false` the upload after the empty challenge.
+    pub initial_request: bool,
+    /// Fetch CAPABILITY after authentication when the tagged response
+    /// carries no capability data.
+    pub ensure_capabilities: bool,
+    /// Chain an RFC 2971 ID round-trip right after authentication, as
+    /// required by some providers; an empty list sends ID NIL.
+    pub auto_id: Option<Vec<(IString<'static>, NString<'static>)>>,
+    /// The bounds on the iteration count a SCRAM server may announce.
+    #[cfg(feature = "scram")]
+    pub scram: SaslScramOptions,
 }
 
 /// Runs `AUTHENTICATE` with the mechanism `sasl` names, returning the
@@ -350,66 +352,4 @@ pub async fn imap_authenticate<V: ImapIo>(
     };
 
     Ok(capability)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::{String, ToString};
-
-    use io_free::io::Io;
-    use io_sasl::{
-        login::SaslLoginCreds,
-        mechanism::{Sasl, SaslMechanism},
-        rfc4422::external::SaslExternalCreds,
-    };
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc3501::authenticate::*,
-    };
-
-    const IO: Io<Imap> = Io::new();
-
-    /// LOGIN credentials run the SASL mechanism, not the LOGIN command.
-    #[test]
-    fn login_credentials_run_authenticate_login() {
-        let sasl = Sasl::Login(SaslLoginCreds {
-            username: String::from("alice"),
-            password: String::from("secret").into(),
-        });
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN\r\n"),
-            Read(b"+ VXNlcm5hbWU6\r\n"),
-            Write(b"YWxpY2U=\r\n"),
-            Read(b"+ UGFzc3dvcmQ6\r\n"),
-            Write(b"c2VjcmV0\r\n"),
-            Read(b"A1 OK done\r\n"),
-        ];
-
-        script(
-            imap_authenticate(IO, HANDLE, sasl, Default::default()),
-            &steps,
-        )
-        .unwrap();
-    }
-
-    /// A mechanism this crate does not frame is named, nothing written.
-    #[test]
-    fn an_unsupported_mechanism_fails_unwritten() {
-        let sasl = Sasl::External(SaslExternalCreds { authzid: None });
-        let opts = ImapAuthenticateOptions::default();
-        let err = script(imap_authenticate(IO, HANDLE, sasl, opts), &[]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapAuthenticateError::UnsupportedMechanism(SaslMechanism::External)
-        ));
-        assert_eq!(
-            err.to_string(),
-            "EXTERNAL SASL mechanism is not supported by this crate"
-        );
-    }
 }

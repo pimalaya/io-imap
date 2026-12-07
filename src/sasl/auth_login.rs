@@ -1,3 +1,5 @@
+//! # LOGIN mechanism
+//!
 //! IMAP SASL LOGIN coroutine (legacy two-prompt mechanism, pre-IETF);
 //! supports both the non-IR and SASL-IR (RFC 4959) flows.
 //!
@@ -118,6 +120,32 @@ pub enum ImapAuthLoginError {
     ServerId(ImapCommandError),
 }
 
+impl ImapAuthLoginError {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapAuthLoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -158,32 +186,6 @@ impl From<ImapCommandError> for ImapAuthLoginError {
 impl From<ImapCapabilityGetError> for ImapAuthLoginError {
     fn from(err: ImapCapabilityGetError) -> Self {
         Self::Capability(err)
-    }
-}
-
-impl ImapAuthLoginError {
-    /// The status of the NO or BAD that refused the AUTHENTICATE.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
-        }
     }
 }
 
@@ -247,157 +249,4 @@ pub async fn imap_auth_login<V: ImapIo>(
     };
 
     imap_authenticate(io, handle, AuthMechanism::Login, mechanism, policy).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        sasl::auth_login::*,
-        send::ImapCommandFailure,
-    };
-
-    fn login(
-        password: &str,
-        initial_request: bool,
-        steps: &[Step<'_>],
-    ) -> Result<Vec<Capability<'static>>, ImapAuthLoginError> {
-        let opts = ImapAuthLoginOptions {
-            initial_request,
-            ..Default::default()
-        };
-        script(
-            imap_auth_login(Io::<Imap>::new(), HANDLE, "alice", password, opts),
-            steps,
-        )
-    }
-
-    /// `Username:` in base64.
-    const USERNAME: &[u8] = b"+ VXNlcm5hbWU6\r\n";
-
-    /// `Password:` in base64.
-    const PASSWORD: &[u8] = b"+ UGFzc3dvcmQ6\r\n";
-
-    #[test]
-    fn ir_success_returns_ok() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
-            Read(PASSWORD),
-            Write(b"c2VjcmV0\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        login("secret", true, &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_invalid_password_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
-            Read(PASSWORD),
-            Write(b"d3Jvbmc=\r\n"),
-            Read(b"A1 NO authentication failed\r\n"),
-        ];
-        let err = login("wrong", true, &steps).unwrap_err();
-
-        let ImapAuthLoginError::Command(ImapCommandError {
-            command: "AUTHENTICATE LOGIN",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "authentication failed");
-    }
-
-    #[test]
-    fn ir_tagged_bad_returns_bad_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
-            Read(b"A1 BAD AUTHENTICATE not enabled\r\n"),
-        ];
-        let err = login("secret", true, &steps).unwrap_err();
-
-        let ImapAuthLoginError::Command(ImapCommandError {
-            command: "AUTHENTICATE LOGIN",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "AUTHENTICATE not enabled");
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN\r\n"),
-            Read(USERNAME),
-            Write(b"YWxpY2U=\r\n"),
-            Read(PASSWORD),
-            Write(b"c2VjcmV0\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        login("secret", false, &steps).unwrap();
-    }
-
-    #[test]
-    fn non_ir_invalid_password_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN\r\n"),
-            Read(USERNAME),
-            Write(b"YWxpY2U=\r\n"),
-            Read(PASSWORD),
-            Write(b"d3Jvbmc=\r\n"),
-            Read(b"A1 NO authentication failed\r\n"),
-        ];
-        let err = login("wrong", false, &steps).unwrap_err();
-
-        let ImapAuthLoginError::Command(ImapCommandError {
-            command: "AUTHENTICATE LOGIN",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "authentication failed");
-    }
-
-    /// The user name went inline, the password not yet: a server
-    /// accepting now never asked for the password it claims to have
-    /// checked.
-    #[test]
-    fn ir_ok_before_password_returns_unexpected_ok_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        let err = login("secret", true, &steps).unwrap_err();
-
-        assert!(matches!(err, ImapAuthLoginError::UnexpectedOk));
-    }
-
-    /// A third prompt, which LOGIN has nothing left to answer. The
-    /// refusal is the mechanism's, this crate having no way to know how
-    /// many prompts a mechanism answers.
-    #[test]
-    fn ir_extra_prompt_returns_mechanism_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE LOGIN YWxpY2U=\r\n"),
-            Read(PASSWORD),
-            Write(b"c2VjcmV0\r\n"),
-            Read(PASSWORD),
-            Write(b"*\r\n"),
-            Read(b"A1 BAD AUTHENTICATE cancelled\r\n"),
-        ];
-        let err = login("secret", true, &steps).unwrap_err();
-
-        let ImapAuthLoginError::Mechanism(SaslLoginError::UnexpectedChallenge) = err else {
-            panic!("expected ImapAuthLoginError::Mechanism, got {err:?}");
-        };
-    }
 }

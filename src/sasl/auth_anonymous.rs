@@ -1,3 +1,5 @@
+//! # ANONYMOUS
+//!
 //! IMAP SASL ANONYMOUS coroutine; supports both the non-IR and SASL-IR
 //! (RFC 4959) flows.
 //!
@@ -117,6 +119,32 @@ pub enum ImapAuthAnonymousError {
     ServerId(ImapCommandError),
 }
 
+impl ImapAuthAnonymousError {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapAuthAnonymousError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -157,32 +185,6 @@ impl From<ImapCommandError> for ImapAuthAnonymousError {
 impl From<ImapCapabilityGetError> for ImapAuthAnonymousError {
     fn from(err: ImapCapabilityGetError) -> Self {
         Self::Capability(err)
-    }
-}
-
-impl ImapAuthAnonymousError {
-    /// The status of the NO or BAD that refused the AUTHENTICATE.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
-        }
     }
 }
 
@@ -241,131 +243,4 @@ pub async fn imap_auth_anonymous<V: ImapIo>(
 
     let name = AuthMechanism::try_from("ANONYMOUS").expect("valid mechanism name");
     imap_authenticate(io, handle, name, mechanism, policy).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        sasl::auth_anonymous::*,
-        send::ImapCommandFailure,
-    };
-
-    fn anonymous(
-        message: Option<&str>,
-        initial_request: bool,
-        steps: &[Step<'_>],
-    ) -> Result<Vec<Capability<'static>>, ImapAuthAnonymousError> {
-        let opts = ImapAuthAnonymousOptions {
-            initial_request,
-            ..Default::default()
-        };
-        script(
-            imap_auth_anonymous(Io::<Imap>::new(), HANDLE, message, opts),
-            steps,
-        )
-    }
-
-    /// The base64 of `trace@example.org`.
-    const TRACE: &[u8] = b"dHJhY2VAZXhhbXBsZS5vcmc=";
-
-    #[test]
-    fn ir_success_returns_ok() {
-        let steps = [
-            Write(&[b"A1 AUTHENTICATE ANONYMOUS ", TRACE, b"\r\n"].concat()),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        anonymous(Some("trace@example.org"), true, &steps).unwrap();
-    }
-
-    #[test]
-    fn ir_rejected_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE ANONYMOUS =\r\n"),
-            Read(b"A1 NO anonymous access disabled\r\n"),
-        ];
-        let err = anonymous(None, true, &steps).unwrap_err();
-
-        let ImapAuthAnonymousError::Command(ImapCommandError {
-            command: "AUTHENTICATE ANONYMOUS",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "anonymous access disabled");
-    }
-
-    #[test]
-    fn ir_tagged_bad_returns_bad_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE ANONYMOUS =\r\n"),
-            Read(b"A1 BAD AUTHENTICATE not enabled\r\n"),
-        ];
-        let err = anonymous(None, true, &steps).unwrap_err();
-
-        let ImapAuthAnonymousError::Command(ImapCommandError {
-            command: "AUTHENTICATE ANONYMOUS",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "AUTHENTICATE not enabled");
-    }
-
-    /// A challenge, which ANONYMOUS has nothing left to answer once its
-    /// trace token went inline. The refusal is the mechanism's, this
-    /// crate having no way to know how many messages a mechanism
-    /// exchanges.
-    #[test]
-    fn ir_extra_challenge_returns_mechanism_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE ANONYMOUS =\r\n"),
-            Read(b"+ \r\n"),
-            Write(b"*\r\n"),
-            Read(b"A1 BAD AUTHENTICATE cancelled\r\n"),
-        ];
-        let err = anonymous(None, true, &steps).unwrap_err();
-
-        let ImapAuthAnonymousError::Mechanism(SaslAnonymousError::UnexpectedChallenge) = err else {
-            panic!("expected ImapAuthAnonymousError::Mechanism, got {err:?}");
-        };
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE ANONYMOUS\r\n"),
-            Read(b"+ \r\n"),
-            Write(b"\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        anonymous(None, false, &steps).unwrap();
-    }
-
-    #[test]
-    fn non_ir_rejected_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE ANONYMOUS\r\n"),
-            Read(b"+ \r\n"),
-            Write(&[TRACE, b"\r\n"].concat()),
-            Read(b"A1 NO anonymous access disabled\r\n"),
-        ];
-        let err = anonymous(Some("trace@example.org"), false, &steps).unwrap_err();
-
-        let ImapAuthAnonymousError::Command(ImapCommandError {
-            command: "AUTHENTICATE ANONYMOUS",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "anonymous access disabled");
-    }
 }

@@ -1,3 +1,5 @@
+//! # Std coroutine
+//!
 //! Blocking, rustls-only example: open a TCP+TLS connection by hand,
 //! drive [`imap_greeting_get`] with a [`Pump`], print the server's
 //! CAPABILITY list. Requires the `std` feature, for the tag generator of

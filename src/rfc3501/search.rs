@@ -1,3 +1,5 @@
+//! # SEARCH
+//!
 //! IMAP SEARCH coroutine returning the matched ids in server order.
 //!
 //! # Example
@@ -141,95 +143,4 @@ pub async fn imap_message_search<V: ImapIo>(
     });
 
     Ok(out.output(ids))
-}
-
-#[cfg(test)]
-mod tests {
-    use imap_codec::imap_types::core::AString;
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::search::*,
-        send::ImapCommandFailure,
-    };
-
-    fn search(
-        criteria: Vec1<SearchKey<'static>>,
-        uid: bool,
-        steps: &[Step<'_>],
-    ) -> Result<ImapCommandOutput<Vec<NonZeroU32>>, ImapCommandError> {
-        let opts = ImapMessageSearchOptions { uid };
-        let search = imap_message_search(Io::<Imap>::new(), HANDLE, criteria, opts);
-        script(search, steps)
-    }
-
-    fn all(uid: bool, steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
-        let out = search(Vec1::from(SearchKey::All), uid, steps)?;
-        Ok(out.data)
-    }
-
-    #[test]
-    fn success_returns_ids() {
-        let steps = [
-            Write(b"A1 SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2 5\r\nA1 OK SEARCH completed\r\n"),
-        ];
-        let ids = all(false, &steps).unwrap();
-
-        assert_eq!(3, ids.len());
-        assert_eq!(1, ids[0].get());
-        assert_eq!(5, ids[2].get());
-    }
-
-    #[test]
-    fn uid_variant_sends_uid_search() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"A1 OK SEARCH completed\r\n"),
-        ];
-        assert!(all(true, &steps).unwrap().is_empty());
-    }
-
-    #[test]
-    fn non_ascii_criteria_send_charset_utf8() {
-        let from = AString::try_from("билеты").expect("valid astring");
-        let steps = [
-            Write(b"A1 SEARCH CHARSET UTF-8 FROM {12}\r\n"),
-            Read(b"+ go\r\n"),
-            Write("билеты".as_bytes()),
-            Write(b"\r\n"),
-            Read(b"A1 OK SEARCH completed\r\n"),
-        ];
-        let out = search(Vec1::from(SearchKey::From(from)), false, &steps).unwrap();
-        assert!(out.data.is_empty());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 SEARCH ALL\r\n"),
-            Read(b"A1 NO no mailbox selected\r\n"),
-        ];
-        let err = all(false, &steps).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let steps = [Write(b"A1 SEARCH ALL\r\n"), Read(b"* BYE going down\r\n")];
-        let err = all(false, &steps).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

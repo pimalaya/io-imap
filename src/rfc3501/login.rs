@@ -1,3 +1,5 @@
+//! # LOGIN
+//!
 //! IMAP LOGIN coroutine; credentials travel in the clear, so the channel
 //! must be TLS-protected.
 //!
@@ -100,6 +102,24 @@ pub enum ImapLoginError {
     ServerId(ImapCommandError),
 }
 
+impl ImapLoginError {
+    /// The status of the NO or BAD that refused the LOGIN.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapLoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -131,24 +151,6 @@ impl From<ImapCommandError> for ImapLoginError {
 impl From<ImapCapabilityGetError> for ImapLoginError {
     fn from(err: ImapCapabilityGetError) -> Self {
         Self::Capability(err)
-    }
-}
-
-impl ImapLoginError {
-    /// The status of the NO or BAD that refused the LOGIN.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => false,
-        }
     }
 }
 
@@ -199,104 +201,4 @@ pub async fn imap_login<V: ImapIo>(
     let server_id = ImapLoginError::ServerId;
 
     imap_auth_done(io, handle, observed, ensure, opts.auto_id, server_id).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::login::*,
-        send::ImapCommandFailure,
-    };
-
-    fn login(
-        password: &str,
-        steps: &[Step<'_>],
-    ) -> Result<Vec<Capability<'static>>, ImapLoginError> {
-        let opts = ImapLoginOptions::default();
-        script(
-            imap_login(Io::<Imap>::new(), HANDLE, "alice", password, opts),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [
-            Write(b"A1 LOGIN alice secret\r\n"),
-            Read(b"A1 OK LOGIN completed\r\n"),
-        ];
-        login("secret", &steps).unwrap();
-    }
-
-    #[test]
-    fn invalid_credentials_returns_no_error() {
-        let steps = [
-            Write(b"A1 LOGIN alice wrong\r\n"),
-            Read(b"A1 NO authentication failed\r\n"),
-        ];
-        let err = login("wrong", &steps).unwrap_err();
-
-        let ImapLoginError::Command(ImapCommandError {
-            command: "LOGIN",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "authentication failed");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let steps = [
-            Write(b"A1 LOGIN alice secret\r\n"),
-            Read(b"A1 BAD LOGIN disabled\r\n"),
-        ];
-        let err = login("secret", &steps).unwrap_err();
-
-        let ImapLoginError::Command(ImapCommandError {
-            command: "LOGIN",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "LOGIN disabled");
-    }
-
-    #[test]
-    fn success_with_capability_code_observes_capability() {
-        let steps = [
-            Write(b"A1 LOGIN alice secret\r\n"),
-            Read(b"A1 OK [CAPABILITY IMAP4rev1 IDLE] LOGIN completed\r\n"),
-        ];
-        let caps = login("secret", &steps).unwrap();
-
-        assert!(caps.iter().any(|c| matches!(c, Capability::Imap4Rev1)));
-        assert!(caps.iter().any(|c| matches!(c, Capability::Idle)));
-    }
-
-    #[test]
-    fn nul_in_password_fails_before_writing() {
-        let err = login("bad\0password", &[]).unwrap_err();
-        assert!(matches!(err, ImapLoginError::InvalidCredentials(_)));
-    }
-
-    #[test]
-    fn line_break_in_password_goes_out_as_a_literal() {
-        let steps = [
-            Write(b"A1 LOGIN alice {10}\r\n"),
-            Read(b"+ go\r\n"),
-            Write(b"two\r\nlines"),
-            Write(b"\r\n"),
-            Read(b"A1 OK LOGIN completed\r\n"),
-        ];
-        login("two\r\nlines", &steps).unwrap();
-    }
 }

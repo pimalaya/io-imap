@@ -1,3 +1,5 @@
+//! # LIST
+//!
 //! IMAP LIST coroutine returning matched mailbox rows.
 //!
 //! # Example
@@ -143,88 +145,4 @@ pub(crate) async fn imap_send_listing<V: ImapIo>(
     }
 
     Ok(out.output(rows))
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::list::*,
-        send::ImapCommandFailure,
-    };
-
-    fn list(steps: &[Step<'_>]) -> Result<ImapCommandOutput<ImapMailboxListing>, ImapCommandError> {
-        let reference = "".try_into().expect("valid reference");
-        let pattern = "*".try_into().expect("valid pattern");
-        script(
-            imap_mailbox_list(Io::<Imap>::new(), HANDLE, reference, pattern),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_rows() {
-        let reply = b"* LIST (\\HasNoChildren) \"/\" INBOX\r\n\
-            * LIST (\\HasNoChildren) \"/\" Archive\r\n\
-            A1 OK LIST completed\r\n";
-        let rows = list(&[Write(b"A1 LIST \"\" \"*\"\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(2, rows.data.len());
-        assert!(rows.skipped.is_empty());
-    }
-
-    #[test]
-    fn skipped_row_is_returned_beside_the_rows() {
-        let skipped = b"* LIST (\\HasNoChildren) \"//\" Archive\r\n";
-        let reply = [
-            b"* LIST (\\HasNoChildren) \"/\" INBOX\r\n".as_slice(),
-            skipped,
-            b"A1 OK LIST completed\r\n",
-        ]
-        .concat();
-        let rows = list(&[Write(b"A1 LIST \"\" \"*\"\r\n"), Read(&reply)]).unwrap();
-
-        assert_eq!(1, rows.data.len());
-        assert_eq!(1, rows.skipped.len());
-        assert_eq!(skipped, &**rows.skipped[0].declassify());
-    }
-
-    #[test]
-    fn modified_utf7_names_are_decoded() {
-        let reply = b"* LIST () \"/\" \"Notes/&BBEEQAQ+BEgENQQ9BEs-\"\r\n\
-            A1 OK LIST completed\r\n";
-        let rows = list(&[Write(b"A1 LIST \"\" \"*\"\r\n"), Read(reply)]).unwrap();
-
-        let expected = Mailbox::try_from("Notes/Брошены".to_string()).unwrap();
-        assert_eq!(expected, rows.data[0].0);
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO not allowed\r\n";
-        let err = list(&[Write(b"A1 LIST \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "not allowed");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = list(&[Write(b"A1 LIST \"\" \"*\"\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

@@ -1,3 +1,5 @@
+//! # APPEND peak heap
+//!
 //! Peak heap of a buffered APPEND, counted by the allocator.
 //!
 //! Alone in its test binary: the counting allocator is global, and a

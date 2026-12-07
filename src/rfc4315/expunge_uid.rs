@@ -1,3 +1,5 @@
+//! # UID EXPUNGE
+//!
 //! IMAP UID EXPUNGE coroutine returning the expunged sequence numbers.
 //!
 //! `UID EXPUNGE` (RFC 4315, UIDPLUS) permanently removes only the
@@ -102,52 +104,4 @@ pub async fn imap_message_expunge_uid<V: ImapIo>(
     let expunged = expunged(&mut out);
 
     Ok(out.output(expunged))
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc4315::expunge_uid::*,
-        send::ImapCommandFailure,
-    };
-
-    fn expunge(steps: &[Step<'_>]) -> Result<Vec<NonZeroU32>, ImapCommandError> {
-        let sequence_set = "1:3".try_into().expect("valid sequence set");
-        let expunge = imap_message_expunge_uid(Io::<Imap>::new(), HANDLE, sequence_set);
-        Ok(script(expunge, steps)?.data)
-    }
-
-    #[test]
-    fn sends_uid_expunge_and_collects_expunged_seqs() {
-        let reply = b"* 3 EXPUNGE\r\n* 3 EXPUNGE\r\nA1 OK UID EXPUNGE completed\r\n";
-        let seqs = expunge(&[Write(b"A1 UID EXPUNGE 1:3\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(2, seqs.len());
-        assert_eq!(3, seqs[0].get());
-        assert_eq!(3, seqs[1].get());
-    }
-
-    #[test]
-    fn empty_returns_empty_vec() {
-        let reply = b"A1 OK UID EXPUNGE completed\r\n";
-        let seqs = expunge(&[Write(b"A1 UID EXPUNGE 1:3\r\n"), Read(reply)]).unwrap();
-        assert!(seqs.is_empty());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO mailbox is read-only\r\n";
-        let err = expunge(&[Write(b"A1 UID EXPUNGE 1:3\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "mailbox is read-only");
-    }
 }

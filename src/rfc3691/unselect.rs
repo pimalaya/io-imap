@@ -1,3 +1,5 @@
+//! # UNSELECT
+//!
 //! IMAP UNSELECT coroutine: like CLOSE but without expunging \Deleted.
 //!
 //! # Example
@@ -78,61 +80,4 @@ pub async fn imap_mailbox_unselect<V: ImapIo>(
 
     imap_send_ok(io, handle, body).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3691::unselect::*,
-        send::ImapCommandFailure,
-    };
-
-    fn unselect(steps: &[Step<'_>]) -> Result<(), ImapCommandError> {
-        script(imap_mailbox_unselect(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let reply = b"A1 OK UNSELECT completed\r\n";
-        unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap();
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO no mailbox selected\r\n";
-        let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn tagged_bad_returns_bad_error() {
-        let reply = b"A1 BAD UNSELECT not supported\r\n";
-        let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bad(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "UNSELECT not supported");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = unselect(&[Write(b"A1 UNSELECT\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

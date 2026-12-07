@@ -41,6 +41,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **BREAKING**: Replaced `ImapClient::auth_anonymous`, `auth_login`, `auth_plain`, `auth_oauthbearer`, `auth_xoauth2` and `auth_scram_sha256`, and their async twins, with one `authenticate(sasl, opts)` taking io-sasl's `Sasl` and `rfc3501::authenticate::ImapAuthenticateOptions` (`initial_request`, `ensure_capabilities`, `auto_id`, `scram`): `client.auth_plain(None, "alice", "secret", opts)` becomes `client.authenticate(Sasl::Plain(SaslPlainCreds { authzid: None, authcid: "alice".into(), passwd: "secret".into() }), opts)`, LOGIN credentials running `AUTHENTICATE LOGIN`. The six `ImapClientError::Auth*` variants become `ImapClientError::Authenticate(ImapAuthenticateError)`, its variants `Anonymous`, `Login`, `Plain`, `Oauthbearer`, `Xoauth2` and `ScramSha256` holding the same errors; `status()` and `is_connection_lost()` read them as before. `ImapSessionOpenError` keeps its variants.
 - **BREAKING**: Changed `ImapClient::login` and `ImapClientAsync::login` to take the password as `&SecretString`: `client.login("alice", "secret", opts)` becomes `client.login("alice", &SecretString::from("secret"), opts)`.
 - **BREAKING**: Removed `watch::ImapMailboxWatchError::MissingHighestModSeq`: a QRESYNC watch on a mailbox naming no HIGHESTMODSEQ no longer fails (see Fixed), so nothing builds it.
+- **BREAKING**: Split the `client` module by concern: `ImapClientError` moves to `client::error`, `ImapClientStd`, `ImapMailboxWatchStream` and `ImapMailboxWatchStreamOptions` to `client::std`, and `IMAP_READ_TIMEOUT` to `client::connect`.
+- **BREAKING**: Renamed `ImapClientStdConnectOptions` to `client::connect::ImapClientConnectOptions`, under the `connect` feature: the options need no blocking runtime, and a client on another runtime takes them too.
+- **BREAKING**: Split the `pim` module by concern: `ImapPimSasl` moves to `pim::sasl`, `ImapPimInputError` to `pim::message_add`; `ImapPimBackend`, `ImapPimConfig` and `ImapPimVocab` stay in `pim`.
 
 ### Added
 
@@ -55,6 +58,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   `ImapPimSasl::ScramSha256` asks its client nonce of the host, 18 random bytes written in base64, and needs the `scram` feature only. A host without a source of random bytes fails the addition before any connection.
 - Added `rfc3501::raw::imap_raw_tags`, the tags of a raw batch, failing as `imap_raw` does before writing: the check `ImapRaw::new` made without I/O.
 - Added `client::IO` and `client::HANDLE`, the vocabulary token and the stream handle every client command runs with.
+- Added the `connect` cargo feature and `client::connect::ImapClientConnectOptions::prepare`, the steps of a connect no runtime changes.
+
+  It checks the profile and the ALPN lists, reads the URL, draws an empty SCRAM nonce and builds the `imap_session_open` coroutine, returned with the host's settings in an `ImapClientConnect`: a client on another runtime only builds its host and pumps. `connect` implies `client` and `url`, and pulls pimalaya-stream's `std` without its `net`; `std` implies `connect`.
+
+### Removed
+
+- **BREAKING**: Removed the `client::default_alpn` and `client::default_port` re-exports, and `ImapClientStd::default_alpn` and `ImapClientStd::default_port`: `session::default_alpn` and `session::default_port` stay.
 
 ### Fixed
 

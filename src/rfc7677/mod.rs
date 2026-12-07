@@ -1,3 +1,5 @@
+//! # RFC 7677
+//!
 //! SASL SCRAM-SHA-256 mechanism.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc7677>

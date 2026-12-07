@@ -1,3 +1,5 @@
+//! # PLAIN
+//!
 //! IMAP SASL PLAIN coroutine; supports both the non-IR and SASL-IR
 //! (RFC 4959) flows.
 //!
@@ -120,6 +122,32 @@ pub enum ImapAuthPlainError {
     ServerId(ImapCommandError),
 }
 
+impl ImapAuthPlainError {
+    /// The status of the NO or BAD that refused the AUTHENTICATE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::ExpectedContinuationRequest
+            | Self::UnexpectedOk
+            | Self::Mechanism(_)
+            | Self::Capability(_)
+            | Self::ServerId(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapAuthPlainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -160,32 +188,6 @@ impl From<ImapCommandError> for ImapAuthPlainError {
 impl From<ImapCapabilityGetError> for ImapAuthPlainError {
     fn from(err: ImapCapabilityGetError) -> Self {
         Self::Capability(err)
-    }
-}
-
-impl ImapAuthPlainError {
-    /// The status of the NO or BAD that refused the AUTHENTICATE.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::ExpectedContinuationRequest
-            | Self::UnexpectedOk
-            | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
-        }
     }
 }
 
@@ -250,178 +252,4 @@ pub async fn imap_auth_plain<V: ImapIo>(
     };
 
     imap_authenticate(io, handle, AuthMechanism::Plain, mechanism, policy).await
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        sasl::auth_plain::*,
-        send::ImapCommandFailure,
-    };
-
-    fn plain(
-        password: &str,
-        opts: ImapAuthPlainOptions,
-        steps: &[Step<'_>],
-    ) -> Result<Vec<Capability<'static>>, ImapAuthPlainError> {
-        let auth = imap_auth_plain(Io::<Imap>::new(), HANDLE, None, "alice", password, opts);
-        script(auth, steps)
-    }
-
-    fn ir() -> ImapAuthPlainOptions {
-        ImapAuthPlainOptions {
-            initial_request: true,
-            ..Default::default()
-        }
-    }
-
-    /// The base64 of `\0alice\0secret`.
-    const IR: &[u8] = b"A1 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n";
-
-    #[test]
-    fn ir_success_returns_ok() {
-        let steps = [Write(IR), Read(b"A1 OK AUTHENTICATE completed\r\n")];
-        plain("secret", ir(), &steps).unwrap();
-    }
-
-    /// The base64 of `\0alice\0secret`, the soft hyphen gone.
-    #[test]
-    fn ir_password_goes_out_prepared() {
-        let steps = [Write(IR), Read(b"A1 OK AUTHENTICATE completed\r\n")];
-        plain("sec\u{ad}ret", ir(), &steps).unwrap();
-    }
-
-    /// The AUTHENTICATE reply is not read as the tag of the CAPABILITY
-    /// command chained after it.
-    #[test]
-    fn ir_success_without_capability_fetches_capability() {
-        let opts = ImapAuthPlainOptions {
-            ensure_capabilities: true,
-            ..ir()
-        };
-        let steps = [
-            Write(IR),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-            Write(b"A2 CAPABILITY\r\n"),
-            Read(b"* CAPABILITY IMAP4REV1\r\nA2 OK done\r\n"),
-        ];
-        let capability = plain("secret", opts, &steps).unwrap();
-
-        assert_eq!([Capability::Imap4Rev1], *capability);
-    }
-
-    #[test]
-    fn ir_invalid_credentials_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE PLAIN AGFsaWNlAHdyb25n\r\n"),
-            Read(b"A1 NO authentication failed\r\n"),
-        ];
-        let err = plain("wrong", ir(), &steps).unwrap_err();
-
-        let ImapAuthPlainError::Command(ImapCommandError {
-            command: "AUTHENTICATE PLAIN",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "authentication failed");
-    }
-
-    #[test]
-    fn ir_tagged_bad_returns_bad_error() {
-        let steps = [Write(IR), Read(b"A1 BAD AUTHENTICATE not enabled\r\n")];
-        let err = plain("secret", ir(), &steps).unwrap_err();
-
-        let ImapAuthPlainError::Command(ImapCommandError {
-            command: "AUTHENTICATE PLAIN",
-            failure: ImapCommandFailure::Bad(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "AUTHENTICATE not enabled");
-    }
-
-    /// A challenge, which PLAIN has nothing left to answer once its
-    /// credentials went inline. The refusal is the mechanism's, this
-    /// crate having no way to know how many messages a mechanism
-    /// exchanges.
-    #[test]
-    fn ir_extra_challenge_returns_mechanism_error() {
-        let steps = [
-            Write(IR),
-            Read(b"+ \r\n"),
-            Write(b"*\r\n"),
-            Read(b"A1 BAD AUTHENTICATE cancelled\r\n"),
-        ];
-        let err = plain("secret", ir(), &steps).unwrap_err();
-
-        let ImapAuthPlainError::Mechanism(SaslPlainError::UnexpectedChallenge) = err else {
-            panic!("expected ImapAuthPlainError::Mechanism, got {err:?}");
-        };
-    }
-
-    /// The cancellation left unanswered still fails with the error of
-    /// the mechanism.
-    #[test]
-    fn ir_extra_challenge_unanswered_returns_mechanism_error() {
-        let steps = [Write(IR), Read(b"+ \r\n"), Write(b"*\r\n"), Read(b"")];
-        let err = plain("secret", ir(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapAuthPlainError::Mechanism(SaslPlainError::UnexpectedChallenge)
-        ));
-    }
-
-    #[test]
-    fn non_ir_success_returns_ok() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE PLAIN\r\n"),
-            Read(b"+ \r\n"),
-            Write(b"AGFsaWNlAHNlY3JldA==\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        plain("secret", Default::default(), &steps).unwrap();
-    }
-
-    #[test]
-    fn non_ir_invalid_credentials_returns_no_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE PLAIN\r\n"),
-            Read(b"+ \r\n"),
-            Write(b"AGFsaWNlAHdyb25n\r\n"),
-            Read(b"A1 NO authentication failed\r\n"),
-        ];
-        let err = plain("wrong", Default::default(), &steps).unwrap_err();
-
-        let ImapAuthPlainError::Command(ImapCommandError {
-            command: "AUTHENTICATE PLAIN",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "authentication failed");
-    }
-
-    /// Nothing was inlined, so a server finishing here never asked for
-    /// what it claims to have authenticated.
-    #[test]
-    fn non_ir_tagged_ok_before_credentials_returns_unexpected_ok_error() {
-        let steps = [
-            Write(b"A1 AUTHENTICATE PLAIN\r\n"),
-            Read(b"A1 OK AUTHENTICATE completed\r\n"),
-        ];
-        let err = plain("secret", Default::default(), &steps).unwrap_err();
-
-        assert!(matches!(err, ImapAuthPlainError::UnexpectedOk));
-    }
 }

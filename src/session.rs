@@ -1,3 +1,5 @@
+//! # IMAP session
+//!
 //! Session opening: everything between a bare address and an
 //! authenticated IMAP session.
 //!
@@ -171,6 +173,58 @@ pub enum ImapSessionOpenError {
     AuthScramSha256(ImapAuthScramSha256Error),
 }
 
+impl ImapSessionOpenError {
+    /// The status of the NO or BAD that refused the CAPABILITY, the
+    /// LOGIN or the mechanism.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Capability(err) => err.status(),
+            Self::Login(err) => err.status(),
+            Self::AuthAnonymous(err) => err.status(),
+            Self::AuthLogin(err) => err.status(),
+            Self::AuthPlain(err) => err.status(),
+            Self::AuthOauthbearer(err) => err.status(),
+            Self::AuthXoauth2(err) => err.status(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.status(),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => None,
+            Self::StartTlsOverTls
+            | Self::StartTlsOverUnix
+            | Self::StartTlsInjection
+            | Self::UnsupportedMechanism(_)
+            | Self::Net(_)
+            | Self::StartTls(_)
+            | Self::Greeting(_) => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE, or the stream
+    /// ended on the greeting or the STARTTLS.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::StartTls(err) => err.ends_session(),
+            Self::Greeting(err) => err.ends_session(),
+            Self::Capability(err) => err.is_bye(),
+            Self::Login(err) => err.is_bye(),
+            Self::AuthAnonymous(err) => err.is_bye(),
+            Self::AuthLogin(err) => err.is_bye(),
+            Self::AuthPlain(err) => err.is_bye(),
+            Self::AuthOauthbearer(err) => err.is_bye(),
+            Self::AuthXoauth2(err) => err.is_bye(),
+            #[cfg(feature = "scram")]
+            Self::AuthScramSha256(err) => err.is_bye(),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => false,
+            Self::StartTlsOverTls
+            | Self::StartTlsOverUnix
+            | Self::StartTlsInjection
+            | Self::UnsupportedMechanism(_)
+            | Self::Net(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapSessionOpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -289,58 +343,6 @@ impl From<ImapAuthXoauth2Error> for ImapSessionOpenError {
 impl From<ImapAuthScramSha256Error> for ImapSessionOpenError {
     fn from(err: ImapAuthScramSha256Error) -> Self {
         Self::AuthScramSha256(err)
-    }
-}
-
-impl ImapSessionOpenError {
-    /// The status of the NO or BAD that refused the CAPABILITY, the
-    /// LOGIN or the mechanism.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Capability(err) => err.status(),
-            Self::Login(err) => err.status(),
-            Self::AuthAnonymous(err) => err.status(),
-            Self::AuthLogin(err) => err.status(),
-            Self::AuthPlain(err) => err.status(),
-            Self::AuthOauthbearer(err) => err.status(),
-            Self::AuthXoauth2(err) => err.status(),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => err.status(),
-            #[cfg(feature = "url")]
-            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => None,
-            Self::StartTlsOverTls
-            | Self::StartTlsOverUnix
-            | Self::StartTlsInjection
-            | Self::UnsupportedMechanism(_)
-            | Self::Net(_)
-            | Self::StartTls(_)
-            | Self::Greeting(_) => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE, or the stream
-    /// ended on the greeting or the STARTTLS.
-    pub(crate) fn ends_session(&self) -> bool {
-        match self {
-            Self::StartTls(err) => err.ends_session(),
-            Self::Greeting(err) => err.ends_session(),
-            Self::Capability(err) => err.is_bye(),
-            Self::Login(err) => err.is_bye(),
-            Self::AuthAnonymous(err) => err.is_bye(),
-            Self::AuthLogin(err) => err.is_bye(),
-            Self::AuthPlain(err) => err.is_bye(),
-            Self::AuthOauthbearer(err) => err.is_bye(),
-            Self::AuthXoauth2(err) => err.is_bye(),
-            #[cfg(feature = "scram")]
-            Self::AuthScramSha256(err) => err.is_bye(),
-            #[cfg(feature = "url")]
-            Self::UrlMissingHost(_) | Self::UrlUnsupportedScheme(_, _) => false,
-            Self::StartTlsOverTls
-            | Self::StartTlsOverUnix
-            | Self::StartTlsInjection
-            | Self::UnsupportedMechanism(_)
-            | Self::Net(_) => false,
-        }
     }
 }
 
@@ -679,351 +681,5 @@ pub fn default_port(scheme: &str) -> u16 {
         993
     } else {
         143
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_free::io::Io;
-    use io_sasl::rfc4616::plain::SaslPlainCreds;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        send::{ImapCommandError, ImapCommandFailure},
-        session::*,
-    };
-
-    fn tcp() -> ImapSessionTransport {
-        ImapSessionTransport::Tcp {
-            host: "localhost".to_string(),
-            port: 143,
-        }
-    }
-
-    fn tcp_endpoint() -> NetEndpoint {
-        NetEndpoint::Tcp {
-            host: "localhost".to_string(),
-            port: 143,
-        }
-    }
-
-    fn open(
-        transport: ImapSessionTransport,
-        sasl: Option<Sasl>,
-        opts: ImapSessionOpenOptions,
-        steps: &[Step<'_>],
-    ) -> Result<(Handle, ImapSessionOpenData), ImapSessionOpenError> {
-        script(
-            imap_session_open(Io::<Imap>::new(), &transport, sasl, opts),
-            steps,
-        )
-    }
-
-    #[test]
-    fn tcp_transport_connects_then_reads_the_greeting() {
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK [CAPABILITY IMAP4REV1] server ready\r\n"),
-        ];
-        let (handle, data) = open(tcp(), None, Default::default(), &steps).unwrap();
-
-        assert_eq!(HANDLE, handle);
-        assert!(!data.pre_authenticated);
-        assert_eq!(data.capability, vec![Capability::Imap4Rev1]);
-    }
-
-    #[test]
-    fn tls_transport_offers_the_alpn_protocols() {
-        let transport = ImapSessionTransport::Tls {
-            host: "localhost".to_string(),
-            port: 993,
-        };
-        let opts = ImapSessionOpenOptions {
-            alpn: default_alpn(),
-            ..Default::default()
-        };
-        let endpoint = NetEndpoint::Tls {
-            host: "localhost".to_string(),
-            port: 993,
-            alpn: default_alpn(),
-        };
-        let steps = [
-            Connect(endpoint),
-            Read(b"* OK [CAPABILITY IMAP4REV1] server ready\r\n"),
-        ];
-
-        open(transport, None, opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn preauth_greeting_skips_the_sasl_step() {
-        let transport = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
-        let sasl = SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: "secret".to_string().into(),
-        };
-        let steps = [
-            Connect(NetEndpoint::Unix("/run/sirup.sock".to_string())),
-            Read(b"* PREAUTH [CAPABILITY IMAP4REV1] already authenticated\r\n"),
-        ];
-        let (_, data) = open(transport, Some(sasl.into()), Default::default(), &steps).unwrap();
-
-        assert!(data.pre_authenticated);
-    }
-
-    /// The connection asks the profile of the options, so the host opens
-    /// it with the network settings of this session's own configuration.
-    #[test]
-    fn the_connect_names_the_profile_of_the_options() {
-        let transport = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
-        let opts = ImapSessionOpenOptions {
-            profile: NetProfile(3),
-            ..Default::default()
-        };
-        let steps = [
-            ConnectWith(
-                NetEndpoint::Unix("/run/sirup.sock".to_string()),
-                NetProfile(3),
-            ),
-            Read(b"* PREAUTH [CAPABILITY IMAP4REV1] already authenticated\r\n"),
-        ];
-
-        open(transport, None, opts, &steps).unwrap();
-    }
-
-    #[test]
-    fn starttls_over_tls_fails_before_opening_a_socket() {
-        let transport = ImapSessionTransport::Tls {
-            host: "localhost".to_string(),
-            port: 993,
-        };
-        let opts = ImapSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-        let err = open(transport, None, opts, &[]).unwrap_err();
-
-        assert!(matches!(err, ImapSessionOpenError::StartTlsOverTls));
-    }
-
-    #[test]
-    fn starttls_over_unix_fails_before_opening_a_socket() {
-        let transport = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
-        let opts = ImapSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-        let err = open(transport, None, opts, &[]).unwrap_err();
-
-        assert!(matches!(err, ImapSessionOpenError::StartTlsOverUnix));
-    }
-
-    /// The STARTTLS coroutine discards the plaintext greeting line, and
-    /// the capabilities are read again over TLS rather than trusted from
-    /// before the upgrade.
-    #[test]
-    fn starttls_reaches_the_upgrade_then_refetches_capabilities() {
-        let opts = ImapSessionOpenOptions {
-            starttls: true,
-            alpn: default_alpn(),
-            ..Default::default()
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK server ready\r\n"),
-            Write(b"A1 STARTTLS\r\n"),
-            Read(b"A1 OK begin TLS negotiation\r\n"),
-            TlsUpgrade("localhost", &["imap"]),
-            Write(b"A2 CAPABILITY\r\n"),
-            Read(b"* CAPABILITY IMAP4REV1 IDLE\r\nA2 OK done\r\n"),
-        ];
-        let (_, data) = open(tcp(), None, opts, &steps).unwrap();
-
-        assert_eq!(2, data.capability.len());
-    }
-
-    /// The injected NOOP rides in the same TCP segment as the tagged OK,
-    /// so the server would replay it inside the TLS session.
-    #[test]
-    fn starttls_trailing_bytes_refuse_the_upgrade() {
-        let opts = ImapSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK server ready\r\n"),
-            Write(b"A1 STARTTLS\r\n"),
-            Read(b"A1 OK begin TLS negotiation\r\na1 NOOP\r\n"),
-        ];
-        let err = open(tcp(), None, opts, &steps).unwrap_err();
-
-        assert!(matches!(err, ImapSessionOpenError::StartTlsInjection));
-    }
-
-    /// The advertised SASL-IR inlines the credentials, and the
-    /// capabilities missing from the completion are fetched.
-    #[test]
-    fn plain_follows_the_advertised_sasl_ir() {
-        let sasl = SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: "secret".to_string().into(),
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK [CAPABILITY IMAP4REV1 SASL-IR AUTH=PLAIN] ready\r\n"),
-            Write(b"A1 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
-            Read(b"A1 OK done\r\n"),
-            Write(b"A2 CAPABILITY\r\n"),
-            Read(b"* CAPABILITY IMAP4REV1 IDLE\r\nA2 OK done\r\n"),
-        ];
-        let (_, data) = open(tcp(), Some(sasl.into()), Default::default(), &steps).unwrap();
-
-        assert_eq!(2, data.capability.len());
-    }
-
-    /// A refusal while opening reports the kind, the code and the text
-    /// of the completion.
-    #[test]
-    fn a_refused_authentication_reports_its_status() {
-        let sasl = SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: "secret".to_string().into(),
-        };
-        let opts = ImapSessionOpenOptions {
-            sasl_ir: Some(true),
-            ..Default::default()
-        };
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK [CAPABILITY IMAP4REV1] ready\r\n"),
-            Write(b"A1 AUTHENTICATE PLAIN AGFsaWNlAHNlY3JldA==\r\n"),
-            Read(b"A1 NO [ALERT] account disabled\r\n"),
-        ];
-        let err = open(tcp(), Some(sasl.into()), opts, &steps).unwrap_err();
-
-        let ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(ImapCommandError {
-            command: "AUTHENTICATE PLAIN",
-            failure: ImapCommandFailure::No(status),
-        })) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(status.text, "account disabled");
-    }
-
-    #[test]
-    fn a_failed_connect_returns_the_host_error() {
-        let steps = [Fail(NetError::Interrupted)];
-        let err = open(tcp(), None, Default::default(), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapSessionOpenError::Net(NetError::Interrupted)
-        ));
-    }
-
-    #[cfg(feature = "scram")]
-    #[test]
-    fn scram_iteration_ceiling_reaches_the_mechanism() {
-        use base64_codec::codec::Base64Codec;
-        use io_sasl::{
-            rfc5801::SaslGs2ChannelBinding,
-            rfc5802::{SaslScramCreds, SaslScramError},
-        };
-
-        let sasl = Sasl::ScramSha256(SaslScramCreds {
-            username: "alice".to_string(),
-            password: "secret".to_string().into(),
-            nonce: b"fyko+d2lbbFgONRv9qkxdawL".to_vec(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        });
-
-        let opts = ImapSessionOpenOptions {
-            sasl_ir: Some(true),
-            scram: SaslScramOptions {
-                max_iterations: Some(8192),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let server_first = b"r=fyko+d2lbbFgONRv9qkxdawLServerExtra,s=QSXCR+Q6sek8bf92,i=8193";
-        let mut challenge = b"+ ".to_vec();
-        Base64Codec::default().encode_vec(server_first, &mut challenge);
-        challenge.extend_from_slice(b"\r\n");
-
-        let steps = [
-            Connect(tcp_endpoint()),
-            Read(b"* OK [CAPABILITY IMAP4REV1 AUTH=SCRAM-SHA-256] server ready\r\n"),
-            Write(b"A1 AUTHENTICATE SCRAM-SHA-256 biwsbj1hbGljZSxyPWZ5a28rZDJsYmJGZ09OUnY5cWt4ZGF3TA==\r\n"),
-            Read(&challenge),
-            Write(b"*\r\n"),
-            Read(b"A1 BAD AUTHENTICATE cancelled\r\n"),
-        ];
-        let err = open(tcp(), Some(sasl), opts, &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::Mechanism(
-                SaslScramError::IterationCountTooHigh {
-                    count: 8193,
-                    max: 8192,
-                },
-            ))
-        ));
-    }
-
-    #[cfg(feature = "url")]
-    #[test]
-    fn urls_map_onto_transports() {
-        let url = Url::parse("imap://example.org").unwrap();
-        let expected = ImapSessionTransport::Tcp {
-            host: "example.org".to_string(),
-            port: 143,
-        };
-        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("imaps://example.org:1993").unwrap();
-        let expected = ImapSessionTransport::Tls {
-            host: "example.org".to_string(),
-            port: 1993,
-        };
-        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("unix:///run/sirup.sock").unwrap();
-        let expected = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
-        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
-
-        let url = Url::parse("http://example.org").unwrap();
-        let err = ImapSessionTransport::from_url(&url).unwrap_err();
-        assert!(matches!(
-            err,
-            ImapSessionOpenError::UrlUnsupportedScheme(_, _)
-        ));
-    }
-
-    #[cfg(feature = "url")]
-    #[test]
-    fn url_errors_show_scheme_host_and_port_only() {
-        let url = Url::parse("https://alice:hunter2@example.org:8443/inbox?token=abc").unwrap();
-        let err = ImapSessionTransport::from_url(&url).unwrap_err();
-        assert_eq!(
-            "IMAP URL `https://example.org:8443` has unsupported scheme `https` \
-             (expected `imap`, `imaps` or `unix`)",
-            err.to_string()
-        );
-
-        let url = Url::parse("imap:hunter2").unwrap();
-        let err = ImapSessionTransport::from_url(&url).unwrap_err();
-        assert_eq!("IMAP URL `imap:` has no host", err.to_string());
     }
 }

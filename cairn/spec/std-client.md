@@ -70,7 +70,7 @@ The worker of `ImapClientStd::mailbox_watch` SHALL signal the opening of its wat
 
 ### Requirement: The std client bounds its reads
 
-The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptions::read_timeout` (60 s by default), the read timeout of its `NetHost` (`set_read_timeout`), passed without a byte, when the command asked no deadline of its own, the connection then lost; the reads of a streamed body SHALL wait the same. The same timeout SHALL bound, as the connect and write timeouts of the client's `NetHost`, the connect (through a proxy or not), the TLS handshake of the connect and of STARTTLS, and each socket write, a timeout passing failing with `TimedOut`, the connection lost. The timeout SHALL apply to each socket operation (the TCP connect to each resolved address, each read or write of a proxy or TLS handshake, each write), not to the connect or the command as a whole. The name resolution and the connect of a Unix-domain socket wait for ever.
+The std client SHALL fail a read with `TimedOut` once `ImapClientConnectOptions::read_timeout` (60 s by default), the read timeout of its `NetHost` (`set_read_timeout`), passed without a byte, when the command asked no deadline of its own, the connection then lost; the reads of a streamed body SHALL wait the same. The same timeout SHALL bound, as the connect and write timeouts of the client's `NetHost`, the connect (through a proxy or not), the TLS handshake of the connect and of STARTTLS, and each socket write, a timeout passing failing with `TimedOut`, the connection lost. The timeout SHALL apply to each socket operation (the TCP connect to each resolved address, each read or write of a proxy or TLS handshake, each write), not to the connect or the command as a whole. The name resolution and the connect of a Unix-domain socket wait for ever.
 
 #### Scenario: A silent server
 
@@ -92,7 +92,7 @@ The std client SHALL fail a read with `TimedOut` once `ImapClientStdConnectOptio
 
 ### Requirement: Only the network profile the std client holds
 
-`ImapClientStd::connect` SHALL fail with `ImapClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: its `NetHost` holds the TLS and proxy of its options as profile 0 only. The error SHALL NOT tell a lost connection.
+`ImapClientConnectOptions::prepare`, and so `ImapClientStd::connect`, SHALL fail with `ImapClientError::ProfileUnsupported`, naming the profile, when `session.profile` is not `NetProfile(0)`, before opening any socket: a host built from the options holds their TLS and proxy as profile 0 only. The error SHALL NOT tell a lost connection.
 
 #### Scenario: Profile 3
 
@@ -123,3 +123,13 @@ The docs of `ImapClientAsync` SHALL say that a `run` future dropped before it co
 - **GIVEN** each command a client runs on the command exchange, answered a NO, a BAD, a BYE, a continuation request in place of its completion, the end of the stream and a response that does not decode
 - **WHEN** its error chain is walked through `source()`
 - **THEN** it reads `IMAP <COMMAND> failed`, with the refusal after it or the send error as its source, naming the command sent; the status is the one of the NO or the BAD, and the connection is lost on the BYE and on the end of the stream only
+
+### Requirement: The connect preparation needs no runtime
+
+With the `connect` feature, `ImapClientConnectOptions::prepare` SHALL check the profile and the ALPN lists, read the URL, draw an empty SCRAM nonce and build the `imap_session_open` coroutine before any socket, returning them with the TLS, proxy and read timeout of the host in an `ImapClientConnect`. `ImapClientStd::connect` SHALL build its host from it and pump the coroutine only.
+
+#### Scenario: A client on another runtime
+
+- **GIVEN** connect options and an `imap://` URL
+- **WHEN** `prepare` runs
+- **THEN** it returns the host's settings and the session coroutine, and opens no socket

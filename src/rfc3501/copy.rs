@@ -1,3 +1,5 @@
+//! # COPY
+//!
 //! IMAP COPY coroutine surfacing the optional COPYUID code.
 //!
 //! # Example
@@ -276,69 +278,9 @@ fn uids(ranges: &[RangeInclusive<NonZeroU32>]) -> impl Iterator<Item = NonZeroU3
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::copy::*,
-        send::ImapCommandFailure,
-    };
-
-    fn copy(
-        sequence_set: &str,
-        uid: bool,
-        steps: &[Step<'_>],
-    ) -> Result<Option<ImapCopyUid>, ImapCommandError> {
-        let sequence_set = sequence_set.try_into().expect("valid sequence set");
-        let mailbox = "Archive".try_into().expect("valid mailbox");
-        let opts = ImapMessageCopyOptions { uid };
-        let copy = imap_message_copy(Io::<Imap>::new(), HANDLE, sequence_set, mailbox, opts);
-        script(copy, steps)
-    }
-
-    #[test]
-    fn success_with_copyuid_returns_uids() {
-        let steps = [
-            Write(b"A1 COPY 1:3 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 1700 1:3 10:12] COPY completed\r\n"),
-        ];
-        let copyuid = copy("1:3", false, &steps)
-            .unwrap()
-            .expect("server returned COPYUID");
-
-        assert_eq!(1700, copyuid.uid_validity);
-        assert_eq!(vec![(1, 10), (2, 11), (3, 12)], pairs(&copyuid));
-    }
-
-    /// Mailo's answer (pimalaya/himalaya#781): RFC 4315 forbids the
-    /// UIDVALIDITY 0, so imap-codec leaves the code unparsed.
-    #[test]
-    fn success_with_uidvalidity_zero_returns_uids() {
-        let steps = [
-            Write(b"A1 UID COPY 1582 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 0 1582 22704] UID COPY done\r\n"),
-        ];
-        let copyuid = copy("1582", true, &steps)
-            .unwrap()
-            .expect("UIDVALIDITY 0 COPYUID read");
-
-        assert_eq!(0, copyuid.uid_validity);
-        assert_eq!(vec![(1582, 22704)], pairs(&copyuid));
-    }
-
-    #[test]
-    fn success_with_garbage_copyuid_returns_none() {
-        let steps = [
-            Write(b"A1 UID COPY 1 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 0 0 22704] UID COPY done\r\n"),
-        ];
-        assert!(copy("1", true, &steps).unwrap().is_none());
-    }
+    use crate::rfc3501::copy::*;
 
     #[test]
     fn lenient_copyuid_takes_only_uidvalidity_zero() {
@@ -382,89 +324,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn copyuid_ranges_stay_unexpanded() {
-        let steps = [
-            Write(b"A1 COPY 1 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 1 1:4294967295 4294967295:1] done\r\n"),
-        ];
-        let copyuid = copy("1", false, &steps).unwrap().expect("COPYUID");
-
-        let whole = NonZeroU32::MIN..=NonZeroU32::MAX;
-        assert_eq!(vec![whole.clone()], copyuid.source);
-        assert_eq!(vec![whole], copyuid.destination);
-        assert_eq!(4294967295, copyuid.count());
-    }
-
-    #[test]
-    fn copyuid_pairs_follow_wire_order() {
-        let steps = [
-            Write(b"A1 UID COPY 3,5 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 7 5,3 10:11] done\r\n"),
-        ];
-        let copyuid = copy("5,3", true, &steps).unwrap().expect("COPYUID");
-
-        assert_eq!(vec![(5, 10), (3, 11)], pairs(&copyuid));
-    }
-
-    #[test]
-    fn copyuid_sets_of_different_lengths_give_none() {
-        let steps = [
-            Write(b"A1 UID COPY 1:3 Archive\r\n"),
-            Read(b"A1 OK [COPYUID 7 1:3 10:11] done\r\n"),
-        ];
-        assert_eq!(None, copy("1:3", true, &steps).unwrap());
-        assert_eq!(None, copyuid_from_other(b"COPYUID 0 1:3 10:11"));
-    }
-
-    #[test]
-    fn uid_variant_sends_uid_copy() {
-        let steps = [
-            Write(b"A1 UID COPY 42 Archive\r\n"),
-            Read(b"A1 OK COPY completed\r\n"),
-        ];
-        assert!(copy("42", true, &steps).unwrap().is_none());
-    }
-
-    #[test]
-    fn success_without_copyuid_returns_none() {
-        let steps = [
-            Write(b"A1 COPY 1 Archive\r\n"),
-            Read(b"A1 OK COPY completed\r\n"),
-        ];
-        assert!(copy("1", false, &steps).unwrap().is_none());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let steps = [
-            Write(b"A1 COPY 1 Archive\r\n"),
-            Read(b"A1 NO destination mailbox does not exist\r\n"),
-        ];
-        let err = copy("1", false, &steps).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "destination mailbox does not exist");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let steps = [
-            Write(b"A1 COPY 1 Archive\r\n"),
-            Read(b"* BYE going down\r\n"),
-        ];
-        let err = copy("1", false, &steps).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
-
     fn pairs(copyuid: &ImapCopyUid) -> Vec<(u32, u32)> {
         let pairs = copyuid.pairs();
         pairs.map(|(src, dst)| (src.get(), dst.get())).collect()
+    }
+
+    /// The lenient reading of a COPYUID whose sets differ in length.
+    #[test]
+    fn lenient_copyuid_sets_of_different_lengths_give_none() {
+        assert_eq!(None, copyuid_from_other(b"COPYUID 0 1:3 10:11"));
     }
 }

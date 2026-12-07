@@ -1,3 +1,5 @@
+//! # CAPABILITY
+//!
 //! IMAP CAPABILITY coroutine returning the advertised capability list.
 //!
 //! # Example
@@ -85,6 +87,24 @@ pub enum ImapCapabilityGetError {
     MissingCapability,
 }
 
+impl ImapCapabilityGetError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingCapability => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingCapability => false,
+        }
+    }
+}
+
 impl fmt::Display for ImapCapabilityGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -108,24 +128,6 @@ impl Error for ImapCapabilityGetError {
 impl From<ImapCommandError> for ImapCapabilityGetError {
     fn from(err: ImapCommandError) -> Self {
         Self::Command(err)
-    }
-}
-
-impl ImapCapabilityGetError {
-    /// The status of the NO or BAD that refused the command.
-    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
-        match self {
-            Self::Command(err) => err.status(),
-            Self::MissingCapability => None,
-        }
-    }
-
-    /// Whether the server closed the session with BYE.
-    pub(crate) fn is_bye(&self) -> bool {
-        match self {
-            Self::Command(err) => err.is_bye(),
-            Self::MissingCapability => false,
-        }
     }
 }
 
@@ -223,149 +225,4 @@ pub fn available_auth_mechanisms(capabilities: &[Capability]) -> Vec<SaslMechani
     }
 
     mechanisms
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::borrow::ToOwned;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc3501::capability::*,
-        send::{ImapCommandFailure, ImapSendError},
-    };
-
-    fn capability(steps: &[Step<'_>]) -> Result<Vec<Capability<'static>>, ImapCapabilityGetError> {
-        script(imap_capability_get(Io::<Imap>::new(), HANDLE), steps)
-    }
-
-    #[test]
-    fn data_capability_returns_capabilities() {
-        let reply = b"* CAPABILITY IMAP4REV1 STARTTLS IDLE\r\nA1 OK CAPABILITY completed\r\n";
-        let caps = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(3, caps.len());
-        assert!(caps.contains(&Capability::Imap4Rev1));
-        assert!(caps.contains(&Capability::StartTls));
-        assert!(caps.contains(&Capability::Idle));
-    }
-
-    #[test]
-    fn tagged_code_capability_returns_capabilities() {
-        let reply = b"A1 OK [CAPABILITY IMAP4REV1 IDLE] done\r\n";
-        let caps = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap();
-
-        assert_eq!(2, caps.len());
-    }
-
-    #[test]
-    fn no_capability_returns_missing_error() {
-        let reply = b"A1 OK CAPABILITY completed\r\n";
-        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
-
-        assert!(matches!(err, ImapCapabilityGetError::MissingCapability));
-    }
-
-    #[test]
-    fn endless_untagged_run_returns_too_long_error() {
-        let reply = "* 1 EXISTS\r\n".repeat(2000);
-        let steps = [Write(b"A1 CAPABILITY\r\n"), Read(reply.as_bytes())];
-        let err = capability(&steps).unwrap_err();
-
-        let ImapCapabilityGetError::Command(ImapCommandError {
-            command: "CAPABILITY",
-            failure: ImapCommandFailure::Send(ImapSendError::ResponseTooLong(budget)),
-        }) = err
-        else {
-            panic!("expected ImapSendError::ResponseTooLong, got {err:?}");
-        };
-        assert_eq!(ImapSendBudget::PRE_AUTH, budget);
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO server is sulking\r\n";
-        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCapabilityGetError::Command(ImapCommandError {
-            command: "CAPABILITY",
-            failure: ImapCommandFailure::No(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "server is sulking");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = capability(&[Write(b"A1 CAPABILITY\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCapabilityGetError::Command(ImapCommandError {
-            command: "CAPABILITY",
-            failure: ImapCommandFailure::Bye(text),
-        }) = err
-        else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
-
-    fn auth(name: &str) -> Capability<'static> {
-        Capability::Auth(AuthMechanism::try_from(name.to_owned()).expect("valid mechanism"))
-    }
-
-    /// A perdition-style proxy: no AUTH=, no LOGINDISABLED.
-    #[test]
-    fn bare_capabilities_offer_only_the_login_command() {
-        let caps = [Capability::Imap4Rev1];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [SaslMechanism::Login]
-        ));
-    }
-
-    /// Advertisement order is PLAIN then SCRAM, but SCRAM outranks it and
-    /// LOGIN always trails.
-    #[test]
-    fn advertised_mechanisms_are_ordered_by_preference_with_login_last() {
-        let caps = [Capability::Imap4Rev1, auth("PLAIN"), auth("SCRAM-SHA-256")];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [
-                SaslMechanism::ScramSha256,
-                SaslMechanism::Plain,
-                SaslMechanism::Login,
-            ]
-        ));
-    }
-
-    #[test]
-    fn login_disabled_drops_the_login_command() {
-        let caps = [auth("PLAIN"), Capability::LoginDisabled];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [SaslMechanism::Plain]
-        ));
-    }
-
-    #[test]
-    fn token_and_anonymous_mechanisms_are_recognised() {
-        let caps = [auth("XOAUTH2"), auth("OAUTHBEARER"), auth("ANONYMOUS")];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [
-                SaslMechanism::OAuthBearer,
-                SaslMechanism::XOAuth2,
-                SaslMechanism::Anonymous,
-                SaslMechanism::Login,
-            ]
-        ));
-    }
 }

@@ -1,3 +1,5 @@
+//! # IMAP server
+//!
 //! I/O-free IMAP server session.
 //!
 //! [`ImapServerSession`] is the server mirror of the client coroutines:

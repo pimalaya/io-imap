@@ -1,3 +1,5 @@
+//! # Mailbox names
+//!
 //! Modified UTF-7 codec for IMAP mailbox names (RFC 3501 §5.1.3).
 //!
 //! Callers always pass and receive unicode; encode/decode runs at the

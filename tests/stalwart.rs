@@ -1,3 +1,5 @@
+//! # Stalwart live test
+//!
 //! End-to-end test against a local Stalwart IMAP server; ignored by
 //! default, spawned via tests/stalwart.sh.
 

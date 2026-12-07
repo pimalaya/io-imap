@@ -1,3 +1,5 @@
+//! # ENABLE
+//!
 //! IMAP ENABLE coroutine returning the server's ENABLED list.
 //!
 //! # Example
@@ -93,70 +95,4 @@ pub async fn imap_extension_enable<V: ImapIo>(
     });
 
     Ok(enabled)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Imap,
-            script::{HANDLE, Step, Step::*, script},
-        },
-        rfc5161::enable::*,
-        send::ImapCommandFailure,
-    };
-
-    fn enable(
-        steps: &[Step<'_>],
-    ) -> Result<Option<Vec<CapabilityEnable<'static>>>, ImapCommandError> {
-        let caps = Vec1::try_from(vec![CapabilityEnable::CondStore]).expect("one cap");
-        script(
-            imap_extension_enable(Io::<Imap>::new(), HANDLE, caps),
-            steps,
-        )
-    }
-
-    #[test]
-    fn success_returns_enabled_list() {
-        let reply = b"* ENABLED CONDSTORE\r\nA1 OK ENABLE completed\r\n";
-        let enabled = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)])
-            .unwrap()
-            .expect("server returned ENABLED");
-
-        assert_eq!(1, enabled.len());
-    }
-
-    #[test]
-    fn success_without_enabled_returns_none() {
-        let reply = b"A1 OK ENABLE completed\r\n";
-        let enabled = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap();
-
-        assert!(enabled.is_none());
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let reply = b"A1 NO CONDSTORE not supported\r\n";
-        let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::No(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::No, got {err:?}");
-        };
-        assert_eq!(text.text, "CONDSTORE not supported");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let reply = b"* BYE going down\r\n";
-        let err = enable(&[Write(b"A1 ENABLE CONDSTORE\r\n"), Read(reply)]).unwrap_err();
-
-        let ImapCommandFailure::Bye(text) = &err.failure else {
-            panic!("expected ImapCommandFailure::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
 }

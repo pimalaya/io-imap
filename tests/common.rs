@@ -1,3 +1,5 @@
+//! # Live test helpers
+//!
 //! Shared helpers for provider integration tests.
 //!
 //! Two flows run against a live IMAP server. [`run_imaps`] and
@@ -32,7 +34,9 @@ use io_free::{
 };
 use io_imap::{
     client::{
-        ImapClient, ImapClientStd, ImapClientStdConnectOptions, ImapMailboxWatchStreamOptions,
+        ImapClient,
+        connect::ImapClientConnectOptions,
+        std::{ImapClientStd, ImapMailboxWatchStreamOptions},
     },
     coroutine::ImapTagNext,
     rfc2971::id::*,
@@ -648,7 +652,7 @@ fn client_body(
 
 /// Opens a session on `url`, authenticated with `sasl`.
 fn connect(url: &Url, sasl: &Sasl) -> (ImapClientStd, Vec<Capability<'static>>) {
-    let opts = ImapClientStdConnectOptions {
+    let opts = ImapClientConnectOptions {
         sasl: Some(sasl.clone()),
         ..Default::default()
     };
