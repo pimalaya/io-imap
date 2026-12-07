@@ -1,0 +1,14 @@
+---
+cairn: tasks
+change: a-fetch-follows-its-expunges
+---
+
+- [x] src/rfc3501/fetch.rs: `Placing` (a backward walk over the reply), `place`, `Vanished` (merged UID ranges with counts), `merge` handing back a line naming another UID, `encode` for `skipped`; `uid_of` crate-visible
+- [x] src/watch.rs: `Unreadable` by UID, else by the line's number; `ambiguous` removed (dead: the FETCH no longer merges two UIDs); the `read_whole` doc
+- [x] src/rfc5256/sort.rs: `join` by UID in UID mode, by number otherwise
+- [x] src/send.rs: the `skipped` doc names what a FETCH could not place
+- [x] Tests seen failing on the reviewed tree (the first version of this change, in a lane copy with the current tests): `a_uid_vanished_twice_moves_a_message_once`, `a_vanished_naming_a_uid_not_held_keeps_every_number_and_is_skipped`, `a_line_without_uid_before_a_vanished_is_skipped`, `a_reply_holding_expunge_and_vanished_renumbers_nothing_and_is_skipped`, `a_line_naming_another_uid_than_its_number_holds_is_skipped`, `watch::tests::a_re_read_across_a_vanished_of_a_uid_not_held_adopts_nothing`; `rfc5256::sort::tests::a_renumbered_chunk_takes_no_message_of_another` fails with `join` keyed by number
+- [x] Tests seen failing on 3fe6063 (`expunge` and `vanish` as no-ops): `an_expunge_between_lines_renumbers_the_messages_read`, `a_vanished_between_lines_renumbers_the_messages_read`, `a_message_read_in_two_lines_across_an_expunge_stays_one`, `a_vanished_range_below_a_message_moves_it_by_its_length`, `watch::tests::a_re_read_across_a_vanished_reports_each_message_once`; `an_unreadable_line_before_a_vanished_leaves_out_its_own_message` fails with `Unreadable` keyed by number
+- [x] Pinning tests, right on every version: `several_expunges_in_a_row_renumber_in_turn`, `an_expunge_above_every_message_read_moves_none`, `a_vanished_earlier_renumbers_nothing`; `a_re_read_merging_two_messages_under_one_number_adopts_nothing` scripts a renumbering with no EXPUNGE or VANISHED
+- [x] Spec: message-fetch.md (new requirement, four scenarios), mailbox-watch.md (wording, three scenarios); CHANGELOG Fixed; log
+- [x] Second fresh review: `named_uid` reads every `UID` item, a line whose items disagree or that disagrees with its entry going to `skipped` (`uid_of` gives a UID only when they agree); checked arithmetic on the expunged numbers, an overflow counting as not fitting; `Vanished::extend` inserts each range into the sorted ranges (cost doc corrected); the SORT `join` merges instead of replacing. Tests seen failing on that reviewed tree (a lane copy with the current tests): `a_line_naming_two_uids_is_skipped`, `a_line_adding_another_uid_to_its_message_is_skipped`, `an_expunge_moving_a_number_past_the_last_renumbers_nothing_and_is_skipped` (a debug overflow panic there), `watch::tests::a_re_read_with_a_line_naming_two_uids_adopts_nothing`, `rfc5256::sort::tests::a_message_two_chunks_read_keeps_the_items_of_both`

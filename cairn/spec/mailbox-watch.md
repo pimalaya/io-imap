@@ -83,7 +83,7 @@ A watch SHALL hand out what it knows of its mailbox once its baseline is taken: 
 
 ### Requirement: An incomplete listing removes nothing
 
-A whole-mailbox re-read whose FETCH skipped a line for not decoding, recovered a line in part without its `UID`, `FLAGS` or `MODSEQ`, or named two different UIDs under one sequence number (an EXPUNGE or VANISHED read between its lines shifting the numbers), SHALL report no removal and keep in the shadow the messages its snapshot misses, while still reporting the additions and flag changes it read. A QRESYNC reply that did either SHALL apply what it read and keep its resync point, so the next resync asks again from it. A message whose `UID`, `FLAGS` or `MODSEQ` did not decode SHALL be left out of the baseline, the re-read and the reply, as if its line were skipped, and so SHALL the messages of a re-read named under one sequence number with another UID.
+A whole-mailbox re-read whose FETCH skipped a line for not decoding, recovered a line in part without its `UID`, `FLAGS` or `MODSEQ`, or skipped a line it could not place (another UID under one number, or an EXPUNGE or VANISHED that does not fit the lines read), SHALL report no removal and keep in the shadow the messages its snapshot misses, while still reporting the additions and flag changes it read. A QRESYNC reply that did either SHALL apply what it read and keep its resync point, so the next resync asks again from it. A message whose `UID`, `FLAGS` or `MODSEQ` did not decode SHALL be left out of the baseline, the re-read and the reply, as if its line were skipped, known in a FETCH by its `UID` when that item decoded, by the sequence number its line carried otherwise.
 
 #### Scenario: One line of the re-read does not decode
 
@@ -102,8 +102,23 @@ A whole-mailbox re-read whose FETCH skipped a line for not decoding, recovered a
 
 #### Scenario: Two messages under one number
 
-- **WHEN** a watch with no resync point, knowing UIDs 5 and 6, re-reads a mailbox whose reply sends `* 2 FETCH (UID 6 ..)`, `* VANISHED 5`, then `* 2 FETCH (UID 7 ..)`
+- **WHEN** a watch with no resync point, knowing UIDs 5 and 6, re-reads a mailbox whose reply sends `* 1 FETCH (UID 5 ..)`, `* 2 FETCH (UID 6 ..)`, then `* 2 FETCH (UID 7 ..)` with no EXPUNGE or VANISHED between them
 - **THEN** it emits nothing, and its state keeps UIDs 5 and 6 and the resync point 0
+
+#### Scenario: A re-read across a VANISHED
+
+- **WHEN** a watch with no resync point, knowing UIDs 5 and 6, re-reads a mailbox examined at `HIGHESTMODSEQ 9` whose reply sends `* 1 FETCH (UID 5 ..)`, `* 2 FETCH (UID 6 ..)`, `* VANISHED 5`, then `* 2 FETCH (UID 7 ..)`
+- **THEN** it emits UID 5 removed and UID 7 added, and its state holds UIDs 6 and 7 at resync point 9
+
+#### Scenario: A re-read across a VANISHED of a UID not held
+
+- **WHEN** the same watch re-reads a reply sending `* 1 FETCH (UID 5 ..)`, `* VANISHED 3`, `* 2 FETCH (UID 6 ..)`, then `* 3 FETCH (UID 7 ..)`
+- **THEN** it emits UID 7 added, removes nothing, and its state keeps UIDs 5 and 6 and the resync point 0
+
+#### Scenario: A line recovered in part before a VANISHED
+
+- **WHEN** the same re-read decodes the `UID` of UID 6 but not its `FLAGS`
+- **THEN** it leaves UID 6 out, not UID 7 now under its number: it emits UID 7 added, removes nothing, and adopts no resync point
 
 ### Requirement: A watch tells when its mailbox is open
 

@@ -599,15 +599,13 @@ impl Watch<'_> {
         self.open(io).await;
 
         let fetched = fetch_uid_flags(io, self.handle).await?;
-        let unreadable = unreadable(&fetched.partial);
+        let unreadable = Unreadable::of(&fetched.partial);
         let mut flags = BTreeMap::new();
 
         for (seq, items) in fetched.data {
-            if unreadable.contains(&seq) {
-                continue;
-            }
-
-            if let (Some(uid), message_flags) = extract_uid_flags(items.as_ref()) {
+            if let (Some(uid), message_flags) = extract_uid_flags(items.as_ref())
+                && !unreadable.holds(seq, uid)
+            {
                 flags.insert(uid, message_flags);
             }
         }
@@ -705,10 +703,9 @@ impl Watch<'_> {
     /// what differs from `known`, taking `named` as the resync point on the
     /// QRESYNC path once the read was complete.
     ///
-    /// A FETCH reply may carry an EXPUNGE or a VANISHED, which shifts the
-    /// sequence numbers of the lines after it, so two messages can come
-    /// under one number: such a message is left out, and the read counts
-    /// as incomplete.
+    /// The FETCH places the lines of a reply carrying an EXPUNGE or a
+    /// VANISHED by the numbers once the reply ended; a line it cannot
+    /// place comes back skipped, and the read then counts as incomplete.
     async fn read_whole<V: ImapMailboxWatchIo>(
         &mut self,
         io: Io<V>,
@@ -716,18 +713,15 @@ impl Watch<'_> {
         named: Option<u64>,
     ) -> Result<(), ImapMailboxWatchError> {
         let fetched = fetch_uid_flags(io, self.handle).await?;
-        let unreadable = unreadable(&fetched.partial);
-        let ambiguous = ambiguous(&fetched.data);
+        let unreadable = Unreadable::of(&fetched.partial);
         let mut snapshot = BTreeMap::new();
 
         for (seq, items) in fetched.data {
-            if unreadable.contains(&seq) || ambiguous.contains(&seq) {
-                continue;
-            }
-
             let items = items.into_inner();
 
-            if let (Some(uid), _) = extract_uid_flags(&items) {
+            if let (Some(uid), _) = extract_uid_flags(&items)
+                && !unreadable.holds(seq, uid)
+            {
                 snapshot.insert(uid, items);
             }
         }
@@ -735,7 +729,7 @@ impl Watch<'_> {
         debug!("re-read the whole mailbox");
         trace!("uids: {}", snapshot.len());
 
-        let complete = fetched.skipped.is_empty() && unreadable.is_empty() && ambiguous.is_empty();
+        let complete = fetched.skipped.is_empty() && unreadable.is_empty();
         let deltas = snapshot_deltas(&known.flags, snapshot, complete);
         hand_over(io, known, deltas).await;
 
@@ -1012,42 +1006,60 @@ fn qresync_deltas(
     deltas
 }
 
-/// The sequence numbers of the messages whose `UID`, `FLAGS` or `MODSEQ`
-/// did not decode, which the shadow does not take.
-fn unreadable(partial: &[ImapFetchPartial]) -> BTreeSet<NonZeroU32> {
-    let watched = |name: &str| {
+/// Whether a line recovered in part failed on an item the shadow reads:
+/// `UID`, `FLAGS` or `MODSEQ`.
+fn misses_watched(partial: &ImapFetchPartial) -> bool {
+    partial.failed.iter().any(|item| {
         ["UID", "FLAGS", "MODSEQ"]
             .iter()
-            .any(|watched| name.eq_ignore_ascii_case(watched))
-    };
+            .any(|watched| item.name.eq_ignore_ascii_case(watched))
+    })
+}
 
+/// The sequence numbers of the messages whose `UID`, `FLAGS` or `MODSEQ`
+/// did not decode in an EXAMINE, which the shadow does not take.
+fn unreadable(partial: &[ImapFetchPartial]) -> BTreeSet<NonZeroU32> {
     partial
         .iter()
-        .filter(|partial| partial.failed.iter().any(|item| watched(&item.name)))
+        .filter(|partial| misses_watched(partial))
         .map(|partial| partial.seq)
         .collect()
 }
 
-/// The sequence numbers under which the reply names two different UIDs,
-/// two messages merged by an EXPUNGE or a VANISHED read between their
-/// lines.
-fn ambiguous(data: &BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>) -> BTreeSet<NonZeroU32> {
-    let names_two = |items: &Vec1<MessageDataItem<'static>>| {
-        let mut uids = items.as_ref().iter().filter_map(|item| match item {
-            MessageDataItem::Uid(uid) => Some(*uid),
-            _ => None,
-        });
+/// The messages of a FETCH whose `UID`, `FLAGS` or `MODSEQ` did not
+/// decode, which the shadow does not take.
+///
+/// The FETCH renumbers its messages across an EXPUNGE or a VANISHED,
+/// while a line recovered in part keeps the number it carried: such a
+/// message is known by its UID when the UID decoded, by that number
+/// otherwise.
+#[derive(Default)]
+struct Unreadable {
+    uids: BTreeSet<NonZeroU32>,
+    seqs: BTreeSet<NonZeroU32>,
+}
 
-        match uids.next() {
-            Some(first) => uids.any(|uid| uid != first),
-            None => false,
+impl Unreadable {
+    fn of(partial: &[ImapFetchPartial]) -> Self {
+        let mut unreadable = Self::default();
+
+        for partial in partial.iter().filter(|partial| misses_watched(partial)) {
+            match partial.uid {
+                Some(uid) => unreadable.uids.insert(uid),
+                None => unreadable.seqs.insert(partial.seq),
+            };
         }
-    };
 
-    data.iter()
-        .filter(|(_, items)| names_two(items))
-        .map(|(seq, _)| *seq)
-        .collect()
+        unreadable
+    }
+
+    fn is_empty(&self) -> bool {
+        self.uids.is_empty() && self.seqs.is_empty()
+    }
+
+    fn holds(&self, seq: NonZeroU32, uid: NonZeroU32) -> bool {
+        self.seqs.contains(&seq) || self.uids.contains(&uid)
+    }
 }
 
 /// Extract the UID and flag list from a single FETCH; preserves wire
@@ -2142,11 +2154,37 @@ mod tests {
         assert_eq!(known(8, &[(1, Vec::new())]), state);
     }
 
-    /// An EXPUNGE or VANISHED the server sends inside the reply of the
-    /// whole re-read shifts the sequence numbers, so two messages may come
-    /// under one: the re-read removes nothing and adopts no resync point.
+    /// A server renumbering its messages inside the reply of the whole
+    /// re-read without sending the EXPUNGE or VANISHED that would say so
+    /// puts two messages under one number: the re-read removes nothing
+    /// and adopts no resync point.
     #[test]
     fn a_re_read_merging_two_messages_under_one_number_adopts_nothing() {
+        let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
+        let reread = "* 1 FETCH (UID 5 FLAGS ())\r\n\
+            * 2 FETCH (UID 6 FLAGS ())\r\n\
+            * 2 FETCH (UID 7 FLAGS ())\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert!(run.events.is_empty(), "got {:?}", run.events);
+        assert_eq!(known(0, &[(5, Vec::new()), (6, Vec::new())]), state);
+    }
+
+    /// A VANISHED the server sends inside the reply of the whole re-read
+    /// renumbers the messages read before it: the re-read reports the
+    /// message gone and the one arrived, and adopts its resync point.
+    #[test]
+    fn a_re_read_across_a_vanished_reports_each_message_once() {
         let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
         let reread = "* 1 FETCH (UID 5 FLAGS ())\r\n\
             * 2 FETCH (UID 6 FLAGS ())\r\n\
@@ -2164,8 +2202,91 @@ mod tests {
         let run = watch(QRESYNC, &mut state, Default::default(), &steps);
 
         assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        let mut events = uids(&run.events);
+        events.sort();
+        assert_eq!(events, [("added", 7), ("removed", 5)]);
+        assert_eq!(known(9, &[(6, Vec::new()), (7, Vec::new())]), state);
+    }
+
+    /// A VANISHED naming a UID the mailbox did not hold leaves the FETCH
+    /// unable to place its lines: the re-read removes nothing and adopts
+    /// no resync point.
+    #[test]
+    fn a_re_read_across_a_vanished_of_a_uid_not_held_adopts_nothing() {
+        let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
+        let reread = "* 1 FETCH (UID 5 FLAGS ())\r\n\
+            * VANISHED 3\r\n\
+            * 2 FETCH (UID 6 FLAGS ())\r\n\
+            * 3 FETCH (UID 7 FLAGS ())\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("added", 7)]);
+        assert_eq!(
+            known(0, &[(5, Vec::new()), (6, Vec::new()), (7, Vec::new())]),
+            state
+        );
+    }
+
+    /// A line naming two UIDs has no message to go under: the re-read
+    /// leaves it out, removes nothing and adopts no resync point.
+    #[test]
+    fn a_re_read_with_a_line_naming_two_uids_adopts_nothing() {
+        let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
+        let reread = "* 1 FETCH (UID 5 FLAGS () UID 7)\r\n\
+            * 2 FETCH (UID 6 FLAGS ())\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
         assert!(run.events.is_empty(), "got {:?}", run.events);
         assert_eq!(known(0, &[(5, Vec::new()), (6, Vec::new())]), state);
+    }
+
+    /// A line recovered in part keeps the number it carried while a
+    /// VANISHED renumbers the others: the re-read leaves out the message
+    /// of that line by its UID, never the one now under its number.
+    #[test]
+    fn an_unreadable_line_before_a_vanished_leaves_out_its_own_message() {
+        let mut state = known(0, &[(5, Vec::new()), (6, Vec::new())]);
+        let reread = "* 1 FETCH (UID 5 FLAGS ())\r\n\
+            * 2 FETCH (UID 6 FLAGS (OIB-Seen-[Gmail]/All Mail))\r\n\
+            * VANISHED 5\r\n\
+            * 2 FETCH (UID 7 FLAGS ())\r\n\
+            A3 OK FETCH completed\r\n";
+        let steps = [
+            ENABLE,
+            ENABLED,
+            Write("A2 EXAMINE INBOX (CONDSTORE)\r\n"),
+            Read(&examined_with("A2", "HIGHESTMODSEQ 9")),
+            Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+            Read(reread),
+        ];
+        let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+        assert_eq!(Some("A4 IDLE\r\n"), run.next.as_deref());
+        assert_eq!(uids(&run.events), [("added", 7)]);
+        assert_eq!(
+            known(0, &[(5, Vec::new()), (6, Vec::new()), (7, Vec::new())]),
+            state
+        );
     }
 
     /// A server that named a resync point and then answers a QRESYNC with

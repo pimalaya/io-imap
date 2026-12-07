@@ -255,8 +255,9 @@ pub struct ImapCommandOutput<T> {
     pub data: T,
     /// The texts of the `ALERT` response codes, to show to the user.
     pub alerts: Vec<String>,
-    /// The untagged responses skipped for not decoding, as raw bytes:
-    /// data the result may be missing.
+    /// The untagged responses skipped for not decoding, and the ones a
+    /// FETCH could not place (see `imap_message_fetch`, re-encoded), as
+    /// raw bytes: data the result may be missing.
     pub skipped: Vec<Secret<Box<[u8]>>>,
     /// The FETCH responses recovered in part, naming the items missing
     /// from the data.

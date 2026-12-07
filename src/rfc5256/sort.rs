@@ -115,7 +115,7 @@ use mime::codec::rfc2047;
 use crate::{
     coroutine::ImapIo,
     rfc3501::{
-        fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
+        fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch, uid_of},
         search::{ImapMessageSearchOptions, imap_message_search},
     },
     send::{ImapCommandError, ImapCommandOutput, ImapStatusError, imap_send_ok},
@@ -290,7 +290,7 @@ async fn sort_locally<V: ImapIo>(
         };
 
         let fetch = imap_message_fetch(io, handle, sequence_set, items, opts).await?;
-        fetched.extend(fetch.data);
+        join(&mut fetched, fetch.data, uid);
         output.alerts.extend(fetch.alerts);
         output.skipped.extend(fetch.skipped);
         output.partial.extend(fetch.partial);
@@ -301,11 +301,44 @@ async fn sort_locally<V: ImapIo>(
     Ok(output)
 }
 
+/// Adds the messages one chunk fetched to `fetched`: by their UID in UID
+/// mode, so a chunk whose reply renumbered the mailbox (an EXPUNGE or a
+/// VANISHED during its `UID FETCH`) takes no message of another chunk's
+/// place, by their sequence number otherwise. A message read without
+/// its UID in UID mode is left out, having no id to return. A message
+/// two chunks read, as a server may add the FETCH of any message (RFC
+/// 3501 §7.4.2), keeps the items of both.
+fn join(
+    fetched: &mut BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>,
+    chunk: BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>,
+    uid: bool,
+) {
+    for (seq, items) in chunk {
+        let id = if uid { uid_of(&items) } else { Some(seq) };
+
+        let Some(id) = id else {
+            continue;
+        };
+
+        match fetched.remove(&id) {
+            Some(known) => {
+                let mut known = known.into_inner();
+                known.extend(items);
+                fetched.insert(id, Vec1::unvalidated(known));
+            }
+            None => {
+                fetched.insert(id, items);
+            }
+        }
+    }
+}
+
 /// Sorts the fetched messages locally and returns their ids in order.
 ///
 /// Messages equal on every criterion keep their sequence order, the
 /// implicit last criterion of RFC 5256 section 3, which `REVERSE` does
-/// not flip: the map iterates by sequence number and the sort is stable.
+/// not flip: the map iterates by sequence number, or by UID in UID mode,
+/// UIDs growing with sequence numbers, and the sort is stable.
 ///
 /// Only the `searched` ids are returned: a server may add the FETCH of a
 /// message the search did not match (RFC 3501 §7.4.2).
@@ -1048,5 +1081,46 @@ mod tests {
 
     fn nz(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).expect("non-zero")
+    }
+
+    /// One chunk of a sort's FETCH, `(seq, uid)` per message.
+    fn chunk(messages: &[(u32, u32)]) -> BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>> {
+        messages
+            .iter()
+            .map(|(seq, uid)| (nz(*seq), Vec1::from(MessageDataItem::Uid(nz(*uid)))))
+            .collect()
+    }
+
+    /// A second chunk renumbered by an EXPUNGE during its `UID FETCH`
+    /// names a sequence number the first chunk holds: both messages stay.
+    #[test]
+    fn a_renumbered_chunk_takes_no_message_of_another() {
+        let mut fetched = BTreeMap::new();
+        join(&mut fetched, chunk(&[(1, 10), (2, 11)]), true);
+        join(&mut fetched, chunk(&[(2, 12)]), true);
+
+        let ids: Vec<u32> = fetched.keys().map(|id| id.get()).collect();
+        assert_eq!(vec![10, 11, 12], ids);
+    }
+
+    /// A later chunk carrying the unsolicited FETCH of a message an
+    /// earlier chunk read keeps what the earlier one read.
+    #[test]
+    fn a_message_two_chunks_read_keeps_the_items_of_both() {
+        let mut fetched = BTreeMap::new();
+        let size = Vec1::try_from(vec![
+            MessageDataItem::Uid(nz(10)),
+            MessageDataItem::Rfc822Size(42),
+        ])
+        .expect("two items");
+        join(&mut fetched, BTreeMap::from([(nz(1), size)]), true);
+        join(&mut fetched, chunk(&[(3, 10)]), true);
+
+        let items = fetched.get(&nz(10)).expect("message 10").as_ref();
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, MessageDataItem::Rfc822Size(42)))
+        );
     }
 }
