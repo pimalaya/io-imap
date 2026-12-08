@@ -44,4 +44,4 @@ bench = false
 [workspace]
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
