@@ -168,8 +168,8 @@ io_free::run_traits! {
     /// the session and its capabilities.
     ///
     /// A session failing to start closes its stream. SCRAM credentials
-    /// carry their client nonce, drawn from the host's random bytes: an
-    /// empty one fails with `EmptyNonce` before the connection.
+    /// carry their client nonce, drawn by the caller: an empty one fails
+    /// with `EmptyNonce` before the connection.
     fn imap_session_open(
         transport: &ImapSessionTransport,
         sasl: Option<Sasl>,
