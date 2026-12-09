@@ -1,39 +1,31 @@
 //! # io-pim backend
 //!
 //! The io-pim backend against a local server on the loopback, as an
-//! application runs it: its own vocabulary, secret sources and enum of
-//! backends, and a host answering the network with pimalaya-stream's
-//! `NetHost`, the tags with a generator, the program runs and the random
-//! bytes from a script.
+//! application runs it: its own catalogue, secret sources and enum of
+//! backends, its net module answering with blocking loopback sockets, the
+//! tags given by io-imap's tag module, the program runs and the random
+//! bytes from modules of the test.
 
-#![cfg(all(feature = "pim", feature = "std"))]
+#![cfg(feature = "pim")]
 
 use std::{
     collections::VecDeque,
     future::Future,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener},
-    pin::pin,
     sync::{Arc, Mutex},
     thread,
 };
 
 #[cfg(feature = "scram")]
 use base64_codec::codec::Base64Codec;
-use io_free::{
-    buffer::ReadBuffers,
-    io::Io,
-    net::{Handle, NetYield},
-    process::{ProcessExec, ProcessOutput},
-    pump::{Pump, PumpState},
-    random::{RandomBytes, RandomError},
-    vocab,
-};
+#[cfg(feature = "scram")]
+use io_free::random::RandomError;
+use io_free::{buffer::ReadBuffers, net::Handle, run::Run};
 use io_imap::{
-    coroutine::ImapTagNext,
+    client::ImapRun,
     pim::{ImapPimBackend, ImapPimConfig, sasl::ImapPimSasl},
-    session::{ImapSessionOpenOptions, ImapSessionTransport, imap_session_open},
-    types::core::TagGenerator,
+    session::{ImapSessionOpenOptions, ImapSessionTransport},
 };
 use io_pim::{
     capability::{MAIL_MESSAGE_ADD, MAIL_SUBMIT},
@@ -53,17 +45,203 @@ use io_pim::{
     },
 };
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 #[cfg(feature = "scram")]
 use secrecy::SecretString;
 
-vocab! {
-    App, AppYield, AppOutput {
-        Net(group io_free::net_group),
-        Tag(ImapTagNext),
-        Exec(ProcessExec),
-        Random(RandomBytes),
+const PASSWORD: &str = "s3cret";
+
+/// The net module: blocking loopback sockets, one per handle, counting
+/// the streams it closed.
+mod tcp {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        net::{
+            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
+            connect::{NetConnect, NetEndpoint},
+        },
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    /// The open sockets, by handle.
+    #[derive(Debug, Default)]
+    pub struct Tcp {
+        streams: Vec<Option<TcpStream>>,
+        /// How many streams were closed.
+        pub closed: usize,
     }
+
+    impl app::Module<'_> for Tcp {
+        type Vocab = Net;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self::default()
+        }
+    }
+
+    impl<V: NetIo> Serve<Net, V> for Tcp {
+        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+            match ask {
+                NetYield::Connect(to) => {
+                    let NetEndpoint::Tcp { host, port } = to.endpoint else {
+                        panic!("a loopback socket is plain TCP");
+                    };
+
+                    let opened = TcpStream::connect((host.as_str(), port)).map(|stream| {
+                        self.streams.push(Some(stream));
+                        Handle(self.streams.len() as u32 - 1)
+                    });
+
+                    answer.reply(<V as Yields<NetConnect>>::reply(
+                        opened.map_err(NetError::failed),
+                    ));
+                }
+                NetYield::Read(params) => {
+                    let handle = params.handle;
+                    let Some(Some(stream)) = self.streams.get_mut(handle.0 as usize) else {
+                        return answer.fail::<NetRead>(NetError::Eof);
+                    };
+
+                    let read = match answer.spare(handle) {
+                        Ok(spare) => stream.read(spare).map_err(NetError::failed),
+                        Err(err) => Err(err.into()),
+                    };
+
+                    match read {
+                        Ok(n) => answer.filled(handle, n),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                NetYield::Write(params) => {
+                    let written = match self.streams.get_mut(params.handle.0 as usize) {
+                        Some(Some(stream)) => stream.write_all(&params.bytes),
+                        _ => Err(std::io::ErrorKind::NotConnected.into()),
+                    };
+
+                    let written = written.map_err(NetError::failed);
+                    answer.reply(<V as Yields<NetWrite>>::reply(written));
+                }
+                NetYield::Close(handle) => {
+                    self.closed += 1;
+
+                    if let Some(stream) = self.streams.get_mut(handle.0 as usize) {
+                        stream.take();
+                    }
+
+                    answer.buffers().remove(handle);
+                    answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
+                }
+                _ => panic!("unexpected stream request"),
+            }
+        }
+    }
+
+    pub type Module<'a> = Tcp;
+
+    pub type Slot = slot::Net;
+}
+
+/// The program module: every program prints the password.
+mod pass {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        process::{ProcessCommand, ProcessExec, ProcessOutput},
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    use crate::PASSWORD;
+
+    /// How many programs ran.
+    #[derive(Debug, Default)]
+    pub struct Pass {
+        pub runs: usize,
+    }
+
+    impl app::Module<'_> for Pass {
+        type Vocab = ProcessExec;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self::default()
+        }
+    }
+
+    impl<V: Yields<ProcessExec>> Serve<ProcessExec, V> for Pass {
+        fn serve<B: HostBuffers>(&mut self, _: ProcessCommand, answer: Answer<'_, V, B>) {
+            self.runs += 1;
+
+            answer.reply(V::reply(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{PASSWORD}\n").into_bytes(),
+                stderr: Vec::new(),
+            }));
+        }
+    }
+
+    pub type Module<'a> = Pass;
+
+    pub type Slot = slot::Process;
+}
+
+/// The random module: what it answers, and how many bytes each request
+/// asked.
+mod random {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        pump::Answer,
+        random::{RandomBytes, RandomError},
+        slot,
+        vocab::Yields,
+    };
+
+    /// No source of random bytes, unless a test gives one.
+    #[derive(Debug)]
+    pub struct Random {
+        pub reply: Result<Vec<u8>, RandomError>,
+        pub asked: Vec<usize>,
+    }
+
+    impl app::Module<'_> for Random {
+        type Vocab = RandomBytes;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self {
+                reply: Err(RandomError::Unavailable),
+                asked: Vec::new(),
+            }
+        }
+    }
+
+    impl<V: Yields<RandomBytes>> Serve<RandomBytes, V> for Random {
+        fn serve<B: HostBuffers>(&mut self, len: usize, answer: Answer<'_, V, B>) {
+            self.asked.push(len);
+            answer.reply(V::reply(self.reply.clone()));
+        }
+    }
+
+    pub type Module<'a> = Random;
+
+    pub type Slot = slot::Random;
+}
+
+io_free::app! {
+    net: crate::tcp;
+    tag: io_imap::tag;
+    process: crate::pass;
+    random: crate::random;
 }
 
 pim_secret! {
@@ -77,12 +255,10 @@ pim_secret! {
 pim_backend! {
     /// The backends of the test application.
     enum AppBackend {
-        Imap(ImapPimBackend<AppSecret, App>),
+        Imap(ImapPimBackend<AppSecret, AppVocab>),
         Sender(Sender),
     }
 }
-
-const PASSWORD: &str = "s3cret";
 
 /// How the local server behaves.
 #[derive(Clone, Copy, Default)]
@@ -257,65 +433,22 @@ fn message(body: &[u8]) -> PimMailMessageAddParams<'_> {
     }
 }
 
-/// The host of one backend instance: its sockets, the read buffers they
-/// fill, its tags, the program runs, the streams it closed, what it
-/// answers a request of random bytes and how many each request asked.
+/// The catalogue of one backend instance, since a session's stream is
+/// its net module's.
 struct Host {
-    net: NetHost,
-    buffers: ReadBuffers,
-    tags: TagGenerator,
-    runs: usize,
-    closed: usize,
-    random: Result<Vec<u8>, RandomError>,
-    randoms: Vec<usize>,
+    app: App<'static>,
 }
 
 impl Host {
     fn new() -> Self {
-        Self {
-            net: NetHost::new(Tls::default(), Proxy::None),
-            buffers: ReadBuffers::new(1024, 64 * 1024),
-            tags: TagGenerator::new(),
-            runs: 0,
-            closed: 0,
-            random: Err(RandomError::Unavailable),
-            randoms: Vec::new(),
-        }
+        let mut app = App::new(&());
+        app.buffers = ReadBuffers::new(1024, 64 * 1024);
+        Self { app }
     }
 
-    /// Runs `coroutine`, answering its network requests and its tags,
-    /// printing the password for each program run, and answering each
-    /// request of random bytes with `random`.
+    /// Runs `coroutine` on the catalogue.
     fn run<F: Future>(&mut self, coroutine: F) -> F::Output {
-        let coroutine = pin!(coroutine);
-        let mut pump = Pump::<App, _, _>::new(coroutine, &mut self.buffers);
-
-        loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => match request {
-                    AppYield::Net(ask) => {
-                        if matches!(ask, NetYield::Close(_)) {
-                            self.closed += 1;
-                        }
-                        self.net.answer(ask, answer);
-                    }
-                    AppYield::Tag(()) => answer.reply(AppOutput::Tag(self.tags.generate())),
-                    AppYield::Exec(_) => {
-                        self.runs += 1;
-                        answer.reply(AppOutput::Exec(ProcessOutput {
-                            status: Some(0),
-                            stdout: format!("{PASSWORD}\n").into_bytes(),
-                            stderr: Vec::new(),
-                        }));
-                    }
-                    AppYield::Random(len) => {
-                        self.randoms.push(len);
-                        answer.reply(AppOutput::Random(self.random.clone()));
-                    }
-                },
-                PumpState::Complete(output) => break output,
-            }
-        }
+        self.app.run(|_| coroutine)
     }
 
     fn add(
@@ -352,8 +485,8 @@ fn two_additions_share_one_session_and_one_password_run() {
 
     let expected = ["AUTHENTICATE", "APPEND", "NOOP", "APPEND", "LOGOUT"];
     assert_eq!(commands(&received), [expected.map(String::from).to_vec()]);
-    assert_eq!(host.runs, 1);
-    assert_eq!(host.closed, 1);
+    assert_eq!(host.app.modules.process.runs, 1);
+    assert_eq!(host.app.modules.net.closed, 1);
 
     let received = received.lock().unwrap();
     let append = format!(" APPEND Sent (\\Seen) {{{}}}", body(1).len());
@@ -378,8 +511,8 @@ fn a_session_the_server_dropped_is_reopened() {
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0], ["AUTHENTICATE", "APPEND"]);
     assert_eq!(commands[1], ["AUTHENTICATE", "APPEND"]);
-    assert_eq!(host.runs, 1);
-    assert_eq!(host.closed, 1);
+    assert_eq!(host.app.modules.process.runs, 1);
+    assert_eq!(host.app.modules.net.closed, 1);
 }
 
 #[test]
@@ -397,11 +530,11 @@ fn a_session_failing_to_start_closes_its_handle_and_forgets_the_password() {
         host.add(&mut backend, 1),
         Err(PimError::Failed(_))
     ));
-    assert_eq!(host.closed, 1);
+    assert_eq!(host.app.modules.net.closed, 1);
     assert!(memo.get(&pass()).is_none());
 
     assert!(host.add(&mut backend, 2).is_err());
-    assert_eq!(host.runs, 2);
+    assert_eq!(host.app.modules.process.runs, 2);
     assert_eq!(commands(&received).len(), 2);
 }
 
@@ -421,7 +554,7 @@ fn a_refused_append_keeps_the_session() {
     };
     let refused = host.run(backend.mail_message_add(&missing));
     assert!(matches!(refused, Err(PimError::Refused(_))));
-    assert_eq!(host.closed, 0);
+    assert_eq!(host.app.modules.net.closed, 0);
 
     host.add(&mut backend, 2).unwrap();
 
@@ -443,7 +576,7 @@ fn a_flag_imap_cannot_carry_is_refused_before_any_io() {
     let refused = host.run(backend.mail_message_add(&params));
 
     assert!(matches!(refused, Err(PimError::Refused(_))));
-    assert_eq!(host.runs, 0);
+    assert_eq!(host.app.modules.process.runs, 0);
 }
 
 #[test]
@@ -455,7 +588,7 @@ fn a_plain_addition_asks_no_random_bytes() {
 
     host.add(&mut backend, 1).unwrap();
 
-    assert!(host.randoms.is_empty());
+    assert!(host.app.modules.random.asked.is_empty());
 }
 
 /// The client nonce of a SCRAM exchange is the 18 bytes the host drew,
@@ -471,10 +604,10 @@ fn a_scram_nonce_is_the_random_bytes_of_the_host() {
     let memo = Arc::new(PimSecretMemo::default());
     let mut backend = scram_backend(addr, &memo);
     let mut host = Host::new();
-    host.random = Ok((0..18).collect());
+    host.app.modules.random.reply = Ok((0..18).collect());
 
     assert!(host.add(&mut backend, 1).is_err());
-    assert_eq!(host.randoms, [18]);
+    assert_eq!(host.app.modules.random.asked, [18]);
 
     let received = received.lock().unwrap();
     let mut words = received[0][0].split(' ').skip(1);
@@ -508,8 +641,8 @@ fn a_scram_addition_fails_on_a_host_without_random_bytes() {
         err.downcast_ref::<RandomError>(),
         Some(RandomError::Unavailable)
     ));
-    assert_eq!(host.randoms, [18]);
-    assert_eq!(host.runs, 0);
+    assert_eq!(host.app.modules.random.asked, [18]);
+    assert_eq!(host.app.modules.process.runs, 0);
 
     memo.insert(pass(), SecretString::from(PASSWORD));
     assert!(matches!(
@@ -517,7 +650,7 @@ fn a_scram_addition_fails_on_a_host_without_random_bytes() {
         Err(PimError::Failed(_))
     ));
     assert!(memo.get(&pass()).is_some());
-    assert_eq!(host.closed, 0);
+    assert_eq!(host.app.modules.net.closed, 0);
     assert!(received.lock().unwrap().is_empty());
 }
 
@@ -584,9 +717,11 @@ fn open(host: &mut Host, addr: SocketAddr) -> Handle {
         authcid: String::from("alice"),
         passwd: String::from(PASSWORD).into(),
     });
-    let open = imap_session_open(Io::<App>::new(), &transport, Some(sasl), Default::default());
-    let (handle, _) = host.run(open).unwrap();
-    handle
+    let open = host
+        .app
+        .imap_session_open(&transport, Some(sasl), Default::default());
+    let (session, _) = open.unwrap();
+    session.handle
 }
 
 /// A backend lent the application's session adds on it, logging in no
@@ -605,8 +740,8 @@ fn a_lent_session_is_used_and_left_open() {
 
     let expected = ["AUTHENTICATE", "APPEND", "APPEND"];
     assert_eq!(commands(&received), [expected.map(String::from).to_vec()]);
-    assert_eq!(host.runs, 0);
-    assert_eq!(host.closed, 0);
+    assert_eq!(host.app.modules.process.runs, 0);
+    assert_eq!(host.app.modules.net.closed, 0);
 }
 
 /// A lent session failing is dropped without being closed, the
@@ -628,7 +763,7 @@ fn a_lent_session_failing_is_dropped_not_closed() {
         host.add(&mut backend, 2),
         Err(PimError::Failed(_))
     ));
-    assert_eq!(host.closed, 0);
+    assert_eq!(host.app.modules.net.closed, 0);
 
     assert_eq!(host.add(&mut backend, 3).unwrap().id.as_deref(), Some("43"));
     host.run(backend.close());
@@ -636,8 +771,8 @@ fn a_lent_session_failing_is_dropped_not_closed() {
     let commands = commands(&received);
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[1], ["AUTHENTICATE", "APPEND", "LOGOUT"]);
-    assert_eq!(host.runs, 1);
-    assert_eq!(host.closed, 1);
+    assert_eq!(host.app.modules.process.runs, 1);
+    assert_eq!(host.app.modules.net.closed, 1);
 }
 
 /// An instance of the backend with its own host, since a session's

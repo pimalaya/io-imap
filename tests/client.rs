@@ -1,57 +1,54 @@
-//! # Clients
+//! # Commands
 //!
-//! The client traits on the scripted host, and the std client on local
-//! sockets: its connect, deadlines, lost connections and watch streams.
+//! The commands of the extension traits on the scripted catalogues: the
+//! session they open and lose, the bodies they stream through the body
+//! module, the watch handing its events to the watch module; then what
+//! the error of every command says.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
 
 extern crate alloc;
 
 mod scripted;
 
-use core::{num::NonZeroU32, sync::atomic::Ordering, time::Duration};
-
-use alloc::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec::Vec,
+use core::{
+    future::Future,
+    num::NonZeroU32,
+    pin::pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
 
-use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    sync::mpsc::RecvTimeoutError,
-    thread,
-    time::Instant,
-};
+use alloc::{boxed::Box, string::String, vec::Vec};
+
+use std::{error::Error, io};
 
 use io_free::{
+    buffer::HostBuffers,
     io::Io,
-    net::{NetError, NetProfile},
+    net::{Handle, NetError, NetOutOfStep, connect::NetEndpoint},
 };
+#[cfg(feature = "scram")]
+use io_imap::rfc7677::auth_scram_sha_256::*;
 use io_imap::{
     client::{
-        HANDLE, ImapClient,
-        connect::ImapClientConnectOptions,
-        error::ImapClientError,
-        std::{ImapClientStd, ImapMailboxWatchStream, ImapMailboxWatchStreamOptions},
+        ImapBodyRun, ImapRun, ImapRunAsync, ImapSession, ImapWatchRun, error::ImapClientError,
     },
     coroutine::*,
     rfc2177::idle::*,
     rfc3501::{
-        append::*, append_stream::*, authenticate::*, capability::*, fetch::*, fetch_stream::*,
+        append_stream::*, authenticate::*, capability::*, fetch::*, fetch_stream::*,
         fetch_stream_batch::*, greeting::*, login::*, logout::*, noop::*, raw::*, starttls::*,
     },
     rfc5256::{sort::*, thread::*},
     rfc7628::auth_oauthbearer::*,
-    rfc7677::auth_scram_sha_256::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
     send::*,
     session::*,
     types::{
-        mailbox::{ListMailbox, Mailbox},
-        response::{Capability, Code, StatusKind},
+        flag::Flag,
+        mailbox::Mailbox,
+        response::{Code, StatusKind},
         secret::Secret,
     },
     watch::*,
@@ -60,14 +57,9 @@ use io_sasl::{
     login::SaslLoginCreds,
     mechanism::{Sasl, SaslMechanism},
 };
-use pimalaya_stream::proxy::Proxy;
 use secrecy::SecretString;
-use url::Url;
 
-use crate::scripted::{Scripted, Step, script};
-
-/// The EXAMINE commands a polling watch sent.
-static EXAMINED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+use crate::scripted::{HANDLE, Step, blocking, futures, replies, script, unread};
 
 const IO: Io<Imap> = Io::new();
 
@@ -86,6 +78,380 @@ const SEEN: [Answers; 6] = [NO, BAD, LOST, KEPT, LOST, KEPT];
 /// The answers for the six failures of a CAPABILITY or ID chained
 /// after another command: only the lost stream is seen.
 const CHAINED: [Answers; 6] = [KEPT, KEPT, KEPT, KEPT, LOST, KEPT];
+
+/// The transport of the sessions opened on the scripted catalogue.
+fn transport() -> ImapSessionTransport {
+    ImapSessionTransport::Tcp {
+        host: String::from("imap.example.org"),
+        port: 143,
+    }
+}
+
+/// Polls `future` once, with a waker doing nothing.
+fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+    let future = pin!(future);
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Polls `future` until it completes.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// A session opens on the stream the net module connected, and its
+/// commands run there, tagged by the tag module.
+#[test]
+fn an_opened_session_runs_its_commands_on_its_stream() {
+    let mut app = blocking::App::new(&());
+    app.modules.net.script([
+        b"* OK [CAPABILITY IMAP4rev1] ready\r\n".as_slice(),
+        b"* 3 EXISTS\r\nA1 OK done\r\n",
+    ]);
+
+    let (mut session, capability) = app
+        .imap_session_open(&transport(), None, Default::default())
+        .unwrap();
+
+    let endpoint = NetEndpoint::Tcp {
+        host: String::from("imap.example.org"),
+        port: 143,
+    };
+    assert_eq!(app.modules.net.seen, [format!("connect {endpoint:?} 0")]);
+    assert_eq!(
+        capability,
+        [io_imap::types::response::Capability::Imap4Rev1]
+    );
+    assert_eq!(session, ImapSession::new(Handle(0)));
+
+    let updates = app.imap_noop(&mut session).unwrap();
+    assert_eq!(Some(3), updates.data.exists);
+    assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
+}
+
+/// A session whose greeting ends it closes the stream it connected,
+/// which the application never got the handle of.
+#[test]
+fn a_session_failing_to_start_closes_its_stream() {
+    let mut app = blocking::App::new(&());
+    app.modules.net.script([b"* BYE too busy\r\n".as_slice()]);
+
+    let err = app
+        .imap_session_open(&transport(), None, Default::default())
+        .unwrap_err();
+
+    assert!(matches!(err, ImapClientError::SessionOpen(_)), "{err:?}");
+    assert_eq!(app.modules.net.seen.len(), 2);
+    assert_eq!(app.modules.net.seen[1], "close 0");
+}
+
+/// SCRAM credentials with no client nonce fail the open before the net
+/// module is asked anything, the nonce never reaching the wire.
+#[cfg(feature = "scram")]
+#[test]
+fn an_empty_scram_nonce_fails_the_open_before_connecting() {
+    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+    let mut app = blocking::App::new(&());
+    let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n";
+    app.modules.net.script([greeting.as_slice()]);
+
+    let sasl = Sasl::ScramSha256(SaslScramCreds {
+        username: String::from("alice"),
+        password: SecretString::from("secret"),
+        nonce: Vec::new(),
+        channel_binding: SaslGs2ChannelBinding::Unsupported,
+    });
+    let opened = app.imap_session_open(&transport(), Some(sasl), Default::default());
+    let err = opened.unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            ImapClientError::SessionOpen(ImapSessionOpenError::AuthScramSha256(
+                ImapAuthScramSha256Error::EmptyNonce
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(app.modules.net.seen.is_empty());
+    assert!(app.modules.net.written().is_empty());
+}
+
+/// A command failing on its stream loses the session: the commands
+/// after it are refused unwritten, never answered by the rest of the
+/// response of the one that failed.
+#[test]
+fn a_lost_session_refuses_every_command_unwritten() {
+    let (mut app, mut session) = replies([b"* LIST () \"/\" Ghost\r\n".as_slice()]);
+    app.modules.net.fail = Some(NetError::TimedOut);
+
+    let err = app.imap_noop(&mut session).unwrap_err();
+    assert!(err.is_connection_lost(), "{err:?}");
+    assert!(session.is_lost());
+
+    let again = app.imap_noop(&mut session).unwrap_err();
+    assert!(
+        matches!(again, ImapClientError::ConnectionLost),
+        "{again:?}"
+    );
+    assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
+    assert_eq!(0, app.modules.net.read_count);
+}
+
+/// A refusal of the server keeps the session, as a refused QRESYNC
+/// SELECT does, unwritten.
+#[test]
+fn a_refused_command_keeps_the_session() {
+    let (mut app, mut session) = replies([
+        b"A1 NO [TRYCREATE] refused\r\n".as_slice(),
+        b"A2 OK done\r\n",
+    ]);
+
+    let err = app
+        .imap_mailbox_delete(&mut session, Mailbox::Inbox)
+        .unwrap_err();
+    assert!(!err.is_connection_lost(), "{err:?}");
+
+    let uid_validity = NonZeroU32::MIN;
+    let select =
+        app.imap_mailbox_select_qresync(&mut session, Mailbox::Inbox, uid_validity, 1, &[]);
+    assert!(matches!(select, Err(ImapClientError::QresyncNotSupported)));
+
+    app.imap_noop(&mut session).unwrap();
+    assert!(!session.is_lost());
+    assert_eq!(
+        b"A1 DELETE INBOX\r\nA2 NOOP\r\n".as_slice(),
+        app.modules.net.written()
+    );
+}
+
+/// A run dropped mid-command, as an async timeout drops it, leaves its
+/// stream out of step: the next command fails on it, unwritten, and
+/// loses the session.
+#[test]
+fn a_run_dropped_mid_command_loses_the_session() {
+    let mut app = futures::App::new(&());
+    let mut session = ImapSession::new(HANDLE);
+    app.modules.net.hang = true;
+
+    assert!(poll_once(app.imap_noop(&mut session)).is_pending());
+    assert!(app.buffers.out_of_step(HANDLE));
+
+    let err = block_on(app.imap_noop(&mut session)).unwrap_err();
+    let out_of_step = err
+        .source()
+        .and_then(Error::source)
+        .and_then(Error::source)
+        .and_then(|err| err.downcast_ref::<NetOutOfStep>());
+
+    assert_eq!(Some(&NetOutOfStep), out_of_step, "{err:?}");
+    assert!(err.is_connection_lost(), "{err:?}");
+    assert!(session.is_lost());
+    assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
+
+    block_on(app.close(HANDLE)).unwrap();
+    assert!(!app.buffers.out_of_step(HANDLE));
+}
+
+/// The futures of the commands are `Send`, a command borrowing its
+/// arguments across the exchange included, so a task spawns them.
+#[test]
+fn a_command_future_is_send() {
+    fn assert_send<T: Send>(value: T) -> T {
+        value
+    }
+
+    let mut app = futures::App::new(&());
+    let mut session = ImapSession::new(HANDLE);
+    app.modules
+        .net
+        .script([b"* CAPABILITY IMAP4rev1 MOVE\r\nA1 OK done\r\n".as_slice()]);
+
+    let password = SecretString::from("secret");
+    let login = app.imap_login(&mut session, "alice", &password, Default::default());
+    let capability = block_on(assert_send(login)).unwrap();
+
+    assert_eq!(2, capability.len());
+}
+
+/// `imap_authenticate` runs the SASL exchange of the credentials, LOGIN
+/// credentials included, where `imap_login` sends the LOGIN command.
+#[test]
+fn authenticate_runs_sasl_and_login_the_command() {
+    let (mut app, mut session) = replies([
+        b"+ VXNlcm5hbWU6\r\n".as_slice(),
+        b"+ UGFzc3dvcmQ6\r\n",
+        b"A1 OK done\r\n",
+        b"A2 OK done\r\n",
+    ]);
+    let sasl = Sasl::Login(SaslLoginCreds {
+        username: String::from("alice"),
+        password: SecretString::from("secret"),
+    });
+
+    app.imap_authenticate(&mut session, sasl, Default::default())
+        .unwrap();
+
+    let password = SecretString::from("secret");
+    app.imap_login(&mut session, "alice", &password, Default::default())
+        .unwrap();
+
+    let written = b"A1 AUTHENTICATE LOGIN\r\nYWxpY2U=\r\nc2VjcmV0\r\nA2 LOGIN alice secret\r\n";
+    assert_eq!(written.as_slice(), app.modules.net.written());
+}
+
+/// The octets read with the line announcing the body reach the sink as
+/// they are; the rest is read off the stream by the body module, the
+/// bytes past the body left for the response.
+#[test]
+fn a_streamed_fetch_moves_its_body_through_the_body_module() {
+    let (mut app, mut session) = replies([
+        b"* 1 FETCH (BODY[] {11}\r\nhello".as_slice(),
+        b" world)\r\nA1 OK done\r\n",
+    ]);
+    let id = NonZeroU32::MIN;
+
+    app.imap_message_fetch_stream(&mut session, id, Default::default())
+        .unwrap();
+
+    let bodies = &app.modules.body.sink.bodies;
+    assert_eq!(bodies, &[(None, b"hello world".to_vec())]);
+    assert_eq!(2, app.modules.net.read_count);
+    assert!(unread(&mut app.buffers).is_empty());
+}
+
+/// A batched FETCH starts each body with the UID of its message.
+#[test]
+fn a_batched_fetch_starts_each_body_with_its_uid() {
+    let (mut app, mut session) = replies([
+        b"* 1 FETCH (UID 7 BODY[] {3}\r\nab".as_slice(),
+        b"c)\r\n* 2 FETCH (UID 8 BODY[] {2}\r\nde)\r\nA1 OK done\r\n",
+    ]);
+    let set = "1:2".try_into().unwrap();
+
+    app.imap_message_fetch_stream_batch(&mut session, set, Default::default())
+        .unwrap();
+
+    let sink = &app.modules.body.sink;
+    let expected = [(Some(7), b"abc".to_vec()), (Some(8), b"de".to_vec())];
+    assert_eq!(sink.bodies, expected);
+    assert_eq!(2, sink.ended);
+}
+
+/// A streamed APPEND writes the message the body module reads.
+#[test]
+fn a_streamed_append_reads_its_message_from_the_body_module() {
+    let (mut app, mut session) =
+        replies([b"+ go\r\n".as_slice(), b"A1 OK [APPENDUID 1 9] done\r\n"]);
+    app.modules.body.sink.source.extend(b"hello");
+
+    let (_, appenduid) = app
+        .imap_message_append_stream(&mut session, Mailbox::Inbox, 5, Default::default())
+        .unwrap();
+
+    assert_eq!(Some((1, 9)), appenduid);
+    assert!(app.modules.body.sink.source.is_empty());
+    assert_eq!(
+        b"A1 APPEND INBOX {5}\r\nhello\r\n".as_slice(),
+        app.modules.net.written()
+    );
+}
+
+/// A message shorter than announced fails the APPEND and loses the
+/// session: the server still waits for the rest of the literal.
+#[test]
+fn a_short_streamed_message_loses_the_session() {
+    let (mut app, mut session) = replies([b"+ go\r\n".as_slice()]);
+    app.modules.body.sink.source.extend(b"hel");
+
+    let err = app
+        .imap_message_append_stream(&mut session, Mailbox::Inbox, 5, Default::default())
+        .unwrap_err();
+
+    assert!(err.is_connection_lost(), "{err:?}");
+    assert!(session.is_lost());
+}
+
+/// A sink failing fails the command with its error as a source, the
+/// stream left mid-response.
+#[test]
+fn a_failing_sink_fails_the_command_with_its_error() {
+    let (mut app, mut session) =
+        replies([b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nA1 OK done\r\n".as_slice()]);
+    let full = io::Error::other("disk full");
+    app.modules.body.sink.fail = Some(NetError::failed(full));
+
+    let err = app
+        .imap_message_fetch_stream(&mut session, NonZeroU32::MIN, Default::default())
+        .unwrap_err();
+
+    let mut source = err.source();
+    let mut disk_full = false;
+
+    while let Some(err) = source {
+        disk_full |= err.to_string() == "disk full";
+        source = err.source();
+    }
+
+    assert!(disk_full, "{err:?}");
+    assert!(session.is_lost());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_streamed_append_over_u32_fails_before_writing() {
+    let (mut app, mut session) = replies([]);
+    let len = u32::MAX as usize + 101;
+
+    let err = app
+        .imap_message_append_stream(&mut session, Mailbox::Inbox, len, Default::default())
+        .unwrap_err();
+
+    assert!(matches!(err, ImapClientError::MessageTooLong(n) if n == len));
+    assert!(app.modules.net.written().is_empty());
+    assert!(!session.is_lost());
+}
+
+/// A resumed polling watch hands what changed meanwhile to the watch
+/// module, tells it the mailbox open, and ends at the sleep the time
+/// module interrupts.
+#[test]
+fn a_watch_hands_its_events_to_the_watch_module() {
+    let (mut app, mut session) = replies([
+        b"* 2 EXISTS\r\n* OK [UIDVALIDITY 1700] v\r\nA1 OK [READ-ONLY] done\r\n".as_slice(),
+        b"* 1 FETCH (UID 1 FLAGS ())\r\n* 2 FETCH (UID 2 FLAGS ())\r\nA2 OK done\r\n",
+    ]);
+
+    let mut state = Some(ImapMailboxWatchState {
+        uid_validity: NonZeroU32::new(1700).unwrap(),
+        highest_mod_seq: 0,
+        flags: [(NonZeroU32::MIN, Vec::<Flag>::new())].into(),
+    });
+    let opts = ImapMailboxWatchOptions {
+        poll: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+
+    let idling = app
+        .imap_mailbox_watch(&mut session, &[], Mailbox::Inbox, &mut state, opts)
+        .unwrap();
+
+    assert!(idling.is_none());
+    assert!(app.modules.watch.opened);
+    assert!(matches!(
+        app.modules.watch.events.as_slice(),
+        [ImapMailboxWatchEvent::EnvelopeAdded { uid, .. }] if uid.get() == 2
+    ));
+    assert_eq!(app.modules.time.slept, [Duration::from_secs(60)]);
+    assert_eq!(2, state.unwrap().flags.len());
+}
 
 #[test]
 fn status_gives_the_response_code_of_a_refused_command() {
@@ -132,7 +498,7 @@ fn status_gives_the_response_code_of_a_refused_session() {
 /// A failure of the host, whichever command it reached, loses the
 /// connection as the end of the stream does.
 #[test]
-fn connection_is_lost_on_eof_bye_and_io_error() {
+fn connection_is_lost_on_eof_bye_and_host_error() {
     let eof = ImapAuthPlainError::Command(ImapCommandError {
         command: "AUTHENTICATE PLAIN",
         failure: ImapCommandFailure::Send(ImapSendError::Eof),
@@ -141,7 +507,6 @@ fn connection_is_lost_on_eof_bye_and_io_error() {
         command: "IDLE",
         failure: ImapCommandFailure::Bye("going down".into()),
     });
-    let io = io::Error::from(io::ErrorKind::BrokenPipe);
     let net = ImapSendError::Net(NetError::failed(io::Error::from(io::ErrorKind::BrokenPipe)));
     let noop = |err| ImapCommandError {
         command: "NOOP",
@@ -161,7 +526,6 @@ fn connection_is_lost_on_eof_bye_and_io_error() {
         ImapClientError::from(ImapMessageFetchStreamError::ShortBody),
         ImapClientError::from(noop(net)),
         ImapClientError::from(ImapSessionOpenError::Net(NetError::Interrupted)),
-        ImapClientError::from(io),
     ] {
         assert!(err.is_connection_lost(), "{err:?}");
     }
@@ -187,476 +551,6 @@ fn connection_is_kept_on_a_refused_command() {
         failure: ImapCommandFailure::Send(send),
     });
     assert!(!err.is_connection_lost());
-}
-
-#[test]
-fn a_watch_stream_opens_once_its_examine_succeeds() {
-    let stream = watch_stream(|command| {
-        if command.contains("EXAMINE") {
-            "* OK [UIDVALIDITY 1] uid validity\r\n{tag} OK [READ-ONLY] done\r\n"
-        } else if command.contains("IDLE") {
-            "+ idling\r\n"
-        } else {
-            "{tag} OK done\r\n"
-        }
-    });
-
-    assert_eq!(Ok(()), stream.wait_opened(Duration::from_secs(5)));
-    assert!(stream.opened());
-    stream.close().expect("worker wound down");
-}
-
-#[test]
-fn a_watch_stream_refused_its_examine_never_opens() {
-    let mut stream = watch_stream(|command| {
-        if command.contains("EXAMINE") {
-            "{tag} NO no such mailbox\r\n"
-        } else {
-            "{tag} OK done\r\n"
-        }
-    });
-
-    let opened = stream.wait_opened(Duration::from_secs(5));
-    assert_eq!(Err(RecvTimeoutError::Disconnected), opened);
-    assert!(!stream.opened());
-
-    let err = stream
-        .next()
-        .expect("an error")
-        .expect_err("examine refused");
-    let status = err.status().expect("a refusal");
-    assert_eq!(StatusKind::No, status.kind);
-}
-
-/// The fallback watch of INBOX over a loopback server greeting with
-/// PREAUTH, then answering each command line with `answer`, `{tag}`
-/// standing for its tag.
-fn watch_stream(answer: fn(&str) -> &'static str) -> ImapMailboxWatchStream {
-    let opts = ImapMailboxWatchStreamOptions {
-        shutdown_poll: Duration::from_millis(10),
-        ..Default::default()
-    };
-
-    watch_stream_with(answer, opts)
-}
-
-/// The watch of [`watch_stream`] with `opts`.
-fn watch_stream_with(
-    answer: fn(&str) -> &'static str,
-    opts: ImapMailboxWatchStreamOptions,
-) -> ImapMailboxWatchStream {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        writer
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .ok();
-
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { break };
-            let tag = line.split(' ').next().unwrap_or_default();
-            let reply = answer(&line).replace("{tag}", tag);
-
-            if writer.write_all(reply.as_bytes()).is_err() {
-                break;
-            }
-        }
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let connect = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        ..Default::default()
-    };
-    let (client, _) = ImapClientStd::connect(&url, connect).expect("connected");
-
-    client
-        .mailbox_watch(Mailbox::Inbox, &[], opts)
-        .expect("watch started")
-}
-
-#[test]
-fn a_connected_client_runs_its_commands_on_the_opened_handle() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        writer
-            .write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
-        let mut lines = BufReader::new(stream).lines();
-        let line = lines.next().unwrap().unwrap();
-        writer.write_all(b"* 3 EXISTS\r\n").unwrap();
-        let tag = line.split(' ').next().unwrap();
-        let reply = format!("{tag} OK done\r\n");
-        writer.write_all(reply.as_bytes()).unwrap();
-        line
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        ..Default::default()
-    };
-    let (mut client, capability) = ImapClientStd::connect(&url, opts).unwrap();
-    assert_eq!([Capability::Imap4Rev1], *capability);
-    assert!(!client.pre_authenticated);
-
-    let updates = client.noop().unwrap();
-    assert_eq!(Some(3), updates.data.exists);
-    assert!(server.join().unwrap().ends_with(" NOOP"));
-}
-
-/// The std client holds the settings of network profile 0 only: session
-/// options naming another fail the connect before any socket opens.
-#[test]
-fn a_profile_other_than_the_default_fails_the_connect_unopened() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        session: ImapSessionOpenOptions {
-            profile: NetProfile(3),
-            ..Default::default()
-        },
-        read_timeout: Some(Duration::from_millis(200)),
-        ..Default::default()
-    };
-    let err = ImapClientStd::connect(&url, opts).unwrap_err();
-
-    assert!(
-        matches!(err, ImapClientError::ProfileUnsupported(NetProfile(3))),
-        "{err:?}"
-    );
-    assert_eq!(
-        err.to_string(),
-        "IMAP network profile 3 unsupported: the std client connects with profile 0 only"
-    );
-    assert!(!err.is_connection_lost());
-
-    let accepted = listener.accept().map(drop);
-    assert!(
-        matches!(&accepted, Err(err) if err.kind() == io::ErrorKind::WouldBlock),
-        "{accepted:?}"
-    );
-}
-
-/// The vocabulary embeds io-free's whole network group, so the host
-/// answers a close as it answers the commands, and the stream is gone
-/// for the next one.
-#[test]
-fn a_connected_client_closes_its_stream_through_run() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
-        let mut rest = Vec::new();
-        stream.read_to_end(&mut rest).unwrap();
-        rest
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        ..Default::default()
-    };
-    let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
-    let handle = client.handle();
-
-    client
-        .run(async move {
-            let close = IO.close(handle).await;
-            close.map_err(ImapSessionOpenError::from)
-        })
-        .unwrap();
-    assert!(server.join().unwrap().is_empty());
-
-    let err = client.noop().unwrap_err();
-    assert!(err.is_connection_lost(), "{err:?}");
-}
-
-/// `authenticate` runs the SASL exchange of the credentials, LOGIN
-/// credentials included, where `login` sends the LOGIN command, its
-/// password a secret.
-#[test]
-fn authenticate_runs_sasl_and_login_the_command() {
-    let steps = [
-        Step::Write(b"A1 AUTHENTICATE LOGIN\r\n"),
-        Step::Read(b"+ VXNlcm5hbWU6\r\n"),
-        Step::Write(b"YWxpY2U=\r\n"),
-        Step::Read(b"+ UGFzc3dvcmQ6\r\n"),
-        Step::Write(b"c2VjcmV0\r\n"),
-        Step::Read(b"A1 OK done\r\n"),
-        Step::Write(b"A2 LOGIN alice secret\r\n"),
-        Step::Read(b"A2 OK done\r\n"),
-    ];
-    let mut client = Scripted::new(&steps);
-    let sasl = Sasl::Login(SaslLoginCreds {
-        username: String::from("alice"),
-        password: SecretString::from("secret"),
-    });
-
-    client.authenticate(sasl, Default::default()).unwrap();
-
-    let password = SecretString::from("secret");
-    client
-        .login("alice", &password, Default::default())
-        .unwrap();
-    client.finish();
-}
-
-/// Answers a watch of an empty mailbox holding IDLE.
-fn idle_answer(command: &str) -> &'static str {
-    if command.contains("EXAMINE") {
-        "* OK [UIDVALIDITY 1] uid validity\r\n{tag} OK [READ-ONLY] done\r\n"
-    } else if command.contains("IDLE") {
-        "+ idling\r\n"
-    } else {
-        "{tag} OK done\r\n"
-    }
-}
-
-/// An IDLE held for as long as a duration can say is held, not a
-/// deadline overflowing the clock: the worker keeps the state it
-/// knew, for a later watch.
-#[test]
-fn a_watch_with_an_endless_idle_timeout_keeps_its_state() {
-    let opts = ImapMailboxWatchStreamOptions {
-        shutdown_poll: Duration::from_millis(10),
-        idle_timeout: Some(Duration::MAX),
-        ..Default::default()
-    };
-    let stream = watch_stream_with(idle_answer, opts);
-
-    assert_eq!(Ok(()), stream.wait_opened(Duration::from_secs(5)));
-    thread::sleep(Duration::from_millis(100));
-
-    let state = stream.into_state().expect("worker wound down");
-    assert!(state.is_some());
-}
-
-/// A polling watch told to look at its shutdown flag continuously
-/// still sleeps its interval and re-reads, rather than spinning in
-/// place.
-#[test]
-fn a_polling_watch_with_a_zero_shutdown_poll_re_reads() {
-    let opts = ImapMailboxWatchStreamOptions {
-        shutdown_poll: Duration::ZERO,
-        poll: Some(Duration::from_millis(20)),
-        ..Default::default()
-    };
-    let stream = watch_stream_with(
-        |command| {
-            if command.contains("EXAMINE") {
-                EXAMINED.fetch_add(1, Ordering::SeqCst);
-            }
-
-            idle_answer(command)
-        },
-        opts,
-    );
-
-    let start = Instant::now();
-
-    while EXAMINED.load(Ordering::SeqCst) < 2 && start.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    assert!(
-        EXAMINED.load(Ordering::SeqCst) >= 2,
-        "the watch never re-read"
-    );
-    stream.close().expect("worker wound down");
-}
-
-/// A server going silent mid-command fails the command once the read
-/// deadline passed, the connection lost, rather than blocking for
-/// ever.
-#[test]
-fn a_silent_server_fails_the_command_at_its_read_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
-        thread::sleep(Duration::from_secs(2));
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        read_timeout: Some(Duration::from_millis(200)),
-        ..Default::default()
-    };
-    let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
-
-    let start = Instant::now();
-    let err = client.noop().unwrap_err();
-
-    assert!(start.elapsed() < Duration::from_secs(1), "{err:?}");
-    assert!(err.is_connection_lost(), "{err:?}");
-    server.join().unwrap();
-}
-
-/// A command failing at its read deadline leaves its response on the
-/// stream: the commands after it are refused unwritten, never
-/// answered by the late untagged data of the one that timed out.
-#[test]
-fn a_late_response_answers_no_later_command() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut first = String::new();
-        reader.read_line(&mut first).unwrap();
-        let tag = first.split(' ').next().unwrap().to_string();
-        thread::sleep(Duration::from_millis(400));
-        let late = format!("* LIST () \"/\" Ghost\r\n{tag} OK done\r\n");
-        stream.write_all(late.as_bytes()).unwrap();
-
-        let mut second = String::new();
-        let _ = reader.read_line(&mut second);
-
-        if let Some(tag) = second.split(' ').next().filter(|tag| !tag.is_empty()) {
-            let answer = format!("* LIST () \"/\" INBOX\r\n{tag} OK done\r\n");
-            let _ = stream.write_all(answer.as_bytes());
-        }
-
-        second
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        read_timeout: Some(Duration::from_millis(200)),
-        ..Default::default()
-    };
-    let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
-    let pattern = || ListMailbox::try_from("*").unwrap();
-
-    let err = client.list(Mailbox::Inbox, pattern()).unwrap_err();
-    assert!(err.is_connection_lost(), "{err:?}");
-
-    thread::sleep(Duration::from_millis(400));
-    let again = client.list(Mailbox::Inbox, pattern());
-    drop(client);
-    let written = server.join().unwrap();
-
-    assert!(
-        matches!(again, Err(ImapClientError::ConnectionLost)),
-        "{again:?}"
-    );
-    assert!(written.is_empty(), "written after the loss: {written}");
-}
-
-/// A server accepting the connection and never answering the
-/// ClientHello fails an implicit TLS connect once the read deadline
-/// passed, the handshake bounded as the reads are.
-#[test]
-fn a_silent_tls_peer_fails_the_connect_at_the_read_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let _server = thread::spawn(move || {
-        let (_stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_secs(5));
-    });
-
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    thread::spawn(move || {
-        let url = Url::parse(&format!("imaps://127.0.0.1:{port}")).unwrap();
-        let opts = ImapClientConnectOptions {
-            proxy: Proxy::None,
-            read_timeout: Some(Duration::from_millis(200)),
-            ..Default::default()
-        };
-        let _ = tx.send(ImapClientStd::connect(&url, opts).map(|_| ()));
-    });
-
-    let res = rx.recv_timeout(Duration::from_secs(2));
-    let res = res.expect("connect still blocked 2 s after a 200 ms deadline");
-    let err = res.unwrap_err();
-
-    assert!(
-        matches!(
-            err,
-            ImapClientError::SessionOpen(ImapSessionOpenError::Net(NetError::TimedOut))
-        ),
-        "{err:?}"
-    );
-}
-
-/// A server that stops reading fails a large APPEND once the read
-/// deadline passed, the write bounded as the reads are, and loses the
-/// connection.
-#[test]
-fn a_peer_not_reading_fails_a_write_at_the_read_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let _server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(&mut stream).read_line(&mut line).unwrap();
-        stream.write_all(b"+ go\r\n").unwrap();
-        thread::sleep(Duration::from_secs(5));
-    });
-
-    let url = Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap();
-    let opts = ImapClientConnectOptions {
-        proxy: Proxy::None,
-        read_timeout: Some(Duration::from_millis(200)),
-        ..Default::default()
-    };
-    let (mut client, _) = ImapClientStd::connect(&url, opts).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    thread::spawn(move || {
-        let mailbox = Mailbox::try_from("INBOX").unwrap();
-        let message = alloc::vec![b'x'; 64 << 20];
-        let opts = ImapMessageAppendOptions::default();
-        let _ = tx.send(client.append(mailbox, &message, opts).map(|_| ()));
-    });
-
-    let res = rx.recv_timeout(Duration::from_secs(2));
-    let res = res.expect("APPEND still writing 2 s after a 200 ms deadline");
-    let err = res.unwrap_err();
-
-    assert!(err.is_connection_lost(), "{err:?}");
-    assert!(
-        matches!(
-            err,
-            ImapClientError::Command(ImapCommandError {
-                command: "APPEND",
-                failure: ImapCommandFailure::Send(ImapSendError::Net(NetError::TimedOut)),
-            })
-        ),
-        "{err:?}"
-    );
 }
 
 /// An error leaving the stream inside a response, or a literal half
@@ -884,7 +778,6 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
     };
     let octets = || Secret::new(Box::from(&b"* ?"[..]));
     let text = || String::from("going down");
-    let broken = || io::Error::from(io::ErrorKind::BrokenPipe);
     let cram = SaslMechanism::CramMd5;
     let uid = NonZeroU32::MIN;
 
@@ -1014,11 +907,6 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
             Client::SessionOpen(Session::UnsupportedMechanism(cram)),
             KEPT,
         ),
-        (Client::SessionOpen(Session::UrlMissingHost(text())), KEPT),
-        (
-            Client::SessionOpen(Session::UrlUnsupportedScheme(text(), text())),
-            KEPT,
-        ),
         (Client::SessionOpen(Session::Net(NetError::Eof)), LOST),
         (
             Client::SessionOpen(Session::StartTls(StartTls::No(text()))),
@@ -1087,20 +975,30 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
             Client::MailboxWatch(Watch::Idle(Idle::MessageTooLong(octets()))),
             KEPT,
         ),
-        (Client::Io(broken()), LOST),
         (Client::QresyncNotSupported, KEPT),
         (Client::InvalidModSeq, KEPT),
         (Client::MessageTooLong(1), KEPT),
+        (Client::ConnectionLost, LOST),
+    ];
+
+    let (errs, answers): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    assert_answers(errs, answers, |err| err);
+}
+
+/// The URL errors of a session open, met before any connection.
+#[cfg(feature = "url")]
+#[test]
+fn a_url_error_answers_status_and_connection_lost() {
+    use ImapClientError as Client;
+    use ImapSessionOpenError as Session;
+
+    let text = || String::from("imap.example.org");
+    let rows = [
+        (Client::SessionOpen(Session::UrlMissingHost(text())), KEPT),
         (
-            Client::AlpnConflict {
-                tls: vec![text()],
-                session: Vec::new(),
-            },
+            Client::SessionOpen(Session::UrlUnsupportedScheme(text(), text())),
             KEPT,
         ),
-        (Client::ProfileUnsupported(NetProfile(1)), KEPT),
-        (Client::Transport(Box::new(broken())), LOST),
-        (Client::ConnectionLost, LOST),
     ];
 
     let (errs, answers): (Vec<_>, Vec<_>) = rows.into_iter().unzip();

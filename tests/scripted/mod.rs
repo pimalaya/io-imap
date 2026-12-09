@@ -5,28 +5,36 @@
 //! [`Host`] answers each read with the next canned chunk, then with the end
 //! of the stream, and records every write. [`stream`] adds the body requests.
 //!
+//! The test catalogues, [`blocking`] and [`futures`], run the commands of
+//! the extension traits over the scripted modules ([`net`], [`body`],
+//! [`watch`], [`time`]) and io-imap's [`tag`](io_imap::tag) module.
+//!
 //! A canned read larger than the free space of the buffer is handed over in
 //! as many reads as it takes. Each test binary uses only some of it.
 
 #![allow(dead_code)]
 
+pub mod body;
+pub mod net;
 pub mod stream;
+pub mod time;
+pub mod watch;
 
 use core::{future::Future, pin::pin};
 
 use std::{collections::VecDeque, io};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
     net::{
-        Handle, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetProfile,
-        NetRead, NetTlsUpgrade, NetWrite, NetYield,
+        Handle, NetClose, NetError, NetOutput, NetRead, NetWrite, NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
+        tls::NetTlsUpgrade,
     },
     pump::{Pump, PumpState},
 };
-#[cfg(feature = "std")]
-use io_imap::client::{ImapClient, error::ImapClientError};
 use io_imap::{
+    client::ImapSession,
     coroutine::{Imap, ImapOutput, ImapYield},
     send::IMAP_MAX_MESSAGE_LEN,
     types::core::Tag,
@@ -34,6 +42,28 @@ use io_imap::{
 
 /// The handle every scripted connection gets.
 pub const HANDLE: Handle = Handle(0);
+
+/// A blocking catalogue of the scripted modules.
+pub mod blocking {
+    io_free::app! {
+        net: crate::scripted::net;
+        tag: io_imap::tag;
+        body: crate::scripted::body;
+        watch: crate::scripted::watch;
+        time: crate::scripted::time;
+    }
+}
+
+/// An asynchronous catalogue of the scripted modules.
+pub mod futures {
+    io_free::app_async! {
+        net: crate::scripted::net;
+        tag: io_imap::tag;
+        body: crate::scripted::body;
+        watch: crate::scripted::watch;
+        time: crate::scripted::time;
+    }
+}
 
 /// One request the coroutine must ask, and how the host answers it.
 #[derive(Clone, Debug)]
@@ -133,11 +163,12 @@ impl<'a> Scripted<'a> {
                 (NetYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
                     answer.fail::<NetTlsUpgrade>(err)
                 }
-                (NetYield::Write((_, written)), Some(Step::Write(expected))) => {
-                    assert_eq!(escape(&written), escape(expected), "unexpected write");
+                (NetYield::Write(params), Some(Step::Write(expected))) => {
+                    assert_eq!(escape(&params.bytes), escape(expected), "unexpected write");
                     answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                (NetYield::Read((handle, _)), Some(Step::Read(bytes))) => {
+                (NetYield::Read(params), Some(Step::Read(bytes))) => {
+                    let handle = params.handle;
                     let spare = answer.spare(handle).expect("read buffer full");
                     let n = bytes.len().min(spare.len());
                     spare[..n].copy_from_slice(&bytes[..n]);
@@ -148,7 +179,8 @@ impl<'a> Scripted<'a> {
 
                     answer.filled(handle, n);
                 }
-                (NetYield::Read((handle, _)), Some(Step::ReadForever(bytes))) => {
+                (NetYield::Read(params), Some(Step::ReadForever(bytes))) => {
+                    let handle = params.handle;
                     *forever = Some(bytes);
 
                     let spare = answer.spare(handle).expect("read buffer full");
@@ -172,7 +204,8 @@ impl<'a> Scripted<'a> {
                     assert_eq!(endpoint, expected, "unexpected endpoint");
                     answer.reply(ImapOutput::Net(NetOutput::Connect(Ok(HANDLE))));
                 }
-                (NetYield::TlsUpgrade((_, host, alpn)), Some(Step::TlsUpgrade(name, offered))) => {
+                (NetYield::TlsUpgrade(params), Some(Step::TlsUpgrade(name, offered))) => {
+                    let (host, alpn) = (params.host, params.alpn);
                     assert_eq!(host, name, "unexpected certificate host");
                     assert_eq!(alpn, offered, "unexpected ALPN protocols");
                     answer.reply(ImapOutput::Net(NetOutput::TlsUpgrade(Ok(()))));
@@ -194,17 +227,6 @@ impl<'a> Scripted<'a> {
         }
 
         self.buffer.view(HANDLE).data().to_vec()
-    }
-}
-
-#[cfg(feature = "std")]
-impl ImapClient for Scripted<'_> {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ImapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        ImapClientError: From<E>,
-    {
-        Ok(self.pump(coroutine)?)
     }
 }
 
@@ -255,11 +277,12 @@ impl Host {
                     let tag = Tag::try_from(format!("A{}", self.tags)).unwrap();
                     answer.reply(ImapOutput::Tag(tag));
                 }
-                ImapYield::Net(NetYield::Write((_, bytes))) => {
-                    self.writes.push(bytes);
+                ImapYield::Net(NetYield::Write(params)) => {
+                    self.writes.push(params.bytes);
                     answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                ImapYield::Net(NetYield::Read((handle, _))) => {
+                ImapYield::Net(NetYield::Read(params)) => {
+                    let handle = params.handle;
                     self.read_count += 1;
                     let spare = answer.spare(handle).expect("read buffer full");
                     let n = match self.reads.pop_front() {
@@ -282,6 +305,7 @@ impl Host {
                     answer.fail::<NetTlsUpgrade>(no_transport())
                 }
                 ImapYield::Net(NetYield::Close(_)) => answer.fail::<NetClose>(no_transport()),
+                ImapYield::Net(_) => panic!("unexpected stream request"),
             }
         }
     }
@@ -300,41 +324,20 @@ pub struct Replay<T> {
     pub host: Host,
 }
 
-/// A client reading its responses from a list, its read buffer kept from
-/// one command to the next, as the std client's is.
-#[cfg(feature = "std")]
-#[derive(Debug)]
-pub struct Replies {
-    /// The canned stream.
-    pub host: Host,
-    buffer: ReadBuffer,
+/// A blocking catalogue answering each read with the next of `reads`, its
+/// buffers sized as [`new_buffer`], and a session on [`HANDLE`].
+pub fn replies<'a>(
+    reads: impl IntoIterator<Item = &'a [u8]>,
+) -> (blocking::App<'static>, ImapSession) {
+    let mut app = blocking::App::new(&());
+    app.buffers = new_buffers();
+    app.modules.net.script(reads);
+    (app, ImapSession::new(HANDLE))
 }
 
-#[cfg(feature = "std")]
-impl Replies {
-    /// A client answering each read with the next of `reads`.
-    pub fn new<'a>(reads: impl IntoIterator<Item = &'a [u8]>) -> Self {
-        Self {
-            host: Host::new(reads),
-            buffer: new_buffer(),
-        }
-    }
-
-    /// The bytes read and left unread.
-    pub fn unread(&mut self) -> Vec<u8> {
-        self.buffer.view(HANDLE).data().to_vec()
-    }
-}
-
-#[cfg(feature = "std")]
-impl ImapClient for Replies {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ImapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        ImapClientError: From<E>,
-    {
-        Ok(self.host.pump(&mut self.buffer, coroutine)?)
-    }
+/// The bytes the catalogue read on [`HANDLE`] and left unread.
+pub fn unread(buffers: &mut ReadBuffers) -> Vec<u8> {
+    buffers.view(HANDLE).data().to_vec()
 }
 
 /// Runs `coroutine` against `steps`, then checks every step was asked.
@@ -375,18 +378,24 @@ pub fn replay<'a, F: Future>(
     }
 }
 
-/// A read buffer sized as the std client's.
+/// A read buffer growing past the largest response a command reads.
 pub fn new_buffer() -> ReadBuffer {
     ReadBuffer::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN)
 }
 
+/// The read buffers of [`new_buffer`], one per stream.
+pub fn new_buffers() -> ReadBuffers {
+    ReadBuffers::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN)
+}
+
 fn describe(ask: NetYield) -> String {
     match ask {
-        NetYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
+        NetYield::Write(params) => format!("Write({:?})", escape(&params.bytes)),
         NetYield::Read(_) => String::from("Read"),
         NetYield::Connect(connect) => format!("Connect({connect:?})"),
-        NetYield::TlsUpgrade((_, host, alpn)) => format!("TlsUpgrade({host:?}, {alpn:?})"),
+        NetYield::TlsUpgrade(params) => format!("TlsUpgrade({:?}, {:?})", params.host, params.alpn),
         NetYield::Close(handle) => format!("Close({handle:?})"),
+        _ => String::from("another stream request"),
     }
 }
 

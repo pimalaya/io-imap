@@ -5,21 +5,18 @@
 //!
 //! [`imap_mailbox_watch`] asks requests beyond the
 //! [`Imap`](io_imap::coroutine::Imap) vocabulary (the clock, its events,
-//! its opening), so it is one of the coroutines the client traits
-//! deliberately leave out: how events reach the application and how the
-//! watch winds down are the consumer's decisions, not the crate's. This
-//! file makes one set of them, declaring its own vocabulary so that one
-//! host loop answers the whole program: the session opening, the watch,
-//! and the DONE ending its IDLE, chained in one `async` block.
+//! its opening): how events reach the application and how the watch winds
+//! down are the consumer's decisions, not the crate's. This file makes
+//! one set of them, pumping by hand over a vocabulary of its own so that
+//! one host loop answers the whole program: the session opening, the
+//! watch, and the DONE ending its IDLE, chained in one `async` block.
 //!
 //! The watch owns no stop flag: the host ends it by interrupting the
-//! pending read. Contrast with `ImapClientStd::mailbox_watch`. A blocking
-//! read cannot be cancelled, so the std client runs the pump on a thread
-//! whose reads wake up every `shutdown_poll` to look at the shutdown
-//! flag: shutdown is noticed up to that late, and the events come back
-//! over a bounded channel. Here `AsyncReadExt::read` is cancel-safe, so
-//! the read and the shutdown signal simply race in a select!. No thread,
-//! no polling, and the signal is observed the moment it is sent. The
+//! pending read. A blocking read cannot be cancelled, so a blocking host
+//! wakes up now and then to look at a flag. Here `AsyncReadExt::read` is
+//! cancel-safe, so the read and the shutdown signal simply race in a
+//! select!. No thread, no polling, and the signal is observed the moment
+//! it is sent. The
 //! read losing the race is answered [`NetError::Interrupted`]: a watch
 //! waiting in IDLE returns it still running, and the program sends DONE
 //! to leave the connection reusable. A signal arriving in the middle of a
@@ -40,13 +37,17 @@
 
 use std::{env, error::Error, io, pin::pin, sync::Arc, time::Duration};
 
-use io_free::{buffer::*, io::*, net::*, pump::*, time::*, vocab};
+use io_free::{
+    buffer::*,
+    io::*,
+    net::{connect::*, tls::*, *},
+    pump::*,
+    time::*,
+    vocab,
+};
 use io_imap::{
-    coroutine::ImapTagNext,
-    rfc2177::idle::imap_idle_done,
-    session::*,
-    types::{core::TagGenerator, mailbox::Mailbox},
-    watch::*,
+    coroutine::ImapTagNext, rfc2177::idle::imap_idle_done, session::*, tag::ImapTags,
+    types::mailbox::Mailbox, watch::*,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use rustls::{ClientConfig, pki_types::ServerName};
@@ -129,7 +130,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
     let mut pump = Pump::<App, _, _>::new(program, &mut buffer);
-    let mut tags = TagGenerator::new();
+    let mut tags = ImapTags::default();
     let mut stream = None;
     let mut stopping = false;
     let start = Instant::now();
@@ -158,7 +159,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             AppYield::Connect(_) => answer.fail::<NetConnect>(implicit_tls_only()),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(implicit_tls_only()),
             AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
-            AppYield::Read((handle, timeout)) => {
+            AppYield::Read(NetReadParams { handle, timeout }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;
                 let read = stream.read(answer.spare(handle)?);
 
@@ -175,7 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     Err(err) => answer.fail::<NetRead>(err),
                 }
             }
-            AppYield::Write((_, bytes)) => {
+            AppYield::Write(NetWriteParams { bytes, .. }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;
 
                 stream.write_all(&bytes).await?;

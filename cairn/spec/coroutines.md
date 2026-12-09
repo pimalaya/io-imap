@@ -9,7 +9,7 @@ capability: coroutines
 
 ### Requirement: Command tags come from the caller
 
-Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` and build the command from the tag the host replies, a typed `Tag` that can be neither missing nor invalid. The std clients SHALL answer it from a tag generator they own.
+Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` and build the command from the tag the host replies, a typed `Tag` that can be neither missing nor invalid. An application's catalogue SHALL answer it from its tag module (see "Tags come from the tag module", commands).
 
 #### Scenario: Chained command
 
@@ -19,7 +19,7 @@ Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` 
 
 ### Requirement: The bare core is no_std
 
-Building io-imap without default features enables no `std` feature in its dependency tree, with the `client`, `server` and `scram` features as without them. The `client` feature SHALL gate the client traits, `ImapClientError`, `IO` and `HANDLE` as well, so that a host of its own implements them without std. Only the `std` feature pulls std, with pimalaya-stream, the imap-types tag generator the std client answers tags with, the rand dependency that draws a SCRAM nonce, the std client and its own methods, and the `Io` variant of `ImapClientError`, which carries a std `io::Error` of the caller's sinks and sources.
+io-imap SHALL be no_std whatever its features, and SHALL enable no `std` feature in its dependency tree, with or without the `client`, `server`, `scram`, `pim` and `url` features. The `client` feature SHALL gate the coroutines and the commands (the extension traits, `ImapSession`, `ImapClientError`, the tag and body modules); no feature pulls std, a host, a TLS provider or a source of randomness.
 
 #### Scenario: Bare build
 
@@ -278,7 +278,7 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 
 ### Requirement: A SCRAM exchange needs a client nonce
 
-`imap_auth_scram_sha256` SHALL fail with `EmptyNonce` on credentials carrying an empty client nonce, as SHALL a session opened with them. A nonce shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism. Both fail before anything is written. Only `ImapClientStd::connect` draws a nonce for credentials left without one.
+`imap_auth_scram_sha256` SHALL fail with `EmptyNonce` on credentials carrying an empty client nonce, as SHALL `session::imap_session_open` and the `imap_session_open` command, before connecting. A nonce shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism. Both fail before anything is written. No command draws a nonce: the caller draws it from the host's random bytes, as the `pim` backend does.
 
 #### Scenario: Empty nonce
 
@@ -290,9 +290,14 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 - **WHEN** the coroutine runs with credentials whose nonce holds 17 bytes
 - **THEN** it fails with `InvalidNonce`, and nothing is written
 
+#### Scenario: Empty nonce at the open
+
+- **WHEN** a session is opened with SCRAM credentials whose nonce is empty
+- **THEN** it fails with `AuthScramSha256(EmptyNonce)`, and no connection is asked
+
 ### Requirement: A SCRAM iteration count is bounded
 
-The SCRAM-SHA-256 coroutine SHALL refuse a server-first-message whose iteration count lies outside the bounds of its `scram` options, 4096 to five million by default, before deriving a key: it cancels the exchange and fails with the `IterationCountTooLow` or `IterationCountTooHigh` error of the mechanism. `ImapSessionOpenOptions` SHALL carry the same options to the coroutine, which is how `ImapClientStd::connect` takes them.
+The SCRAM-SHA-256 coroutine SHALL refuse a server-first-message whose iteration count lies outside the bounds of its `scram` options, 4096 to five million by default, before deriving a key: it cancels the exchange and fails with the `IterationCountTooLow` or `IterationCountTooHigh` error of the mechanism. `ImapSessionOpenOptions` SHALL carry the same options to the coroutine, which is how the `imap_session_open` command takes them.
 
 #### Scenario: Count above the ceiling
 
@@ -359,17 +364,17 @@ Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOve
 
 ### Requirement: One vocabulary over io-free's network group
 
-`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request, so that pimalaya-stream's `NetHost::answer` answers the network requests whole, and `ImapClientStd` SHALL answer them with it, but the reads of the mailbox watch, which it answers itself to look at its shutdown flag. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`. The `run` docs of `ImapClient` and `ImapClientAsync` SHALL say that the commands read with no deadline of their own, a host setting its own.
+`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request, for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
 
-#### Scenario: A close asked through run
+#### Scenario: A coroutine on a catalogue
 
-- **GIVEN** an `ImapClientStd` connected to a server
-- **WHEN** a coroutine closing its stream runs through `run`
-- **THEN** the server reads the end of the stream, and the next command fails with an error telling a lost connection
+- **GIVEN** an application's catalogue holding a net module and the tag module
+- **WHEN** a command runs on it
+- **THEN** its coroutine runs over the catalogue's vocabulary, not over `Imap`
 
 ### Requirement: One AUTHENTICATE over every framed mechanism
 
-`rfc3501::authenticate::imap_authenticate` SHALL run the AUTHENTICATE coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `ImapAuthenticateOptions`, LOGIN credentials running `AUTHENTICATE LOGIN`, and SHALL fail with `ImapAuthenticateError::UnsupportedMechanism`, naming it, before anything is written, for a mechanism this crate does not frame. It SHALL be the only SASL method of the client traits, `authenticate(sasl, opts)`, beside the LOGIN command, `login(user, password, opts)`, whose password is a `SecretString`. `imap_session_open` SHALL send the LOGIN command for LOGIN credentials and run `imap_authenticate` for the others, lifting its errors to its own variants.
+`rfc3501::authenticate::imap_authenticate` SHALL run the AUTHENTICATE coroutine of the mechanism the credentials (io-sasl's `Sasl`) name, with `ImapAuthenticateOptions`, LOGIN credentials running `AUTHENTICATE LOGIN`, and SHALL fail with `ImapAuthenticateError::UnsupportedMechanism`, naming it, before anything is written, for a mechanism this crate does not frame. It SHALL be the only SASL command of `ImapRun`, `imap_authenticate(session, sasl, opts)`, beside the LOGIN command, `imap_login(session, user, password, opts)`, whose password is a `SecretString`. `imap_session_open` SHALL send the LOGIN command for LOGIN credentials and run `imap_authenticate` for the others, lifting its errors to its own variants.
 
 #### Scenario: LOGIN credentials
 

@@ -21,7 +21,7 @@ use alloc::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{NetError, NetRead, NetWrite},
+    net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
     time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab,
@@ -151,11 +151,11 @@ fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Outp
                 };
 
                 match (request, step.clone()) {
-                    (WatchTestYield::Write((_, bytes)), Write(expected)) => {
+                    (WatchTestYield::Write(NetWriteParams { bytes, .. }), Write(expected)) => {
                         assert_eq!(escape(&bytes), expected, "unexpected write");
                         answer.reply(WatchTestOutput::Write(Ok(())));
                     }
-                    (WatchTestYield::Read((handle, _)), Read(bytes)) => {
+                    (WatchTestYield::Read(NetReadParams { handle, .. }), Read(bytes)) => {
                         let spare = answer.spare(handle).expect("read buffer full");
                         spare[..bytes.len()].copy_from_slice(bytes.as_bytes());
                         answer.filled(handle, bytes.len());
@@ -187,7 +187,7 @@ fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Outp
 
 fn describe(request: &WatchTestYield) -> String {
     match request {
-        WatchTestYield::Write((_, bytes)) => escape(bytes),
+        WatchTestYield::Write(NetWriteParams { bytes, .. }) => escape(bytes),
         WatchTestYield::Read(_) => String::from("Read"),
         WatchTestYield::Tag(()) => String::from("Tag"),
         WatchTestYield::Now(()) => String::from("Now"),

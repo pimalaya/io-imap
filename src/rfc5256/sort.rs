@@ -36,15 +36,16 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5256::sort::{ImapMessageSortOptions, imap_message_sort},
+//!     tag::ImapTags,
 //!     types::{
-//!         core::{TagGenerator, Vec1},
+//!         core::Vec1,
 //!         extensions::sort::{SortCriterion, SortKey},
 //!         search::SearchKey,
 //!     },
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let sort_criteria = Vec1::from(SortCriterion {
 //!     reverse: true,
@@ -73,14 +74,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!("SORT only asks tags, reads and writes"),
 //!         },

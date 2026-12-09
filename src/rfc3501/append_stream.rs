@@ -25,7 +25,9 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetError, NetRead, NetWrite},
+//!     net::{
+//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//!     },
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
@@ -37,7 +39,7 @@
 //!             ImapMessageBodyWrite, imap_message_append_stream,
 //!         },
 //!     },
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
@@ -51,7 +53,7 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = TagGenerator::new();
+//!     let mut tags = ImapTags::default();
 //!
 //!     let message: &[u8] = b"From: a@b\r\nSubject: hi\r\n\r\nhello";
 //!     let mut source = message;
@@ -78,11 +80,11 @@
 //!                 AppYield::Tag(()) => {
 //!                     answer.reply(AppOutput::Tag(tags.generate()))
 //!                 }
-//!                 AppYield::Write((_, bytes)) => {
+//!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                     stream.write_all(&bytes).unwrap();
 //!                     answer.reply(AppOutput::Write(Ok(())));
 //!                 }
-//!                 AppYield::Read((handle, _)) => {
+//!                 AppYield::Read(NetReadParams { handle, .. }) => {
 //!                     let n = stream
 //!                         .read(answer.spare(handle).unwrap())
 //!                         .unwrap();

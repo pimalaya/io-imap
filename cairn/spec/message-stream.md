@@ -20,12 +20,3 @@ The single FETCH body stream SHALL fail with `LiteralTooLong` when the body anno
 
 - **WHEN** the batched stream reads two bodies for UID 10
 - **THEN** it fails with `UidRepeated` at the second
-
-### Requirement: A streamed APPEND announces the length it streams
-
-The blocking client's streamed APPEND SHALL fail with `MessageTooLong`, before writing anything, when the given length does not fit the 32 bits of a literal announcement.
-
-#### Scenario: Source over 4 GiB
-
-- **WHEN** `append_stream` is given a length of 4294967396 octets
-- **THEN** it fails with `MessageTooLong` and nothing is written to the stream

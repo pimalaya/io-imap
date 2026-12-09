@@ -3,7 +3,7 @@
 //! End-to-end test against a local Stalwart IMAP server; ignored by
 //! default, spawned via tests/stalwart.sh.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 

@@ -7,7 +7,7 @@ rust-version = "1.92"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 categories = ["email", "no-std"]
-keywords = ["email", "imap", "client", "std", "io-free"]
+keywords = ["email", "imap", "client", "coroutine", "io-free"]
 homepage = "https://pimalaya.org"
 documentation = "https://docs.rs/io-imap/latest/io_imap"
 repository = "https://github.com/pimalaya/io-imap"
@@ -17,58 +17,51 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "scram", "std"]
+default = ["client", "scram", "url"]
 client = ["dep:base64-codec", "dep:chrono", "dep:io-free", "dep:mime-rs", "io-sasl/client"]
 server = ["io-sasl/server"]
-connect = ["client", "url", "dep:pimalaya-stream", "pimalaya-stream/std", "dep:rand"]
-std = ["connect", "imap-codec/tag_generator", "pimalaya-stream/net"]
 scram = ["client", "io-sasl/scram"]
 pim = ["client", "dep:io-pim"]
 url = ["dep:url"]
 
 [[example]]
+name = "std_app"
+path = "examples/std_app.rs"
+required-features = ["client", "url"]
+
+[[example]]
 name = "std_coroutine"
 path = "examples/std_coroutine.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [[example]]
 name = "tokio_coroutine"
 path = "examples/tokio_coroutine.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [[example]]
 name = "tokio_session"
 path = "examples/tokio_session.rs"
-required-features = ["std", "url"]
+required-features = ["client", "url"]
 
 [[example]]
 name = "tokio_watch"
 path = "examples/tokio_watch.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [[example]]
 name = "tokio_fetch_stream"
 path = "examples/tokio_fetch_stream.rs"
-required-features = ["std"]
-
-[[example]]
-name = "std_client_light"
-path = "examples/std_client_light.rs"
-required-features = ["std"]
-
-[[example]]
-name = "std_client_full"
-path = "examples/std_client_full.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [dev-dependencies]
 env_logger = "0.11"
 hmac = "0.13"
-io-oauth = { version = "0.7", default-features = false, features = ["jwt-bearer", "rustls-ring"] }
+io-free-hosts = { version = "0.1", default-features = false, features = ["env", "rustls-ring", "std", "time"] }
+io-oauth = { version = "0.8", default-features = false, features = ["client", "jwt-bearer", "std"] }
 io-pim = { version = "0.1", features = ["std"] }
 io-sasl = { version = "0.3", default-features = false }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
-pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -87,13 +80,12 @@ io-pim = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false }
 log = { version = "0.4", default-features = false }
 mime-rs = { version = "0.2", default-features = false, features = ["base64", "encoding"], optional = true }
-pimalaya-stream = { version = "0.4", default-features = false, optional = true }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 secrecy = { version = "0.10", default-features = false }
 url = { version = "2.2", default-features = false, optional = true }
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-free-hosts = { git = "https://github.com/pimalaya/io-free-hosts", branch = "master" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
 io-pim.git = "https://github.com/pimalaya/io-pim"
-io-proxy = { git = "https://github.com/pimalaya/io-proxy", branch = "coroutine-v2" }
-pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

@@ -2,11 +2,11 @@
 
 IMAP client and server library for Rust
 
-This library is composed of 2 feature-gated client layers and an I/O-free server session:
+This library is composed of 2 layers, all no_std, and an I/O-free server session:
 
-- Low-level **I/O-free** coroutines (`client`): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole IMAP logic, run by any host, blocking or async
-- High-level **std client** (`std`): a blocking client opening TCP, TLS and unix connections and authenticating for you, on pimalaya-stream; the TLS provider (`rustls-ring`, `rustls-aws` or `native-tls`) is the one your application enables on pimalaya-stream
-- **I/O-free server session** (`server`): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
+- Low-level **I/O-free** coroutines (`client` feature, enabled by default): `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole IMAP logic, asking their host to read, write, connect and tag
+- High-level **commands** (`client` feature): `ImapRun` and `ImapRunAsync`, io-free's runners extended with the IMAP commands, called on the application's `app!` catalogue, with `ImapBodyRun` for the streamed bodies and `ImapWatchRun` for the mailbox watch; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- **I/O-free server session** (`server` feature): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
 
 ## Table of contents
 
@@ -28,7 +28,7 @@ This library is composed of 2 feature-gated client layers and an I/O-free server
 - **Incremental resync**: pull only what changed since the last sync with CONDSTORE and QRESYNC.
 - **Streaming transfers**: message bodies flow between socket and storage, never held in memory whole.
 - **SASL authentication**: PLAIN, LOGIN, XOAUTH2, OAUTHBEARER, SCRAM-SHA-256 and ANONYMOUS.
-- **Std client**: blocking client on pimalaya-stream, TLS through the provider your application enables on it (Rustls with ring or aws-lc, or Native TLS).
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, whatever its net module.
 
 > [!TIP]
 > I/O IMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate backend support. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-imap/latest/features).
@@ -64,6 +64,28 @@ This library is composed of 2 feature-gated client layers and an I/O-free server
 [7677]: https://www.rfc-editor.org/rfc/rfc7677
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, io-imap's `tag` module beside its net module, then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
+
+```rust,ignore
+use io_imap::{client::ImapRun, session::ImapSessionTransport};
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    tag: io_imap::tag;
+}
+
+let mut app = App::new(&config);
+let transport = ImapSessionTransport::from_url(&url)?;
+let (mut session, capabilities) = app.imap_session_open(&transport, Some(sasl), opts)?;
+
+let listing = app.imap_mailbox_list(&mut session, reference, pattern)?;
+app.imap_mailbox_select(&mut session, Mailbox::Inbox, Default::default())?;
+app.imap_logout(&mut session)?;
+```
+
+A catalogue naming a `body` module (`io_imap::body::ImapMessageBodies` over a sink of yours) runs the streamed FETCHes and APPEND of `ImapBodyRun`; one naming a time module and a watch module of yours runs the mailbox watch of `ImapWatchRun`. An async catalogue (`app_async!`) runs the same commands through `ImapRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-imap/latest/io_imap).
 

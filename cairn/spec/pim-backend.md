@@ -29,7 +29,7 @@ With the `pim` feature, `ImapPimBackend` SHALL state `mail.message.add` only, ap
 
 ### Requirement: The SCRAM nonce is asked of the host
 
-`ImapPimVocab` SHALL ask io-free's `RandomIo` whatever the cargo features. With the `scram` feature, `ImapPimSasl::ScramSha256` SHALL exist without the `std` feature, and a backend configured with it SHALL ask its host 18 random bytes (`RandomBytes`) each time it opens a session, before it resolves the password and before it connects, its client nonce being those bytes in base64: 24 characters, each printable and none a comma (RFC 5802 section 5.1). A `RandomError` SHALL fail the addition as `PimError::Failed`, the error its source, with no connection opened and no secret resolved nor forgotten. A backend configured with another mechanism, or with none, SHALL ask no random bytes.
+`ImapPimVocab` SHALL ask io-free's `RandomIo` whatever the cargo features. With the `scram` feature, `ImapPimSasl::ScramSha256` SHALL exist, and a backend configured with it SHALL ask its host 18 random bytes (`RandomBytes`) each time it opens a session, before it resolves the password and before it connects, its client nonce being those bytes in base64: 24 characters, each printable and none a comma (RFC 5802 section 5.1). A `RandomError` SHALL fail the addition as `PimError::Failed`, the error its source, with no connection opened and no secret resolved nor forgotten. A backend configured with another mechanism, or with none, SHALL ask no random bytes.
 
 #### Scenario: The nonce the host drew
 

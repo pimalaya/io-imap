@@ -3,7 +3,7 @@
 //! Live end-to-end test against a real Fastmail account; ignored by
 //! default, needs credentials in the environment.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 

@@ -24,7 +24,7 @@
 //! (`microsoft@pimalaya.onmicrosoft.com` by default, the Pimalaya test
 //! mailbox).
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "client", feature = "url"))]
 
 mod common;
 
@@ -35,18 +35,21 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use io_free::run::Run;
 use io_imap::{
-    client::{IO, ImapClient, connect::ImapClientConnectOptions, std::ImapClientStd},
+    client::ImapRun,
     rfc4315::appenduid::imap_append_uid,
     types::{core::Literal, extensions::binary::LiteralOrLiteral8, mailbox::Mailbox},
 };
-use io_oauth::{client::Oauth20ClientStd, rfc6749::client_credentials::*};
+use io_oauth::{
+    client::{Oauth20Run, Oauth20Session},
+    rfc6749::client_credentials::Oauth20ClientCredentialsRequestParams,
+};
 use io_sasl::{mechanism::Sasl, xoauth2::SaslXoauth2Creds};
-use pimalaya_stream::tls::Tls;
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use crate::common::run_client;
+use crate::common::{app, open, run_client, view};
 
 /// The scope of an app-only Exchange token: every Office 365 Exchange
 /// Online application permission the app was granted.
@@ -80,13 +83,10 @@ fn oauth_xoauth2_rejected() {
         username: user(),
         token: String::from("io-imap-test-not-a-token").into(),
     };
-    let opts = ImapClientConnectOptions {
-        sasl: Some(Sasl::Xoauth2(creds)),
-        ..Default::default()
-    };
-
     let url = Url::parse("imaps://outlook.office365.com").unwrap();
-    match ImapClientStd::connect(&url, opts) {
+    let view = view();
+
+    match open(&view, &url, Some(Sasl::Xoauth2(creds))) {
         Ok(_) => panic!("Exchange accepted a forged token"),
         Err(err) => {
             let err = format!("{err:?}");
@@ -95,8 +95,8 @@ fn oauth_xoauth2_rejected() {
     }
 }
 
-/// The lightweight UIDPLUS append, a coroutine the client has no method
-/// for, run on the client's stream through [`ImapClient::run`] as a
+/// The lightweight UIDPLUS append, a coroutine with no command of its
+/// own, run on the session's stream through the catalogue's `run` as a
 /// consumer would, into a throwaway mailbox.
 #[test]
 #[ignore = "requires IMAP_MICROSOFT_ACCESS_TOKEN or app credentials, and --ignored"]
@@ -107,12 +107,10 @@ fn oauth_appenduid() {
         username: user(),
         token: token().into(),
     };
-    let opts = ImapClientConnectOptions {
-        sasl: Some(Sasl::Xoauth2(creds)),
-        ..Default::default()
-    };
     let url = Url::parse("imaps://outlook.office365.com").unwrap();
-    let (mut client, _) = ImapClientStd::connect(&url, opts).expect("connect");
+    let view = view();
+    let opened = open(&view, &url, Some(Sasl::Xoauth2(creds)));
+    let (mut app, mut session, _) = opened.expect("open");
 
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,22 +118,23 @@ fn oauth_appenduid() {
         .as_millis();
     let name = format!("io-imap-test-{millis}-appenduid");
     let mailbox = || Mailbox::try_from(name.clone()).expect("valid mailbox name");
-    client.create(mailbox()).expect("CREATE");
+    app.imap_mailbox_create(&mut session, mailbox())
+        .expect("CREATE");
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(
             b"From: io-imap@pimalaya.org\r\nSubject: io-imap appenduid\r\n\r\nhello\r\n".to_vec(),
         ));
-        let handle = client.handle();
-        let append = imap_append_uid(IO, handle, mailbox(), message, Default::default());
-        let appenduid = client.run(append).expect("APPEND (UIDPLUS)");
+        let handle = session.handle;
+        let append = |io| imap_append_uid(io, handle, mailbox(), message, Default::default());
+        let appenduid = app.run(append).expect("APPEND (UIDPLUS)");
         assert!(appenduid.is_some(), "UIDPLUS advertised, no APPENDUID");
     }));
 
-    if let Err(err) = client.delete(mailbox()) {
+    if let Err(err) = app.imap_mailbox_delete(&mut session, mailbox()) {
         eprintln!("WARNING: could not delete mailbox `{name}`, remove it by hand: {err:?}");
     }
-    client.logout().ok();
+    app.imap_logout(&mut session).ok();
 
     if let Err(payload) = outcome {
         panic::resume_unwind(payload);
@@ -177,24 +176,26 @@ fn token() -> String {
 }
 
 /// Trades the app's client secret for an app-only Exchange token (RFC
-/// 6749 section 4.4).
+/// 6749 section 4.4), on a catalogue of its own.
 fn mint_token(tenant: &str, client_id: &str, secret: String) -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a valid URL");
 
-    let mut client = Oauth20ClientStd::connect(token_uri, &Tls::default(), client_id)
-        .expect("connect to the token endpoint");
-    client.client_secret = Some(SecretString::from(secret));
+    let view = view();
+    let mut app = app(&view);
+    let mut session = Oauth20Session::new(token_uri, client_id);
+    session.client_secret = Some(SecretString::from(secret));
 
     let params = Oauth20ClientCredentialsRequestParams {
         scope: [Cow::from(EXCHANGE_SCOPE)].into_iter().collect(),
     };
 
-    match client
-        .request_client_credentials(params)
-        .expect("request the client credentials grant")
-    {
+    let response = app
+        .oauth20_client_credentials_request(&mut session, params)
+        .expect("request the client credentials grant");
+
+    match response {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),
         Err(err) => panic!("the token endpoint refused the client: {err:?}"),
     }

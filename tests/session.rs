@@ -13,7 +13,10 @@ use alloc::{string::ToString, vec};
 
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetProfile},
+    net::{
+        Handle, NetError,
+        connect::{NetEndpoint, NetProfile},
+    },
 };
 #[cfg(feature = "scram")]
 use io_imap::rfc7677::auth_scram_sha_256::*;
@@ -156,6 +159,27 @@ fn starttls_over_unix_fails_before_opening_a_socket() {
     let err = open(transport, None, opts, &[]).unwrap_err();
 
     assert!(matches!(err, ImapSessionOpenError::StartTlsOverUnix));
+}
+
+/// SCRAM credentials with no client nonce fail before the connection: no
+/// exchange ever extends an empty nonce.
+#[cfg(feature = "scram")]
+#[test]
+fn an_empty_scram_nonce_fails_before_opening_a_socket() {
+    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+    let sasl = Sasl::ScramSha256(SaslScramCreds {
+        username: "alice".to_string(),
+        password: "secret".to_string().into(),
+        nonce: Vec::new(),
+        channel_binding: SaslGs2ChannelBinding::Unsupported,
+    });
+    let err = open(tcp(), Some(sasl), Default::default(), &[]).unwrap_err();
+
+    assert!(matches!(
+        err,
+        ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::EmptyNonce)
+    ));
 }
 
 /// The STARTTLS coroutine discards the plaintext greeting line, and

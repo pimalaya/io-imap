@@ -34,7 +34,9 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetError, NetRead, NetWrite},
+//!     net::{
+//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//!     },
 //!     pump::{Pump, PumpState},
 //!     time::TimeNow,
 //!     vocab,
@@ -44,7 +46,7 @@
 //!     rfc2177::idle::{
 //!         ImapIdleEmit, ImapIdleOptions, imap_idle, imap_idle_done,
 //!     },
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
@@ -61,7 +63,7 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = TagGenerator::new();
+//!     let mut tags = ImapTags::default();
 //!     let start = Instant::now();
 //!
 //!     let io = Io::<App>::new();
@@ -84,14 +86,14 @@
 //!             AppYield::Tag(()) => {
 //!                 answer.reply(AppOutput::Tag(tags.generate()));
 //!             }
-//!             AppYield::Write((_, bytes)) => {
+//!             AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(AppOutput::Write(Ok(())));
 //!             }
 //!             AppYield::Read(_) if STOP.load(Ordering::SeqCst) => {
 //!                 answer.fail::<NetRead>(NetError::Interrupted);
 //!             }
-//!             AppYield::Read((handle, timeout)) => {
+//!             AppYield::Read(NetReadParams { handle, timeout }) => {
 //!                 stream.set_read_timeout(timeout).unwrap();
 //!
 //!                 match stream.read(answer.spare(handle).unwrap()) {

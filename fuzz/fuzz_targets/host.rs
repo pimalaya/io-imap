@@ -8,7 +8,7 @@ use std::{future::Future, pin::pin};
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetError, NetRead, NetWrite},
+    net::{Handle, NetError, NetRead, NetReadParams, NetWrite},
     pump::{Pump, PumpState},
     vocab,
 };
@@ -127,7 +127,7 @@ pub fn run<F: Future>(coroutine: F, data: &[u8], mut body: impl FnMut(Body)) -> 
         };
 
         match request {
-            FuzzYield::Read((handle, _)) => match answer.spare(handle) {
+            FuzzYield::Read(NetReadParams { handle, .. }) => match answer.spare(handle) {
                 Ok(spare) => {
                     let n = wire.read(spare);
                     answer.filled(handle, n);

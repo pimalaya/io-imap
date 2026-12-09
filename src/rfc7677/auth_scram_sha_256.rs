@@ -12,10 +12,8 @@
 //! the refusal of an exchange that ends before that verification ran.
 //!
 //! The client nonce travels with the credentials, an I/O-free coroutine
-//! having no source of randomness; [`prepare`] draws one for credentials
-//! that carry none.
-//!
-//! [`prepare`]: crate::client::connect::ImapClientConnectOptions::prepare
+//! having no source of randomness: the caller draws it from the host's
+//! random bytes, as the `pim` backend does.
 //!
 //! SCRAM: <https://www.rfc-editor.org/rfc/rfc5802>
 //! SCRAM-SHA-256: <https://www.rfc-editor.org/rfc/rfc7677>
@@ -41,14 +39,14 @@
 //!     rfc7677::auth_scram_sha_256::{
 //!         ImapAuthScramSha256Options, imap_auth_scram_sha256,
 //!     },
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //! use io_sasl::{
 //!     rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let creds = SaslScramCreds {
 //!     username: "alice".into(),
@@ -76,14 +74,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
 //!                 "the command only asks tags, reads and writes"

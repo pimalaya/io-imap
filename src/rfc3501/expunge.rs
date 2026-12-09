@@ -25,11 +25,11 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::expunge::imap_mailbox_expunge,
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let coroutine =
 //!     pin!(imap_mailbox_expunge(Io::<Imap>::new(), Handle(0)));
@@ -45,14 +45,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
 //!                 unreachable!("EXPUNGE only asks tags, reads and writes")

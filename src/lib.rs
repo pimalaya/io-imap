@@ -7,20 +7,18 @@
 //! I/O-free IMAP client coroutines and server session built on
 //! [imap-codec](https://docs.rs/imap-codec): every command exchange is an
 //! `async fn` asking its host for tags, reads and writes instead of
-//! performing I/O itself, on the [io-free](io_free) core, so the host owns
-//! the sockets and runs the coroutine (see the `std` feature for a
-//! ready-made blocking host). imap-codec is re-exported as [`codec`], with
-//! imap-types as [`types`], so consumers encode and decode with the exact
-//! same codec version.
+//! performing I/O itself, on the [io-free](io_free) core, so the
+//! application's catalogue owns the sockets and runs the coroutine.
+//! imap-codec is re-exported as [`codec`], with imap-types as [`types`],
+//! so consumers encode and decode with the exact same codec version.
 //!
-//! The crate ships the standard Pimalaya layers: the I/O-free client
-//! coroutines (no_std, `client` feature, on by default) and a std client
-//! (`std` feature, on by default) that opens TCP, negotiates TLS and
-//! authenticates through pimalaya-stream; the TLS provider is the
-//! application's to enable on pimalaya-stream. The `server` feature adds
-//! the I/O-free server side: the `server` module holds a session framing,
-//! checking and answering what a client sends, the mailbox store left to
-//! the caller. The types and the codec re-exports are always compiled.
+//! The crate is no_std whatever the features, and builds no host: the
+//! `client` feature (on by default) gates the coroutines and the commands
+//! an application runs on its io-free catalogue ([`client`]); the `server`
+//! feature adds the I/O-free server side: the `server` module holds a
+//! session framing, checking and answering what a client sends, the
+//! mailbox store left to the caller. The types and the codec re-exports
+//! are always compiled.
 //!
 //! ## Layout: one module per RFC
 //!
@@ -35,7 +33,7 @@
 //! surface as parameters and response fields of the [`rfc3501`]
 //! select, examine and fetch coroutines, and power [`watch`]. Code
 //! spanning several RFC modules lives at the crate root: [`send`],
-//! [`session`], [`watch`], [`client`] and [`coroutine`].
+//! [`session`], [`watch`], [`body`], [`tag`], [`client`] and [`coroutine`].
 //!
 //! Public functions follow the Imap-Target-Verb naming scheme in snake
 //! case (`imap_mailbox_create`, `imap_message_fetch_stream`), their
@@ -132,30 +130,22 @@
 //! knows of the mailbox in a state its caller lends it, and a new watch
 //! lent that state emits what changed during an outage.
 //!
-//! ## The clients
+//! ## The commands
 //!
-//! The command surface (`client` feature) is two traits,
-//! [`client::ImapClient`] for blocking callers and
-//! [`client::ImapClientAsync`] for async ones. Implement the single
-//! `run` method over your own transport, answering the
-//! [`coroutine::Imap`] vocabulary, and the forty-odd commands come with
-//! it. The coroutines asking more than that vocabulary (the mailbox
-//! watch, the streamed APPEND and FETCHes) are not defaulted: they are
-//! where implementations are expected to differ.
+//! The crate ships no client. An application declares its catalogue with
+//! io-free's `app!`, a net module and the [`tag`] module among its
+//! modules, and runs the commands of the extension traits of [`client`]
+//! on it, blocking or as `Send` futures: [`client::ImapRun`] opens a
+//! session and runs its commands, [`client::ImapBodyRun`] streams message
+//! bodies through the catalogue's [`body`] module, and
+//! [`client::ImapWatchRun`] watches a mailbox, its events handed to the
+//! catalogue's module of the [`watch::ImapMailboxWatch`] slot.
 //!
-//! [`client::std::ImapClientStd`] (`std` feature) is the in-tree
-//! implementation: pimalaya-stream's `NetHost` answering the network
-//! requests, a read buffer living as long as the connection and the
-//! imap-types `TagGenerator` answering every tag request. Its `connect`
-//! runs [`session::imap_session_open`] through that host, and the four
-//! opinionated methods (mailbox watch, streamed APPEND, the two streamed
-//! FETCHes) stay inherent to it because each encodes a runtime-specific
-//! choice.
-//!
-//! [`client::connect::ImapClientConnectOptions::prepare`] (`connect`
-//! feature) holds the steps of a connect no runtime changes: the checks of
-//! the options, the URL, the SCRAM nonce and the session coroutine, so a
-//! client on another runtime only builds its host and pumps.
+//! An [`client::ImapSession`] passes from command to command: the stream
+//! the session opened, and whether a command lost it, after which every
+//! command is refused unwritten. A run dropped mid-command (an async
+//! timeout) leaves the stream out of step, which the next command meets
+//! as a lost connection.
 //!
 //! ## Conventions
 //!
@@ -172,9 +162,10 @@
 //! live in the examples folder, one per layer.
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod body;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
@@ -226,6 +217,9 @@ pub mod server;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod session;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod tag;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod watch;

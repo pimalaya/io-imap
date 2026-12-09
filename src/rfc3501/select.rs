@@ -6,11 +6,11 @@
 //! # Example
 //!
 //! Every coroutine runs the same way: a pump over the [`Imap`]
-//! vocabulary, its host answering tags, reads and writes. The std client
-//! ([`ImapClientStd`]) is such a host, over pimalaya-stream.
+//! vocabulary, its host answering tags, reads and writes. An application's
+//! catalogue is such a host ([`ImapRun`]).
 //!
 //! [`Imap`]: crate::coroutine::Imap
-//! [`ImapClientStd`]: crate::client::std::ImapClientStd
+//! [`ImapRun`]: crate::client::ImapRun
 //!
 //! ```rust,no_run
 //! use std::{
@@ -28,11 +28,11 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::select::{ImapMailboxSelectOptions, imap_mailbox_select},
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMailboxSelectOptions::default();
@@ -54,14 +54,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
 //!                 unreachable!("SELECT only asks tags, reads and writes")

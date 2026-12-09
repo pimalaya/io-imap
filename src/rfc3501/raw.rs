@@ -60,14 +60,14 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
 //!                 "a raw exchange only asks reads and writes"

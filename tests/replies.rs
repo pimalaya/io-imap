@@ -1,17 +1,18 @@
 //! # Replies
 //!
-//! How a client reads responses, whatever the server's bytes are cut
-//! into, and what it leaves unread for the next command; then the command
-//! exchange every coroutine runs on, on the scripted host.
+//! How the commands read responses on a catalogue, whatever the server's
+//! bytes are cut into, and what they leave unread for the next command;
+//! then the command exchange every coroutine runs on, on the scripted
+//! host.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
 
 mod scripted;
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 use io_imap::{
-    client::ImapClient,
+    client::ImapRun,
     types::{
         core::Vec1,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
@@ -20,7 +21,7 @@ use io_imap::{
     },
 };
 
-use crate::scripted::Replies;
+use crate::scripted::{replies, unread};
 
 /// A greeting.
 const GREETING: &[u8] = b"* OK [CAPABILITY IMAP4rev1] ready\r\n";
@@ -41,8 +42,8 @@ type Seen = (
 /// Reads the greeting then FETCHes the flags and body of message 12 over
 /// `chunks`.
 fn greeting_then_fetch(chunks: Vec<&[u8]>) -> Seen {
-    let mut client = Replies::new(chunks);
-    let greeting = client.greeting().expect("greeting");
+    let (mut app, mut session) = replies(chunks);
+    let greeting = app.imap_greeting_get(&mut session).expect("greeting");
 
     let set = SequenceSet::try_from("12").unwrap();
     let body = MessageDataItemName::BodyExt {
@@ -52,14 +53,15 @@ fn greeting_then_fetch(chunks: Vec<&[u8]>) -> Seen {
     };
     let items =
         MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Flags, body]);
-    let fetched = client.fetch(set, items, Default::default()).expect("FETCH");
+    let fetched = app
+        .imap_message_fetch(&mut session, set, items, Default::default())
+        .expect("FETCH");
 
-    let unread = client.unread();
     (
         greeting.capability,
         fetched.data,
-        client.host.written(),
-        unread,
+        app.modules.net.written(),
+        unread(&mut app.buffers),
     )
 }
 
@@ -100,18 +102,21 @@ fn a_response_ends_the_same_whatever_the_reads() {
 #[test]
 fn bytes_past_a_completion_reach_the_next_command() {
     let first: &[u8] = b"A1 OK done\r\n* 3 EXISTS\r\n";
-    let mut client = Replies::new([first, b"A2 OK done\r\n".as_slice()]);
+    let (mut app, mut session) = replies([first, b"A2 OK done\r\n".as_slice()]);
 
-    let noop = client.noop().expect("first NOOP");
+    let noop = app.imap_noop(&mut session).expect("first NOOP");
     assert_eq!(None, noop.data.exists);
-    assert_eq!(b"* 3 EXISTS\r\n".as_slice(), client.unread());
+    assert_eq!(b"* 3 EXISTS\r\n".as_slice(), unread(&mut app.buffers));
 
-    let noop = client.noop().expect("second NOOP");
+    let noop = app.imap_noop(&mut session).expect("second NOOP");
     assert_eq!(Some(3), noop.data.exists);
-    assert!(client.unread().is_empty());
+    assert!(unread(&mut app.buffers).is_empty());
 
-    assert_eq!(2, client.host.read_count);
-    assert_eq!(b"A1 NOOP\r\nA2 NOOP\r\n".as_slice(), client.host.written());
+    assert_eq!(2, app.modules.net.read_count);
+    assert_eq!(
+        b"A1 NOOP\r\nA2 NOOP\r\n".as_slice(),
+        app.modules.net.written()
+    );
 }
 
 /// RAW ends on the completion of its last command: the responses read
@@ -119,24 +124,26 @@ fn bytes_past_a_completion_reach_the_next_command() {
 #[test]
 fn raw_leaves_the_bytes_past_its_completion_unread() {
     let raw: &[u8] = b"raw1 OK done\r\n* 2 EXISTS\r\n";
-    let mut client = Replies::new([raw, b"A1 OK done\r\n".as_slice()]);
+    let (mut app, mut session) = replies([raw, b"A1 OK done\r\n".as_slice()]);
 
-    let responses = client.raw(b"raw1 NOOP\r\n").expect("RAW");
+    let responses = app.imap_raw(&mut session, b"raw1 NOOP\r\n").expect("RAW");
     assert_eq!(vec![b"raw1 OK done\r\n".to_vec()], responses);
 
-    let noop = client.noop().expect("NOOP");
+    let noop = app.imap_noop(&mut session).expect("NOOP");
     assert_eq!(Some(2), noop.data.exists);
-    assert_eq!(2, client.host.read_count);
+    assert_eq!(2, app.modules.net.read_count);
 }
 
 /// A greeting followed by the end of the stream fails the next command,
 /// its read answered with nothing.
 #[test]
 fn the_end_of_the_stream_fails_the_next_command() {
-    let mut client = Replies::new([b"* OK [CAPABILITY IMAP4rev1] ready\r\n".as_slice()]);
-    client.greeting().expect("greeting");
+    let (mut app, mut session) = replies([b"* OK [CAPABILITY IMAP4rev1] ready\r\n".as_slice()]);
+    app.imap_greeting_get(&mut session).expect("greeting");
 
-    let err = client.noop().expect_err("NOOP after the end of the stream");
+    let err = app
+        .imap_noop(&mut session)
+        .expect_err("NOOP after the end of the stream");
     assert!(err.is_connection_lost(), "{err:?}");
 }
 

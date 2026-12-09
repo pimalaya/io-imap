@@ -74,9 +74,7 @@
 //!             ImapYield::Net(NetYield::Write(_)) => {
 //!                 todo!("write the bytes")
 //!             }
-//!             ImapYield::Net(NetYield::Close(_)) => {
-//!                 todo!("close the stream")
-//!             }
+//!             ImapYield::Net(_) => todo!("no other request is asked"),
 //!         },
 //!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
@@ -97,7 +95,10 @@ use imap_codec::imap_types::{
 };
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetProfile},
+    net::{
+        Handle, NetError,
+        connect::{NetEndpoint, NetProfile},
+    },
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
@@ -503,13 +504,18 @@ pub struct ImapSessionOpenData {
 ///
 /// It runs [`imap_session_connect`] then [`imap_session_start`]. A
 /// failure after the connection leaves its handle with the host: a host
-/// kept alive after the failure runs the two itself and closes it.
+/// kept alive after the failure runs the two itself and closes it. SCRAM
+/// credentials with an empty client nonce fail with `EmptyNonce` before
+/// the connection.
 pub async fn imap_session_open<V: ImapSessionIo>(
     io: Io<V>,
     transport: &ImapSessionTransport,
     sasl: Option<impl Into<Sasl>>,
     opts: ImapSessionOpenOptions,
 ) -> Result<(Handle, ImapSessionOpenData), ImapSessionOpenError> {
+    let sasl = sasl.map(Into::into);
+    sasl_check(sasl.as_ref())?;
+
     let handle = imap_session_connect(io, transport, &opts).await?;
     let data = imap_session_start(io, handle, transport, sasl, opts).await?;
 
@@ -619,6 +625,18 @@ fn starttls_host<'a>(
             Err(ImapSessionOpenError::StartTlsOverUnix)
         }
         _ => Ok(None),
+    }
+}
+
+/// Refuses SCRAM credentials carrying no client nonce, before any
+/// connection: any server nonce would extend an empty one.
+pub(crate) fn sasl_check(sasl: Option<&Sasl>) -> Result<(), ImapSessionOpenError> {
+    match sasl {
+        #[cfg(feature = "scram")]
+        Some(Sasl::ScramSha256(creds)) if creds.nonce.is_empty() => {
+            Err(ImapAuthScramSha256Error::EmptyNonce.into())
+        }
+        _ => Ok(()),
     }
 }
 

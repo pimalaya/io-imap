@@ -46,7 +46,9 @@
 //! [`TimeSleep`] between two re-reads of a polling watch), hands each
 //! change over with [`ImapMailboxWatchEmit`], and tells once with
 //! [`ImapMailboxWatchOpen`] that its mailbox is open, which tells an
-//! established watch from one its EXAMINE is about to end.
+//! established watch from one its EXAMINE is about to end. These two fill
+//! the [`ImapMailboxWatch`] slot of a catalogue, served by a module of the
+//! application.
 //!
 //! The connection is dedicated, and the watch owns no stop flag: the host
 //! ends it by interrupting the pending read or sleep. Waiting, the watch
@@ -75,7 +77,9 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetError, NetRead, NetWrite},
+//!     net::{
+//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//!     },
 //!     pump::{Pump, PumpState},
 //!     time::{TimeInterrupted, TimeNow, TimeSleep},
 //!     vocab,
@@ -83,7 +87,8 @@
 //! use io_imap::{
 //!     coroutine::ImapTagNext,
 //!     rfc2177::idle::imap_idle_done,
-//!     types::{core::TagGenerator, response::Capability},
+//!     tag::ImapTags,
+//!     types::response::Capability,
 //!     watch::{
 //!         ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch,
 //!     },
@@ -105,7 +110,7 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = TagGenerator::new();
+//!     let mut tags = ImapTags::default();
 //!     let start = Instant::now();
 //!
 //!     // The server's advertised capabilities select the path: QRESYNC
@@ -141,14 +146,14 @@
 //!             AppYield::Tag(()) => {
 //!                 answer.reply(AppOutput::Tag(tags.generate()));
 //!             }
-//!             AppYield::Write((_, bytes)) => {
+//!             AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 answer.reply(AppOutput::Write(Ok(())));
 //!             }
 //!             AppYield::Read(_) if STOP.swap(false, Ordering::SeqCst) => {
 //!                 answer.fail::<NetRead>(NetError::Interrupted);
 //!             }
-//!             AppYield::Read((handle, timeout)) => {
+//!             AppYield::Read(NetReadParams { handle, timeout }) => {
 //!                 stream.set_read_timeout(timeout).unwrap();
 //!
 //!                 match stream.read(answer.spare(handle).unwrap()) {
@@ -219,7 +224,9 @@ use io_free::{
     io::Io,
     net::Handle,
     pump::Answer,
+    slot::Route,
     time::TimeSleep,
+    vocab,
     vocab::{Request, Yields},
 };
 use log::{debug, trace};
@@ -336,6 +343,10 @@ impl Request for ImapMailboxWatchEmit {
     type Output<'a> = ();
 }
 
+impl Route for ImapMailboxWatchEmit {
+    type Slot = ImapMailboxWatch;
+}
+
 /// An event goes up as is: a layer passes the request one level down.
 impl Forward for ImapMailboxWatchEmit {
     fn forward<V, W, B>(
@@ -361,6 +372,10 @@ impl Request for ImapMailboxWatchOpen {
     type Output<'a> = ();
 }
 
+impl Route for ImapMailboxWatchOpen {
+    type Slot = ImapMailboxWatch;
+}
+
 /// The opening goes up as is: a layer passes the request one level down.
 impl Forward for ImapMailboxWatchOpen {
     fn forward<V, W, B>(io: Io<V>, ask: (), answer: Answer<'_, W, B>) -> impl Future<Output = ()>
@@ -370,6 +385,13 @@ impl Forward for ImapMailboxWatchOpen {
         B: HostBuffers,
     {
         forward::owned::<Self, _, _, _, _>(io, ask, answer)
+    }
+}
+
+vocab! {
+    ImapMailboxWatch, ImapMailboxWatchYield, ImapMailboxWatchOutput {
+        Emit(ImapMailboxWatchEmit),
+        Open(ImapMailboxWatchOpen),
     }
 }
 

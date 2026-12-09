@@ -307,16 +307,16 @@ mod tests {
         let err = loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: ImapYield::Net(NetYield::Write((_, bytes))),
+                    request: ImapYield::Net(NetYield::Write(write)),
                     answer,
                 } => {
-                    written.extend_from_slice(&bytes);
+                    written.extend_from_slice(&write.bytes);
                     answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
                 }
                 PumpState::Yielded {
-                    request: ImapYield::Net(NetYield::Read((handle, _))),
+                    request: ImapYield::Net(NetYield::Read(read)),
                     answer,
-                } => answer.filled(handle, 0),
+                } => answer.filled(read.handle, 0),
                 PumpState::Yielded { .. } => panic!("unexpected request"),
                 PumpState::Complete(err) => break err,
             }

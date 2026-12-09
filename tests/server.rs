@@ -13,7 +13,7 @@ use std::{future::Future, pin::pin, time::Duration};
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetError, NetRead, NetWrite},
+    net::{Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
     time::TimeNow,
     vocab,
@@ -633,7 +633,7 @@ impl Client {
                     let tag = Tag::try_from(format!("T{}", self.tags)).unwrap();
                     answer.reply(PeerOutput::Tag(tag));
                 }
-                PeerYield::Write((_, bytes)) => {
+                PeerYield::Write(NetWriteParams { bytes, .. }) => {
                     link.feed(Some(&bytes));
                     answer.reply(PeerOutput::Write(Ok(())));
                 }
@@ -641,7 +641,7 @@ impl Client {
                     self.interrupt = false;
                     answer.fail::<NetRead>(NetError::Interrupted);
                 }
-                PeerYield::Read((handle, _)) => {
+                PeerYield::Read(NetReadParams { handle, .. }) => {
                     assert!(!link.written.is_empty(), "client waits on a silent server");
                     let spare = answer.spare(handle).expect("read buffer full");
                     let n = spare.len().min(link.written.len());

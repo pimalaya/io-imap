@@ -27,7 +27,9 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetError, NetRead, NetWrite},
+//!     net::{
+//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//!     },
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
@@ -37,7 +39,7 @@
 //!         ImapMessageBodyChunk, ImapMessageBodyStream,
 //!         ImapMessageFetchStreamOptions, imap_message_fetch_stream,
 //!     },
-//!     types::core::TagGenerator,
+//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
@@ -52,7 +54,7 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = TagGenerator::new();
+//!     let mut tags = ImapTags::default();
 //!     let mut sink = Vec::new();
 //!
 //!     let id = NonZeroU32::new(42).unwrap();
@@ -78,11 +80,11 @@
 //!                 AppYield::Tag(()) => {
 //!                     answer.reply(AppOutput::Tag(tags.generate()))
 //!                 }
-//!                 AppYield::Write((_, bytes)) => {
+//!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                     stream.write_all(&bytes).unwrap();
 //!                     answer.reply(AppOutput::Write(Ok(())));
 //!                 }
-//!                 AppYield::Read((handle, _)) => {
+//!                 AppYield::Read(NetReadParams { handle, .. }) => {
 //!                     let n = stream
 //!                         .read(answer.spare(handle).unwrap())
 //!                         .unwrap();
@@ -279,9 +281,10 @@ pub(crate) enum ImapFetchBodyError {
     Net(NetError),
 }
 
-/// Declares requests answered with `Result<(), NetError>`: a host fails
-/// one with [`Answer::fail`](io_free::pump::Answer::fail), and a layer
-/// forwards it as is.
+/// Declares requests answered with `Result<(), NetError>`, routed to the
+/// [`body`](crate::body) slot: a host fails one with
+/// [`Answer::fail`](io_free::pump::Answer::fail), and a layer forwards it
+/// as is.
 macro_rules! imap_body_request {
     ($($(#[$doc:meta])* $name:ident($params:ty);)*) => {
         $(
@@ -291,6 +294,10 @@ macro_rules! imap_body_request {
             impl ::io_free::vocab::Request for $name {
                 type Params = $params;
                 type Output<'a> = ::core::result::Result<(), ::io_free::net::NetError>;
+            }
+
+            impl ::io_free::slot::Route for $name {
+                type Slot = $crate::body::ImapMessageBody;
             }
 
             impl ::io_free::net::NetFallible for $name {

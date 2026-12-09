@@ -22,7 +22,7 @@ mod idle {
     use io_free::{
         buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
         io::Io,
-        net::{NetError, NetRead, NetWrite},
+        net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
         pump::{Pump, PumpState},
         time::TimeNow,
         vocab,
@@ -106,17 +106,17 @@ mod idle {
             };
 
             match (request, steps.next().cloned()) {
-                (IdleTestYield::Write((_, bytes)), Some(Write(expected))) => {
+                (IdleTestYield::Write(NetWriteParams { bytes, .. }), Some(Write(expected))) => {
                     assert_eq!(escape(&bytes), escape(expected), "unexpected write");
                     answer.reply(IdleTestOutput::Write(Ok(())));
                 }
-                (IdleTestYield::Read((handle, timeout)), Some(Read(bytes))) => {
+                (IdleTestYield::Read(NetReadParams { handle, timeout }), Some(Read(bytes))) => {
                     timeouts.push(timeout);
                     let spare = answer.spare(handle).expect("read buffer full");
                     spare[..bytes.len()].copy_from_slice(bytes);
                     answer.filled(handle, bytes.len());
                 }
-                (IdleTestYield::Read((_, timeout)), Some(Fail(err))) => {
+                (IdleTestYield::Read(NetReadParams { timeout, .. }), Some(Fail(err))) => {
                     timeouts.push(timeout);
                     answer.fail::<NetRead>(err);
                 }
@@ -150,7 +150,9 @@ mod idle {
     fn describe(request: IdleTestYield) -> String {
         match request {
             IdleTestYield::Read(_) => String::from("Read"),
-            IdleTestYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
+            IdleTestYield::Write(NetWriteParams { bytes, .. }) => {
+                format!("Write({:?})", escape(&bytes))
+            }
             IdleTestYield::Tag(()) => String::from("Tag"),
             IdleTestYield::Now(()) => String::from("Now"),
             IdleTestYield::Emit(event) => format!("Emit({event:?})"),

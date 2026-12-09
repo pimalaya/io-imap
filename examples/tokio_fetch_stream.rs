@@ -4,12 +4,12 @@
 //! `AsyncWrite` instead of a blocking `Write`.
 //!
 //! [`imap_message_fetch_stream`] asks two requests beyond the
-//! [`Imap`](io_imap::coroutine::Imap) vocabulary, so it is one of the
-//! coroutines the client traits deliberately leave out: where the body
-//! goes, and how it gets there, is the consumer's decision.
-//! `ImapClientStd::fetch_body_stream` makes it for blocking sinks; this
-//! file makes the same one for asynchronous sinks, with the same
-//! semantics on both requests carrying body octets:
+//! [`Imap`](io_imap::coroutine::Imap) vocabulary: where the body goes, and
+//! how it gets there, is the consumer's decision. io-imap's body module
+//! (`io_imap::body`) makes it for any catalogue, reading the stream
+//! through its net module; this file pumps the coroutine by hand and
+//! makes it for an asynchronous sink, with the same semantics on both
+//! requests carrying body octets:
 //!
 //! - [`ImapMessageBodyChunk`] is octets the coroutine already read past
 //!   the literal header, appended to the sink as they come.
@@ -35,12 +35,19 @@ use core::num::NonZeroU32;
 
 use std::{env, error::Error, io, pin::pin, sync::Arc};
 
-use io_free::{buffer::*, io::*, net::*, pump::*, vocab};
+use io_free::{
+    buffer::*,
+    io::*,
+    net::{connect::*, tls::*, *},
+    pump::*,
+    vocab,
+};
 use io_imap::{
     coroutine::ImapTagNext,
     rfc3501::{fetch_stream::*, select::*},
     session::*,
-    types::{core::TagGenerator, mailbox::Mailbox},
+    tag::ImapTags,
+    types::mailbox::Mailbox,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use rustls::{ClientConfig, pki_types::ServerName};
@@ -121,7 +128,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sink = File::create(&path).await?;
     let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
     let mut pump = Pump::<App, _, _>::new(program, &mut buffer);
-    let mut tags = TagGenerator::new();
+    let mut tags = ImapTags::default();
     let mut stream = None;
     let mut copy = vec![0u8; BODY_COPY_BUFFER_SIZE];
 
@@ -149,12 +156,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             AppYield::Connect(_) => answer.fail::<NetConnect>(implicit_tls_only()),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(implicit_tls_only()),
             AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
-            AppYield::Read((handle, _)) => {
+            AppYield::Read(NetReadParams { handle, .. }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;
                 let n = stream.read(answer.spare(handle)?).await?;
                 answer.filled(handle, n);
             }
-            AppYield::Write((_, bytes)) => {
+            AppYield::Write(NetWriteParams { bytes, .. }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;
 
                 stream.write_all(&bytes).await?;

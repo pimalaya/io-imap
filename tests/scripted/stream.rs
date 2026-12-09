@@ -109,7 +109,8 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
                 answer.fail::<NetRead>(err);
                 continue;
             }
-            (ImapStreamYield::Read((handle, _)), Some(Step::Read(bytes))) => {
+            (ImapStreamYield::Read(params), Some(Step::Read(bytes))) => {
+                let handle = params.handle;
                 let spare = answer.spare(handle).expect("read buffer full");
                 assert!(bytes.len() <= spare.len(), "canned read too large");
                 spare[..bytes.len()].copy_from_slice(bytes);
@@ -117,8 +118,8 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
                 continue;
             }
             (ImapStreamYield::Write(_), Some(Step::Fail(err))) => ImapStreamOutput::Write(Err(err)),
-            (ImapStreamYield::Write((_, written)), Some(Step::Write(expected))) => {
-                assert_eq!(escape(&written), escape(expected), "unexpected write");
+            (ImapStreamYield::Write(params), Some(Step::Write(expected))) => {
+                assert_eq!(escape(&params.bytes), escape(expected), "unexpected write");
                 ImapStreamOutput::Write(Ok(()))
             }
             (ImapStreamYield::Start(_), Some(Step::Fail(err))) => ImapStreamOutput::Start(Err(err)),
@@ -194,7 +195,7 @@ fn sink(bodies: &mut Bodies, bytes: &[u8]) {
 fn describe(ask: &ImapStreamYield) -> String {
     match ask {
         ImapStreamYield::Read(_) => String::from("Read"),
-        ImapStreamYield::Write((_, bytes)) => format!("Write({:?})", escape(bytes)),
+        ImapStreamYield::Write(params) => format!("Write({:?})", escape(&params.bytes)),
         ImapStreamYield::Tag(()) => String::from("Tag"),
         ImapStreamYield::Start(uid) => format!("Start({uid})"),
         ImapStreamYield::Chunk(bytes) => format!("Chunk({:?})", escape(bytes)),

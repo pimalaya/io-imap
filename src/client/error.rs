@@ -1,16 +1,12 @@
-//! # IMAP client error
+//! # IMAP command error
 //!
-//! [`ImapClientError`], the error of every client surface, the status
-//! behind it and the rule telling whether it lost the connection.
+//! [`ImapClientError`], the error of every command of the extension
+//! traits, the status behind it and the rule telling whether it lost the
+//! session.
 
 use core::{error::Error, fmt};
 
-use alloc::{boxed::Box, string::String, vec::Vec};
-
-#[cfg(feature = "std")]
-use std::io;
-
-use io_free::net::{NetError, NetProfile};
+use io_free::net::NetError;
 
 use crate::{
     rfc3501::{
@@ -23,7 +19,7 @@ use crate::{
     watch::*,
 };
 
-/// Failure causes returned by the client surfaces.
+/// Failure causes returned by the commands.
 #[derive(Debug)]
 pub enum ImapClientError {
     /// A command failed, one of those with no failure of their own.
@@ -56,11 +52,6 @@ pub enum ImapClientError {
     MessageAppendStream(ImapMessageAppendStreamError),
     /// The THREAD coroutine failed.
     MessageThread(ImapMessageThreadError),
-    /// The caller's sink or source failed while a message body streamed,
-    /// leaving the stream mid-response, or the watch worker panicked: a
-    /// failure of the std client's own methods (`std` feature).
-    #[cfg(feature = "std")]
-    Io(io::Error),
     /// The STARTTLS coroutine failed.
     StartTls(ImapStartTlsError),
     /// QRESYNC was requested but the capability list lacks it.
@@ -70,33 +61,6 @@ pub enum ImapClientError {
     /// A streamed APPEND was given more octets than a literal can
     /// announce.
     MessageTooLong(usize),
-    /// The ALPN protocols were set both in the TLS options and in the
-    /// session options of a connect, and differ: which to offer is
-    /// ambiguous, so [`prepare`] fails before any socket.
-    ///
-    /// [`prepare`]: crate::client::connect::ImapClientConnectOptions::prepare
-    AlpnConflict {
-        /// The protocols of `tls.rustls.alpn`.
-        tls: Vec<String>,
-        /// The protocols of `session.alpn`.
-        session: Vec<String>,
-    },
-    /// The session options name a network profile other than the
-    /// default, while a host built from the connect options holds the
-    /// settings of profile 0 only: [`prepare`] fails with it before any
-    /// socket.
-    ///
-    /// [`prepare`]: crate::client::connect::ImapClientConnectOptions::prepare
-    ProfileUnsupported(NetProfile),
-    /// The implementor's own transport failed.
-    ///
-    /// [`ImapClientStd`] answers its network failures to the coroutine,
-    /// so they come back in its error; this variant is for failures
-    /// outside any coroutine, such as a JNI upcall or a runtime-specific
-    /// socket error.
-    ///
-    /// [`ImapClientStd`]: crate::client::std::ImapClientStd
-    Transport(Box<dyn core::error::Error + Send + Sync>),
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one was
     /// refused unwritten: what is left of a response on the stream would
@@ -130,17 +94,12 @@ impl ImapClientError {
             Self::MessageFetchStreamBatch(err) => err.status(),
             Self::MessageAppendStream(err) => err.status(),
             Self::MessageThread(err) => err.status(),
-            #[cfg(feature = "std")]
-            Self::Io(_) => None,
             Self::Greeting(_)
             | Self::Raw(_)
             | Self::StartTls(_)
             | Self::QresyncNotSupported
             | Self::InvalidModSeq
             | Self::MessageTooLong(_)
-            | Self::AlpnConflict { .. }
-            | Self::ProfileUnsupported(_)
-            | Self::Transport(_)
             | Self::ConnectionLost => None,
         }
     }
@@ -150,7 +109,7 @@ impl ImapClientError {
     /// server closed the session with a BYE, or the command was refused
     /// with [`ConnectionLost`](Self::ConnectionLost).
     ///
-    /// The client cannot be used again, whatever command failed. A BYE
+    /// The session cannot be used again, whatever command failed. A BYE
     /// answering the CAPABILITY or ID chained after a login is not
     /// seen: the next command fails on the end of the stream.
     ///
@@ -192,16 +151,12 @@ impl ImapClientError {
             Self::MessageFetchStreamBatch(err) => err.ends_session(),
             Self::MessageAppendStream(err) => err.ends_session(),
             Self::MessageThread(err) => err.is_bye(),
-            #[cfg(feature = "std")]
-            Self::Io(_) => true,
             Self::StartTls(err) => err.ends_session(),
-            Self::Transport(_) | Self::ConnectionLost => true,
+            Self::ConnectionLost => true,
             Self::Logout(_)
             | Self::QresyncNotSupported
             | Self::InvalidModSeq
-            | Self::MessageTooLong(_)
-            | Self::AlpnConflict { .. }
-            | Self::ProfileUnsupported(_) => false,
+            | Self::MessageTooLong(_) => false,
         }
     }
 }
@@ -224,8 +179,6 @@ impl fmt::Display for ImapClientError {
             Self::MessageFetchStreamBatch(err) => fmt::Display::fmt(err, f),
             Self::MessageAppendStream(err) => fmt::Display::fmt(err, f),
             Self::MessageThread(err) => fmt::Display::fmt(err, f),
-            #[cfg(feature = "std")]
-            Self::Io(err) => fmt::Display::fmt(err, f),
             Self::StartTls(err) => fmt::Display::fmt(err, f),
             Self::QresyncNotSupported => {
                 f.write_str("IMAP server does not advertise QRESYNC capability")
@@ -235,16 +188,6 @@ impl fmt::Display for ImapClientError {
                 f,
                 "IMAP APPEND failed: message of {len} octets does not fit a literal"
             ),
-            Self::AlpnConflict { tls, session } => write!(
-                f,
-                "ALPN set in the TLS options as {tls:?} and in the session options as {session:?}"
-            ),
-            Self::ProfileUnsupported(profile) => write!(
-                f,
-                "IMAP network profile {} unsupported: the std client connects with profile 0 only",
-                profile.0
-            ),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
             Self::ConnectionLost => {
                 f.write_str("IMAP connection lost: reconnect before sending a command")
             }
@@ -270,10 +213,7 @@ impl Error for ImapClientError {
             Self::MessageFetchStreamBatch(err) => err.source(),
             Self::MessageAppendStream(err) => err.source(),
             Self::MessageThread(err) => err.source(),
-            #[cfg(feature = "std")]
-            Self::Io(err) => err.source(),
             Self::StartTls(err) => err.source(),
-            Self::Transport(err) => err.source(),
             _ => None,
         }
     }
@@ -366,13 +306,6 @@ impl From<ImapMessageAppendStreamError> for ImapClientError {
 impl From<ImapMessageThreadError> for ImapClientError {
     fn from(err: ImapMessageThreadError) -> Self {
         Self::MessageThread(err)
-    }
-}
-
-#[cfg(feature = "std")]
-impl From<io::Error> for ImapClientError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
     }
 }
 

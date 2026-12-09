@@ -28,14 +28,12 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch},
-//!     types::{
-//!         core::TagGenerator,
-//!         fetch::{Macro, MacroOrMessageDataItemNames},
-//!     },
+//!     tag::ImapTags,
+//!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let sequence_set = "1:*".try_into().unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
@@ -55,14 +53,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!("FETCH only asks tags, reads and writes"),
 //!         },
@@ -94,14 +92,12 @@
 //!     rfc3501::fetch::{
 //!         ImapMessageFetchOptions, imap_message_fetch_first,
 //!     },
-//!     types::{
-//!         core::TagGenerator,
-//!         fetch::{Macro, MacroOrMessageDataItemNames},
-//!     },
+//!     tag::ImapTags,
+//!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = TagGenerator::new();
+//! let mut tags = ImapTags::default();
 //!
 //! let id = NonZeroU32::new(42).unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
@@ -121,14 +117,14 @@
 //!             ImapYield::Tag(()) => {
 //!                 answer.reply(ImapOutput::Tag(tags.generate()))
 //!             }
-//!             ImapYield::Net(NetYield::Write((_, bytes))) => {
-//!                 stream.write_all(&bytes).unwrap();
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
 //!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
 //!             }
-//!             ImapYield::Net(NetYield::Read((handle, _))) => {
-//!                 let n =
-//!                     stream.read(answer.spare(handle).unwrap()).unwrap();
-//!                 answer.filled(handle, n);
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!("FETCH only asks tags, reads and writes"),
 //!         },

@@ -71,12 +71,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,17 +182,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "chacha20"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "rand_core",
-]
 
 [[package]]
 name = "chrono"
@@ -476,7 +459,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
- "rand_core",
 ]
 
 [[package]]
@@ -631,28 +613,38 @@ dependencies = [
  "bounded-static",
  "bounded-static-derive",
  "chrono",
- "rand",
  "thiserror",
 ]
 
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#840cad1d32474b0dc03031ea3513a40468492d3c"
+
+[[package]]
+name = "io-free-hosts"
+version = "0.1.0"
+dependencies = [
+ "io-free",
+ "io-http",
+ "io-socks",
+ "log",
+ "native-tls",
+ "rustls",
+ "rustls-platform-verifier",
+ "secrecy",
+ "uds_windows",
+]
 
 [[package]]
 name = "io-http"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47ae262c265c95e13dc5dd88370d23b74f5e5b307d503ba208e0e6117ddfbd3e"
+version = "0.9.0"
 dependencies = [
- "anyhow",
  "base64-codec",
  "httparse",
+ "io-free",
  "log",
- "pimalaya-stream",
+ "memchr",
  "secrecy",
- "thiserror",
  "url",
 ]
 
@@ -666,14 +658,13 @@ dependencies = [
  "hmac",
  "imap-codec",
  "io-free",
+ "io-free-hosts",
  "io-oauth",
  "io-pim",
  "io-sasl",
  "log",
  "mime-rs",
  "pbkdf2",
- "pimalaya-stream",
- "rand",
  "rustls",
  "rustls-platform-verifier",
  "secrecy",
@@ -687,46 +678,29 @@ dependencies = [
 
 [[package]]
 name = "io-oauth"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a1e90de37723f2e56f2e91aaf42e6bf5c6980ae018de265eb6ad4fb4d88af41"
+version = "0.8.0"
 dependencies = [
- "anyhow",
  "base64-codec",
  "getrandom 0.4.3",
+ "io-free",
  "io-http",
  "log",
- "pimalaya-stream",
  "rsa",
  "secrecy",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#93f65f166fbdeac418171c1d84e768a50881375f"
 dependencies = [
  "io-free",
  "log",
  "secrecy",
-]
-
-[[package]]
-name = "io-proxy"
-version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#14c92a209357f4c12d164dbc44e825cbe271cf5d"
-dependencies = [
- "base64-codec",
- "io-free",
- "log",
- "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -743,6 +717,15 @@ dependencies = [
  "sha2",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "io-socks"
+version = "0.1.0"
+dependencies = [
+ "io-free",
+ "log",
+ "secrecy",
 ]
 
 [[package]]
@@ -1042,24 +1025,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pimalaya-stream"
-version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0f0ab497216a5bff118dd19013f56f5ecb402fea"
-dependencies = [
- "anyhow",
- "io-free",
- "io-proxy",
- "log",
- "native-tls",
- "percent-encoding",
- "rustls",
- "rustls-platform-verifier",
- "secrecy",
- "uds_windows",
- "url",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1147,17 +1112,6 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "rand"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
-dependencies = [
- "chacha20",
- "getrandom 0.4.3",
- "rand_core",
-]
 
 [[package]]
 name = "rand_core"
