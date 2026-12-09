@@ -1,13 +1,15 @@
 //! # Scripted hosts
 //!
 //! Hosts running coroutines with no socket, tags answered `A1`, `A2` and so
-//! on. [`Scripted`] checks each request against the next step of a script;
-//! [`Host`] answers each read with the next canned chunk, then with the end
-//! of the stream, and records every write. [`stream`] adds the body requests.
+//! on, random bytes 0, 1, 2 and so on. [`Scripted`] checks each network
+//! request against the next step of a script; [`Host`] answers each read
+//! with the next canned chunk, then with the end of the stream, and
+//! records every write. [`stream`] adds the body requests.
 //!
 //! The test catalogues, [`blocking`] and [`futures`], run the commands of
-//! the extension traits over the scripted modules ([`net`], [`body`],
-//! [`watch`], [`time`]) and io-imap's [`tag`](io_imap::tag) module.
+//! the extension traits over the scripted modules ([`net`], [`random`],
+//! [`body`], [`watch`], [`time`]) and io-imap's [`tag`](io_imap::tag)
+//! module.
 //!
 //! A canned read larger than the free space of the buffer is handed over in
 //! as many reads as it takes. Each test binary uses only some of it.
@@ -16,6 +18,7 @@
 
 pub mod body;
 pub mod net;
+pub mod random;
 pub mod stream;
 pub mod time;
 pub mod watch;
@@ -47,6 +50,7 @@ pub const HANDLE: Handle = Handle(0);
 pub mod blocking {
     io_free::app! {
         net: crate::scripted::net;
+        random: crate::scripted::random;
         tag: io_imap::tag;
         body: crate::scripted::body;
         watch: crate::scripted::watch;
@@ -58,6 +62,7 @@ pub mod blocking {
 pub mod futures {
     io_free::app_async! {
         net: crate::scripted::net;
+        random: crate::scripted::random;
         tag: io_imap::tag;
         body: crate::scripted::body;
         watch: crate::scripted::watch;
@@ -141,6 +146,13 @@ impl<'a> Scripted<'a> {
                     *tags += 1;
                     let tag = Tag::try_from(format!("A{tags}")).unwrap();
                     answer.reply(ImapOutput::Tag(tag));
+                    continue;
+                }
+                PumpState::Yielded {
+                    request: ImapYield::Random(len),
+                    answer,
+                } => {
+                    answer.reply(ImapOutput::Random(Ok(counting(len))));
                     continue;
                 }
                 PumpState::Yielded {
@@ -277,6 +289,7 @@ impl Host {
                     let tag = Tag::try_from(format!("A{}", self.tags)).unwrap();
                     answer.reply(ImapOutput::Tag(tag));
                 }
+                ImapYield::Random(len) => answer.reply(ImapOutput::Random(Ok(counting(len)))),
                 ImapYield::Net(NetYield::Write(params)) => {
                     self.writes.push(params.bytes);
                     answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
@@ -401,6 +414,12 @@ fn describe(ask: NetYield) -> String {
 
 fn escape(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The random bytes a hand-pumped host gives: 0, 1, 2 and so on, as the
+/// random module of the catalogues does.
+fn counting(len: usize) -> Vec<u8> {
+    (0..len).map(|n| n as u8).collect()
 }
 
 fn no_transport() -> NetError {

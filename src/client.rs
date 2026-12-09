@@ -8,15 +8,17 @@
 //! [`ImapWatchRunAsync`] watch a mailbox.
 //!
 //! The crate builds no host: an application declares its catalogue with
-//! `app!`, a net module and the [`tag`](crate::tag) module among its
-//! modules, and calls the commands on it, passing the [`ImapSession`] the
-//! open gave from command to command.
+//! `app!`, a net module, a random module and the [`tag`](crate::tag)
+//! module among its modules, and calls the commands on it, passing the
+//! [`ImapSession`] the open gave from command to command. The random
+//! module draws the SCRAM client nonce a caller left empty.
 //!
 //! ```rust,ignore
 //! use io_imap::client::ImapRun;
 //!
 //! io_free::app! {
 //!     net: io_free_hosts::net::std;
+//!     random: io_free_hosts::random;
 //!     tag: io_imap::tag;
 //! }
 //!
@@ -78,7 +80,6 @@ use crate::{
     send::ImapCommandOutput,
     session::{
         ImapSessionOpenOptions, ImapSessionTransport, imap_session_connect, imap_session_start,
-        sasl_check,
     },
     watch::*,
 };
@@ -135,11 +136,12 @@ impl ImapSession {
     }
 }
 
-/// What the session commands ask: an open's, and the close of a stream
-/// whose session failed to start.
-pub trait ImapClientIo: ImapSessionIo + Yields<NetClose> {}
+/// What the session commands ask: an open's (random bytes for a SCRAM
+/// client nonce left empty included), and the close of a stream whose
+/// session failed to start.
+pub trait ImapRunIo: ImapSessionIo + Yields<NetClose> {}
 
-impl<V: ImapSessionIo + Yields<NetClose>> ImapClientIo for V {}
+impl<V: ImapSessionIo + Yields<NetClose>> ImapRunIo for V {}
 
 io_free::run_traits! {
     /// The IMAP session and its commands, run blocking on a catalogue.
@@ -158,7 +160,7 @@ io_free::run_traits! {
     /// fails with a lost connection, and `App::close` clears the stream.
     pub trait ImapRunAsync;
 
-    vocab: ImapClientIo;
+    vocab: ImapRunIo;
 
     |io|
 
@@ -168,15 +170,14 @@ io_free::run_traits! {
     /// the session and its capabilities.
     ///
     /// A session failing to start closes its stream. SCRAM credentials
-    /// carry their client nonce, drawn by the caller: an empty one fails
-    /// with `EmptyNonce` before the connection.
+    /// with an empty client nonce get one from the catalogue's random
+    /// module before AUTHENTICATE is written; a nonce given is kept.
     fn imap_session_open(
         transport: &ImapSessionTransport,
         sasl: Option<Sasl>,
         opts: ImapSessionOpenOptions,
     ) -> Result<(ImapSession, Vec<Capability<'static>>), ImapClientError> {
         async move {
-            sasl_check(sasl.as_ref())?;
             let handle = imap_session_connect(io, transport, &opts).await?;
 
             match imap_session_start(io, handle, transport, sasl, opts).await {
@@ -235,7 +236,8 @@ io_free::run_traits! {
     ///
     /// A mechanism this crate does not frame fails with
     /// [`ImapAuthenticateError::UnsupportedMechanism`] before anything is
-    /// written.
+    /// written. SCRAM credentials with an empty client nonce get one from
+    /// the catalogue's random module first.
     fn imap_authenticate(
         session: &mut ImapSession,
         sasl: Sasl,

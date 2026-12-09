@@ -11,7 +11,7 @@
 //!
 //! Run with: `URL=imaps://imap.example.org LOGIN=alice PASSWORD=secret UID=42 cargo run --example std_app`
 
-use std::{env, error::Error, num::NonZeroU32};
+use std::{env, error::Error, num::NonZeroU32, sync::Arc};
 
 use io_free_hosts::net::view::NetView;
 use io_imap::{
@@ -69,8 +69,19 @@ mod body {
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
     tag: io_imap::tag;
     body: crate::body;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -88,7 +99,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let view = NetView::default();
-    let mut app = App::new(&view);
+    let mut app = App::new(&Config(Arc::new(view)));
 
     let opts = Default::default();
     let (mut session, capabilities) = app.imap_session_open(&transport, Some(sasl), opts)?;

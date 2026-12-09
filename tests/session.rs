@@ -161,11 +161,13 @@ fn starttls_over_unix_fails_before_opening_a_socket() {
     assert!(matches!(err, ImapSessionOpenError::StartTlsOverUnix));
 }
 
-/// SCRAM credentials with no client nonce fail before the connection: no
-/// exchange ever extends an empty nonce.
+/// SCRAM credentials with no client nonce get one drawn from the host's
+/// random bytes once the session authenticates, never an empty one on
+/// the wire.
 #[cfg(feature = "scram")]
 #[test]
-fn an_empty_scram_nonce_fails_before_opening_a_socket() {
+fn an_empty_scram_nonce_is_drawn_when_the_session_authenticates() {
+    use base64_codec::codec::Base64Codec;
     use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
     let sasl = Sasl::ScramSha256(SaslScramCreds {
@@ -174,12 +176,26 @@ fn an_empty_scram_nonce_fails_before_opening_a_socket() {
         nonce: Vec::new(),
         channel_binding: SaslGs2ChannelBinding::Unsupported,
     });
-    let err = open(tcp(), Some(sasl), Default::default(), &[]).unwrap_err();
 
-    assert!(matches!(
-        err,
-        ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::EmptyNonce)
-    ));
+    let mut client_first = Vec::new();
+    let bare = b"n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR";
+    Base64Codec::default().encode_vec(bare, &mut client_first);
+    let mut command = b"A1 AUTHENTICATE SCRAM-SHA-256 ".to_vec();
+    command.extend(client_first);
+    command.extend(b"\r\n");
+
+    let steps = [
+        Connect(tcp_endpoint()),
+        Read(b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n"),
+        Write(&command),
+        Read(b"A1 NO denied\r\n"),
+    ];
+    let err = open(tcp(), Some(sasl), Default::default(), &steps).unwrap_err();
+
+    assert!(
+        matches!(err, ImapSessionOpenError::AuthScramSha256(_)),
+        "{err:?}"
+    );
 }
 
 /// The STARTTLS coroutine discards the plaintext greeting line, and

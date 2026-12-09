@@ -6,21 +6,22 @@
 //!
 //! The core itself (requests, vocabularies, driver, pump, buffers,
 //! layers) lives in [io-free](io_free). Every client coroutine of this
-//! crate is an `async fn` bounded by [`ImapIo`] or [`ImapSessionIo`], so
-//! it runs over any vocabulary holding the requests it asks: [`Imap`] for
-//! a host speaking IMAP only, or an application's own vocabulary declared
-//! by its `app!` catalogue and holding [`ImapTagNext`] beside the network
-//! requests. [`Imap`] embeds io-free's whole network group beside the tag
-//! request; [`ImapTagNext`] is a slot of its own, which the
-//! [`tag`](crate::tag) module fills.
+//! crate is an `async fn` bounded by [`ImapIo`], [`ImapAuthenticateIo`]
+//! or [`ImapSessionIo`], so it runs over any vocabulary holding the
+//! requests it asks: [`Imap`] for a host speaking IMAP only, or an
+//! application's own vocabulary declared by its `app!` catalogue and
+//! holding [`ImapTagNext`] beside the network requests. [`Imap`] embeds io-free's whole network group beside the tag
+//! request and io-free's [`RandomBytes`], which authenticating asks for a
+//! SCRAM client nonce left empty; [`ImapTagNext`] is a slot of its own,
+//! which the [`tag`](crate::tag) module fills.
 //!
 //! Each vocabulary they run over compiles a copy of them, in the crate
 //! picking it: a binary driving IMAP over [`Imap`] and over a vocabulary
 //! of its own keeps the session on [`Imap`],
 //! inside a layer forwarding every request into its own vocabulary, for a
 //! fraction of that cost. Such a layer forwards the network group with
-//! its sum's `forward` method and [`ImapTagNext`] as is, with
-//! [`Forward::forward`].
+//! its sum's `forward` method, and [`ImapTagNext`] and [`RandomBytes`] as
+//! they are, with [`Forward::forward`].
 //!
 //! The server session (the `server` module) keeps a hand-written state
 //! machine of its own.
@@ -34,6 +35,7 @@ use io_free::{
     io::Io,
     net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
     pump::Answer,
+    random::{RandomBytes, RandomIo},
     slot::Route,
     vocab,
     vocab::{Request, Yields},
@@ -74,15 +76,22 @@ pub trait ImapIo: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext> {}
 
 impl<V: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext>> ImapIo for V {}
 
-/// What opening an IMAP session asks: a command's, plus the connection
-/// and its TLS upgrade.
-pub trait ImapSessionIo: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
+/// What authenticating asks: a command's, plus random bytes for a SCRAM
+/// client nonce left empty, whatever the features.
+pub trait ImapAuthenticateIo: ImapIo + RandomIo {}
 
-impl<V: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V {}
+impl<V: ImapIo + RandomIo> ImapAuthenticateIo for V {}
+
+/// What opening an IMAP session asks: authenticating's, plus the
+/// connection and its TLS upgrade.
+pub trait ImapSessionIo: ImapAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
+
+impl<V: ImapAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V {}
 
 vocab! {
     Imap, ImapYield, ImapOutput {
         Net(group io_free::net_group),
         Tag(ImapTagNext),
+        Random(RandomBytes),
     }
 }

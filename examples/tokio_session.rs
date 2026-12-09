@@ -1,9 +1,10 @@
 //! # Tokio session
 //!
 //! An `app_async!` catalogue on tokio: a net module of its own answering
-//! every network request with tokio sockets and tokio-rustls, io-imap's
-//! tag module, and the commands of `ImapRunAsync` run on it, one of them
-//! on a spawned task.
+//! every network request with tokio sockets and tokio-rustls, a random
+//! module of its own drawing from rustls' secure source, io-imap's tag
+//! module, and the commands of `ImapRunAsync` run on it, one of them on a
+//! spawned task.
 //!
 //! This is the "any other runtime" case: the runtime, the sockets and the
 //! TLS stack belong to the application's module; the protocol thinking
@@ -231,8 +232,47 @@ mod net {
     pub type Slot = slot::Net;
 }
 
+/// The random module: the secure source of the TLS provider, for a SCRAM
+/// client nonce left empty.
+mod random {
+    use io_free::{
+        app::{self, ServeAsync},
+        buffer::HostBuffers,
+        pump::Answer,
+        random::{RandomBytes, RandomError},
+        slot,
+        vocab::Yields,
+    };
+
+    /// Draws the random bytes the coroutines ask for.
+    pub struct RandomTokio;
+
+    impl app::Module<'_> for RandomTokio {
+        type Vocab = RandomBytes;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+    }
+
+    impl<V: Yields<RandomBytes>> ServeAsync<RandomBytes, V> for RandomTokio {
+        async fn serve<B: HostBuffers>(&mut self, len: usize, answer: Answer<'_, V, B>) {
+            let mut bytes = vec![0; len];
+            let random = rustls::crypto::ring::default_provider().secure_random;
+            let drawn = random.fill(&mut bytes).map(|()| bytes);
+            answer.reply(V::reply(drawn.map_err(|_| RandomError::Unavailable)));
+        }
+    }
+
+    pub type Module<'a> = RandomTokio;
+
+    pub type Slot = slot::Random;
+}
+
 io_free::app_async! {
     net: crate::net;
+    random: crate::random;
     tag: io_imap::tag;
 }
 

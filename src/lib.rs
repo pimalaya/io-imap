@@ -46,15 +46,17 @@
 //! `async fn` taking an [`Io`](io_free::io::Io) token and the
 //! [`Handle`](io_free::net::Handle) of the stream it runs on, and asking
 //! its host requests instead of performing I/O: network reads and writes,
-//! and [`coroutine::ImapTagNext`], the tag of each command. The
-//! [`coroutine::ImapIo`] and [`coroutine::ImapSessionIo`] bounds name what
-//! they ask, so they run over the [`coroutine::Imap`] vocabulary or over
-//! any application vocabulary holding those requests: one host answers
-//! IMAP and the application's other protocols in one match.
+//! [`coroutine::ImapTagNext`], the tag of each command, and the random
+//! bytes of a SCRAM client nonce left empty. The [`coroutine::ImapIo`],
+//! [`coroutine::ImapAuthenticateIo`] and [`coroutine::ImapSessionIo`]
+//! bounds name what they ask, so they run over the [`coroutine::Imap`]
+//! vocabulary or over any application vocabulary holding those requests:
+//! one host answers IMAP and the application's other protocols in one
+//! match.
 //!
-//! Coroutines never generate tags, which keeps the core free of
-//! randomness and std; only raw commands carry the tags their caller
-//! wrote. The bytes a host reads stay in its read buffer, lent to the
+//! Coroutines never generate tags nor draw random bytes themselves, which
+//! keeps the core free of std; only raw commands carry the tags their
+//! caller wrote. The bytes a host reads stay in its read buffer, lent to the
 //! coroutines: an exchange consumes the responses of its own command, and
 //! the bytes past them reach the next one on the stream.
 //!
@@ -133,9 +135,9 @@
 //! ## The commands
 //!
 //! The crate ships no client. An application declares its catalogue with
-//! io-free's `app!`, a net module and the [`tag`] module among its
-//! modules, and runs the commands of the extension traits of [`client`]
-//! on it, blocking or as `Send` futures: [`client::ImapRun`] opens a
+//! io-free's `app!`, a net module, a random module and the [`tag`] module
+//! among its modules, and runs the commands of the extension traits of
+//! [`client`] on it, blocking or as `Send` futures: [`client::ImapRun`] opens a
 //! session and runs its commands, [`client::ImapBodyRun`] streams message
 //! bodies through the catalogue's [`body`] module, and
 //! [`client::ImapWatchRun`] watches a mailbox, its events handed to the

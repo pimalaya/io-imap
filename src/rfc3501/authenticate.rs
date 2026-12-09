@@ -102,7 +102,7 @@ use secrecy::ExposeSecret;
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
-    coroutine::ImapIo,
+    coroutine::ImapAuthenticateIo,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
     send::ImapStatusError,
@@ -258,9 +258,10 @@ pub struct ImapAuthenticateOptions {
 ///
 /// A mechanism this crate does not frame fails with
 /// [`ImapAuthenticateError::UnsupportedMechanism`] before anything is
-/// written. A SCRAM exchange draws nothing: its nonce travels with the
-/// credentials.
-pub async fn imap_authenticate<V: ImapIo>(
+/// written. SCRAM credentials with an empty client nonce get one drawn
+/// from the host's random bytes before anything is written; every other
+/// mechanism asks none.
+pub async fn imap_authenticate<V: ImapAuthenticateIo>(
     io: Io<V>,
     handle: Handle,
     sasl: Sasl,

@@ -276,24 +276,26 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 - **WHEN** `https://alice:hunter2@example.org:8443/inbox?token=abc` is read
 - **THEN** the error reads ``IMAP URL `https://example.org:8443` has unsupported scheme `https` (expected `imap`, `imaps` or `unix`)``
 
-### Requirement: A SCRAM exchange needs a client nonce
+### Requirement: A SCRAM client nonce left empty is drawn
 
-`imap_auth_scram_sha256` SHALL fail with `EmptyNonce` on credentials carrying an empty client nonce, as SHALL `session::imap_session_open` and the `imap_session_open` command, before connecting. A nonce shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism. Both fail before anything is written. No command draws a nonce: the caller draws it from the host's random bytes, as the `pim` backend does.
+`imap_auth_scram_sha256` SHALL draw a client nonce left empty before anything is written: 18 bytes asked of the host with io-free's `RandomBytes`, in standard base64 (24 characters), whatever runs the coroutine (`imap_authenticate`, the session opening, the commands, a host pumping it by hand). A host failing to give them SHALL fail the exchange with `ImapAuthScramSha256Error::Random`, nothing written and the connection kept. A nonce given SHALL be sent untouched; one shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism before anything is written. An empty nonce SHALL never reach the wire, and SHALL never be refused.
 
 #### Scenario: Empty nonce
 
+- **GIVEN** a host answering random bytes 0, 1, 2 and so on
 - **WHEN** the coroutine runs with credentials whose nonce is empty
-- **THEN** it fails with `EmptyNonce`, and nothing is written
+- **THEN** it asks 18 random bytes, and its client-first-message carries `r=AAECAwQFBgcICQoLDA0ODxAR`
 
 #### Scenario: Short nonce
 
 - **WHEN** the coroutine runs with credentials whose nonce holds 17 bytes
 - **THEN** it fails with `InvalidNonce`, and nothing is written
 
-#### Scenario: Empty nonce at the open
+#### Scenario: No random bytes
 
+- **GIVEN** a host failing every random request
 - **WHEN** a session is opened with SCRAM credentials whose nonce is empty
-- **THEN** it fails with `AuthScramSha256(EmptyNonce)`, and no connection is asked
+- **THEN** it fails with `AuthScramSha256(Random)` once greeted, no AUTHENTICATE written
 
 ### Requirement: A SCRAM iteration count is bounded
 
@@ -320,7 +322,7 @@ AUTHENTICATE PLAIN and SCRAM-SHA-256 SHALL send, or derive from, the SASLprep fo
 
 ### Requirement: Coroutines on io-free
 
-Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, the tag request), with no transport of its own.
+Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, the tag request, and for authenticating the random bytes of a SCRAM nonce), with no transport nor source of randomness of its own. `coroutine::ImapIo` SHALL bound the commands, `coroutine::ImapAuthenticateIo` (`ImapIo` and io-free's `RandomIo`, whatever the features) AUTHENTICATE and its mechanisms, `coroutine::ImapSessionIo` (`ImapAuthenticateIo`, the connect and the TLS upgrade) the session opening.
 
 #### Scenario: One host for IMAP and SMTP
 
@@ -364,11 +366,11 @@ Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOve
 
 ### Requirement: One vocabulary over io-free's network group
 
-`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request, for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
+`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request and io-free's `RandomBytes` (`Random`), for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo`, `ImapAuthenticateIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
 
 #### Scenario: A coroutine on a catalogue
 
-- **GIVEN** an application's catalogue holding a net module and the tag module
+- **GIVEN** an application's catalogue holding a net module, a random module and the tag module
 - **WHEN** a command runs on it
 - **THEN** its coroutine runs over the catalogue's vocabulary, not over `Imap`
 

@@ -11,9 +11,9 @@
 //! verification of the server signature are the mechanism's, and so is
 //! the refusal of an exchange that ends before that verification ran.
 //!
-//! The client nonce travels with the credentials, an I/O-free coroutine
-//! having no source of randomness: the caller draws it from the host's
-//! random bytes, as the `pim` backend does.
+//! The client nonce travels with the credentials; left empty, the
+//! coroutine draws one from the host's random bytes (io-free's
+//! [`RandomBytes`]) before anything is written.
 //!
 //! SCRAM: <https://www.rfc-editor.org/rfc/rfc5802>
 //! SCRAM-SHA-256: <https://www.rfc-editor.org/rfc/rfc7677>
@@ -93,17 +93,20 @@
 //!
 //! println!("{:?}", output.unwrap());
 //! ```
+//!
+//! [`RandomBytes`]: io_free::random::RandomBytes
 
 use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
+use base64_codec::codec::Base64Codec;
 use imap_codec::imap_types::{
     auth::AuthMechanism,
     core::{IString, NString},
     response::Capability,
 };
-use io_free::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle, random::RandomError};
 use io_sasl::{
     coroutine::SaslCoroutine,
     mechanism::SaslMechanism,
@@ -112,11 +115,15 @@ use io_sasl::{
 };
 
 use crate::{
-    coroutine::ImapIo,
+    coroutine::ImapAuthenticateIo,
     rfc3501::capability::ImapCapabilityGetError,
     sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
 };
+
+/// The random bytes a client nonce left empty is drawn from: 144 bits,
+/// 24 characters once in base64.
+const NONCE_LEN: usize = 18;
 
 /// Failure causes during the SASL SCRAM-SHA-256 flow.
 #[derive(Clone, Debug)]
@@ -124,8 +131,9 @@ pub enum ImapAuthScramSha256Error {
     /// The AUTHENTICATE command failed: a NO refuses the credentials,
     /// a BAD the command.
     Command(ImapCommandError),
-    /// The credentials carry an empty client nonce.
-    EmptyNonce,
+    /// The client nonce left empty could not be drawn: the host's random
+    /// bytes failed, before anything was written.
+    Random(RandomError),
     /// The server never sent the expected continuation request.
     ExpectedContinuationRequest,
     /// The server returned OK before the mechanism could complete.
@@ -149,7 +157,7 @@ impl ImapAuthScramSha256Error {
     pub(crate) fn status(&self) -> Option<&ImapStatusError> {
         match self {
             Self::Command(err) => err.status(),
-            Self::EmptyNonce
+            Self::Random(_)
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
@@ -162,7 +170,7 @@ impl ImapAuthScramSha256Error {
     pub(crate) fn is_bye(&self) -> bool {
         match self {
             Self::Command(err) => err.is_bye(),
-            Self::EmptyNonce
+            Self::Random(_)
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
@@ -176,7 +184,7 @@ impl fmt::Display for ImapAuthScramSha256Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command(err) => fmt::Display::fmt(err, f),
-            Self::EmptyNonce => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: client nonce is empty"),
+            Self::Random(_) => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: client nonce not drawn"),
             Self::ExpectedContinuationRequest => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server did not send the expected continuation request"),
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed"),
@@ -190,11 +198,18 @@ impl Error for ImapAuthScramSha256Error {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Command(err) => err.source(),
+            Self::Random(err) => Some(err),
             Self::Mechanism(err) => Some(err),
             Self::Capability(err) => err.source(),
             Self::ServerId(err) => err.source(),
             _ => None,
         }
+    }
+}
+
+impl From<RandomError> for ImapAuthScramSha256Error {
+    fn from(err: RandomError) -> Self {
+        Self::Random(err)
     }
 }
 
@@ -256,13 +271,12 @@ pub struct ImapAuthScramSha256Options {
 /// returning the capabilities observed.
 ///
 /// The credentials carry the client nonce, which must be printable ASCII
-/// without commas and which RFC 5802 wants drawn from at least 18 bytes
-/// of cryptographic randomness. It is an input rather than something
-/// drawn here, an I/O-free coroutine having no source of randomness, and
-/// it makes the exchange deterministically testable. An empty one fails
-/// with `EmptyNonce` before anything is written: any server nonce would
-/// extend it. One shorter than 18 bytes or outside that alphabet fails
-/// with `InvalidNonce`, before anything is written as well.
+/// without commas and which RFC 5802 wants unpredictable. One left empty
+/// is drawn before anything is written: 18 random bytes asked of the
+/// host, in base64, a failure being `Random`. One given is sent
+/// untouched, which keeps the exchange testable; shorter than 18 bytes or
+/// outside that alphabet, it fails with `InvalidNonce` before anything is
+/// written.
 ///
 /// They also carry the channel binding, which decides whether the
 /// exchange announces `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS`. This crate
@@ -272,14 +286,15 @@ pub struct ImapAuthScramSha256Options {
 /// Depending on `opts.initial_request`, the client-first-message goes
 /// inline with the AUTHENTICATE command (SASL-IR) or is uploaded after
 /// the server challenge.
-pub async fn imap_auth_scram_sha256<V: ImapIo>(
+pub async fn imap_auth_scram_sha256<V: ImapAuthenticateIo>(
     io: Io<V>,
     handle: Handle,
-    creds: SaslScramCreds,
+    mut creds: SaslScramCreds,
     opts: ImapAuthScramSha256Options,
 ) -> Result<Vec<Capability<'static>>, ImapAuthScramSha256Error> {
     if creds.nonce.is_empty() {
-        return Err(ImapAuthScramSha256Error::EmptyNonce);
+        let random = io.random_bytes(NONCE_LEN).await?;
+        Base64Codec::default().encode_vec(&random, &mut creds.nonce);
     }
 
     let mechanism = SaslScramSha256::new(creds, opts.scram);

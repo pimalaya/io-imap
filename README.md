@@ -5,7 +5,7 @@ IMAP client and server library for Rust
 This library is composed of 2 layers, all no_std, and an I/O-free server session:
 
 - Low-level **I/O-free** coroutines (`client` feature, enabled by default): `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole IMAP logic, asking their host to read, write, connect and tag
-- High-level **commands** (`client` feature): `ImapRun` and `ImapRunAsync`, io-free's runners extended with the IMAP commands, called on the application's `app!` catalogue, with `ImapBodyRun` for the streamed bodies and `ImapWatchRun` for the mailbox watch; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- High-level **commands** (`client` feature): `ImapRun` and `ImapRunAsync`, io-free's runners extended with the IMAP commands, called on the application's `app!` catalogue, with `ImapBodyRun` for the streamed bodies and `ImapWatchRun` for the mailbox watch; the sockets, TLS and proxy belong to its net module, the random bytes of a SCRAM nonce left empty to its random module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships them)
 - **I/O-free server session** (`server` feature): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
 
 ## Table of contents
@@ -65,7 +65,7 @@ This library is composed of 2 layers, all no_std, and an I/O-free server session
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, io-imap's `tag` module beside its net module, then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
+An application declares its catalogue once with io-free's `app!`, io-imap's `tag` module beside its net and random modules, then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
 
 ```rust,ignore
 use io_imap::{client::ImapRun, session::ImapSessionTransport};
@@ -73,6 +73,7 @@ use io_imap::{client::ImapRun, session::ImapSessionTransport};
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
     tag: io_imap::tag;
 }
 

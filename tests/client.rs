@@ -151,37 +151,102 @@ fn a_session_failing_to_start_closes_its_stream() {
     assert_eq!(app.modules.net.seen[1], "close 0");
 }
 
-/// SCRAM credentials with no client nonce fail the open before the net
-/// module is asked anything, the nonce never reaching the wire.
+/// SCRAM credentials with no client nonce open a session with one drawn
+/// from the catalogue's random module: 18 bytes in base64, carried by the
+/// client-first-message.
 #[cfg(feature = "scram")]
 #[test]
-fn an_empty_scram_nonce_fails_the_open_before_connecting() {
-    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+fn an_empty_scram_nonce_is_drawn_from_the_random_module() {
+    use base64_codec::codec::Base64Codec;
 
     let mut app = blocking::App::new(&());
     let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n";
+    app.modules
+        .net
+        .script([greeting.as_slice(), b"A1 NO denied\r\n"]);
+
+    let opened = app.imap_session_open(&transport(), Some(scram()), Default::default());
+    let err = opened.unwrap_err();
+
+    let mut client_first = Vec::new();
+    let bare = b"n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR";
+    Base64Codec::default().encode_vec(bare, &mut client_first);
+    let mut command = b"A1 AUTHENTICATE SCRAM-SHA-256 ".to_vec();
+    command.extend(client_first);
+    command.extend(b"\r\n");
+
+    assert!(!err.is_connection_lost(), "{err:?}");
+    assert_eq!(app.modules.random.asked, [18]);
+    assert_eq!(
+        String::from_utf8_lossy(&app.modules.net.written()),
+        String::from_utf8_lossy(&command)
+    );
+}
+
+/// The same, run by `imap_authenticate` on a session opened without
+/// credentials.
+#[cfg(feature = "scram")]
+#[test]
+fn an_empty_scram_nonce_is_drawn_on_authenticate() {
+    let mut app = blocking::App::new(&());
+    let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256] ready\r\n";
+    app.modules
+        .net
+        .script([greeting.as_slice(), b"A1 NO denied\r\n"]);
+
+    let (mut session, _) = app
+        .imap_session_open(&transport(), None, Default::default())
+        .unwrap();
+    let authenticated = app.imap_authenticate(&mut session, scram(), Default::default());
+
+    assert!(authenticated.is_err(), "{authenticated:?}");
+    assert_eq!(app.modules.random.asked, [18]);
+    assert_eq!(
+        app.modules.net.written(),
+        b"A1 AUTHENTICATE SCRAM-SHA-256\r\n"
+    );
+}
+
+/// A random module failing fails the SCRAM exchange before AUTHENTICATE
+/// is written: the session start fails and its stream is closed.
+#[cfg(feature = "scram")]
+#[test]
+fn a_random_module_failing_writes_no_authenticate() {
+    use io_free::random::RandomError;
+
+    let mut app = blocking::App::new(&());
+    app.modules.random.unavailable = true;
+    let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n";
     app.modules.net.script([greeting.as_slice()]);
 
-    let sasl = Sasl::ScramSha256(SaslScramCreds {
-        username: String::from("alice"),
-        password: SecretString::from("secret"),
-        nonce: Vec::new(),
-        channel_binding: SaslGs2ChannelBinding::Unsupported,
-    });
-    let opened = app.imap_session_open(&transport(), Some(sasl), Default::default());
+    let opened = app.imap_session_open(&transport(), Some(scram()), Default::default());
     let err = opened.unwrap_err();
 
     assert!(
         matches!(
             err,
             ImapClientError::SessionOpen(ImapSessionOpenError::AuthScramSha256(
-                ImapAuthScramSha256Error::EmptyNonce
+                ImapAuthScramSha256Error::Random(RandomError::Unavailable)
             ))
         ),
         "{err:?}"
     );
-    assert!(app.modules.net.seen.is_empty());
+    assert!(!err.is_connection_lost(), "{err:?}");
     assert!(app.modules.net.written().is_empty());
+    assert_eq!(app.modules.net.seen[1], "close 0");
+}
+
+/// SCRAM-SHA-256 credentials with no client nonce.
+#[cfg(feature = "scram")]
+fn scram() -> Sasl {
+    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+    Sasl::ScramSha256(SaslScramCreds {
+        username: String::from("alice"),
+        password: SecretString::from("secret"),
+        nonce: Vec::new(),
+        channel_binding: SaslGs2ChannelBinding::Unsupported,
+    })
 }
 
 /// A command failing on its stream loses the session: the commands

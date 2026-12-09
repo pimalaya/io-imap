@@ -42,6 +42,7 @@ use io_free::{
     io::*,
     net::{connect::*, tls::*, *},
     pump::*,
+    random::*,
     time::*,
     vocab,
 };
@@ -68,6 +69,7 @@ vocab! {
         Connect(NetConnect),
         TlsUpgrade(NetTlsUpgrade),
         Tag(ImapTagNext),
+        Random(RandomBytes),
         Now(TimeNow),
         Sleep(TimeSleep),
         Emit(ImapMailboxWatchEmit),
@@ -159,6 +161,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             AppYield::Connect(_) => answer.fail::<NetConnect>(implicit_tls_only()),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(implicit_tls_only()),
             AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
+            AppYield::Random(len) => answer.reply(AppOutput::Random(random_bytes(len))),
             AppYield::Read(NetReadParams { handle, timeout }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;
                 let read = stream.read(answer.spare(handle)?);
@@ -235,4 +238,15 @@ async fn read_within(
 /// the implicit TLS of an `imaps://` session only.
 fn implicit_tls_only() -> NetError {
     NetError::failed(io::Error::other("only implicit TLS is answered here"))
+}
+
+/// Draws `len` bytes from the secure source of the TLS provider, for a
+/// SCRAM client nonce left empty.
+fn random_bytes(len: usize) -> Result<Vec<u8>, RandomError> {
+    let mut bytes = vec![0; len];
+    let random = rustls::crypto::ring::default_provider().secure_random;
+    random
+        .fill(&mut bytes)
+        .map_err(|_| RandomError::Unavailable)?;
+    Ok(bytes)
 }

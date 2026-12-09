@@ -170,26 +170,37 @@ pub mod watch {
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
     time: io_free_hosts::time::std;
     tag: io_imap::tag;
     body: crate::common::body;
     watch: crate::common::watch;
 }
 
+/// The configuration of the live tests: the net view alone, shared with
+/// the net module.
+pub struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 /// The network settings of the live tests: the default TLS, the
 /// system's proxy, every socket operation bounded.
-pub fn view() -> NetView {
-    NetView {
+pub fn view() -> Config {
+    Config(Arc::new(NetView {
         connect_timeout: Some(TIMEOUT),
         read_timeout: Some(TIMEOUT),
         write_timeout: Some(TIMEOUT),
         ..Default::default()
-    }
+    }))
 }
 
 /// A catalogue on `view`, its read buffers growing past the largest
 /// response a command reads, so that one too long fails in its coroutine.
-pub fn app(view: &NetView) -> App<'_> {
+pub fn app(view: &Config) -> App<'static> {
     let mut app = App::new(view);
     app.buffers = ReadBuffers::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN);
     app
@@ -197,11 +208,11 @@ pub fn app(view: &NetView) -> App<'_> {
 
 /// Opens a session on `url`, authenticated with `sasl`, on a catalogue
 /// of its own.
-pub fn open<'a>(
-    view: &'a NetView,
+pub fn open(
+    view: &Config,
     url: &Url,
     sasl: Option<Sasl>,
-) -> Result<(App<'a>, ImapSession, Vec<Capability<'static>>), ImapClientError> {
+) -> Result<(App<'static>, ImapSession, Vec<Capability<'static>>), ImapClientError> {
     let transport = ImapSessionTransport::from_url(url)?;
     let mut app = app(view);
     let (session, capabilities) = app.imap_session_open(&transport, sasl, Default::default())?;

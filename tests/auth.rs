@@ -317,15 +317,30 @@ mod auth_scram_sha_256 {
         ));
     }
 
+    /// A client nonce left empty is drawn from the host's random bytes
+    /// before anything is written: 18 of them in base64, which the
+    /// client-first-message carries.
     #[test]
-    fn empty_nonce_is_refused() {
+    fn an_empty_nonce_is_drawn_from_the_host() {
         let creds = SaslScramCreds {
             nonce: Vec::new(),
             ..creds()
         };
-        let res = scram(creds, Default::default(), &[]);
+        let client_first = encode("n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR");
+        let command = format!("A1 AUTHENTICATE SCRAM-SHA-256 {client_first}\r\n");
+        let steps = [Write(command.as_bytes()), Read(b"A1 NO denied\r\n")];
+        let err = scram(creds, ir(), &steps).unwrap_err();
 
-        assert!(matches!(res, Err(ImapAuthScramSha256Error::EmptyNonce)));
+        assert!(
+            matches!(
+                err,
+                ImapAuthScramSha256Error::Command(ImapCommandError {
+                    failure: ImapCommandFailure::No(_),
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

@@ -624,6 +624,7 @@ version = "0.1.0"
 name = "io-free-hosts"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "io-free",
  "io-http",
  "io-socks",
@@ -1924,3 +1925,63 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "io-gcal"
+version = "0.6.0"
+
+[[patch.unused]]
+name = "io-gmail"
+version = "0.10.0"
+
+[[patch.unused]]
+name = "io-gpeople"
+version = "0.9.1"
+
+[[patch.unused]]
+name = "io-gtasks"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "io-jmap"
+version = "0.11.1"
+
+[[patch.unused]]
+name = "io-maildir"
+version = "0.5.0"
+
+[[patch.unused]]
+name = "io-managesieve"
+version = "0.6.0"
+
+[[patch.unused]]
+name = "io-mbox"
+version = "0.2.0"
+
+[[patch.unused]]
+name = "io-msgraph"
+version = "0.11.1"
+
+[[patch.unused]]
+name = "io-pim-discovery"
+version = "0.15.0"
+
+[[patch.unused]]
+name = "io-pimdir"
+version = "1.0.0"
+
+[[patch.unused]]
+name = "io-smtp"
+version = "0.10.0"
+
+[[patch.unused]]
+name = "io-vdir"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "io-webdav"
+version = "0.14.0"
+
+[[patch.unused]]
+name = "pimalaya-config"
+version = "0.6.0"
