@@ -42,10 +42,11 @@ use imap_codec::{
 use io_free::{
     io::Io,
     net::{Handle, NetError},
+    random::RandomError,
 };
 use log::{debug, trace};
 
-use crate::coroutine::{ImapIo, ImapTagNext};
+use crate::coroutine::{ImapIo, imap_tag_next};
 
 /// Largest number of octets of one response, by default: 100 MiB.
 ///
@@ -75,6 +76,9 @@ pub enum ImapSendError {
     /// The stream is then mid-exchange, an interruption included: close
     /// it.
     Net(NetError),
+    /// The host gave no random octets for the tag of the command, which
+    /// was then never sent: the stream is untouched.
+    Random(RandomError),
 }
 
 impl ImapSendError {
@@ -101,6 +105,7 @@ impl fmt::Display for ImapSendError {
                 budget.responses, budget.octets
             ),
             Self::Net(_) => f.write_str("IMAP command failed"),
+            Self::Random(_) => f.write_str("Draw IMAP command tag error"),
         }
     }
 }
@@ -109,6 +114,7 @@ impl Error for ImapSendError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Net(err) => Some(err),
+            Self::Random(err) => Some(err),
             _ => None,
         }
     }
@@ -353,7 +359,7 @@ pub async fn imap_send_with<V: ImapIo>(
     budget: ImapSendBudget,
 ) -> Result<ImapSendOutput, ImapSendError> {
     let logout = matches!(body, CommandBody::Logout);
-    let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
+    let tag = imap_tag_next(io).await.map_err(ImapSendError::Random)?;
 
     let command = Command {
         tag: tag.clone(),

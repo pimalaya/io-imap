@@ -20,7 +20,6 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5161::enable::imap_extension_enable,
-//!     tag::ImapTags,
 //!     types::{
 //!         core::Vec1,
 //!         extensions::enable::CapabilityEnable,
@@ -28,7 +27,6 @@
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let caps = Vec1::try_from(vec![CapabilityEnable::CondStore]).unwrap();
 //! let io = Io::<Imap>::new();
@@ -42,8 +40,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -55,7 +55,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("ENABLE only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "ENABLE only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,

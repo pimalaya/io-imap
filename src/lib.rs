@@ -6,7 +6,7 @@
 //!
 //! I/O-free IMAP client coroutines and server session built on
 //! [imap-codec](https://docs.rs/imap-codec): every command exchange is an
-//! `async fn` asking its host for tags, reads and writes instead of
+//! `async fn` asking its host for reads, writes and random octets instead of
 //! performing I/O itself, on the [io-free](io_free) core, so the
 //! application's catalogue owns the sockets and runs the coroutine.
 //! imap-codec is re-exported as [`codec`], with imap-types as [`types`],
@@ -33,7 +33,7 @@
 //! surface as parameters and response fields of the [`rfc3501`]
 //! select, examine and fetch coroutines, and power [`watch`]. Code
 //! spanning several RFC modules lives at the crate root: [`send`],
-//! [`session`], [`watch`], [`body`], [`tag`], [`client`] and [`coroutine`].
+//! [`session`], [`watch`], [`body`], [`client`] and [`coroutine`].
 //!
 //! Public functions follow the Imap-Target-Verb naming scheme in snake
 //! case (`imap_mailbox_create`, `imap_message_fetch_stream`), their
@@ -46,27 +46,27 @@
 //! `async fn` taking an [`Io`](io_free::io::Io) token and the
 //! [`Handle`](io_free::net::Handle) of the stream it runs on, and asking
 //! its host requests instead of performing I/O: network reads and writes,
-//! [`coroutine::ImapTagNext`], the tag of each command, and the random
-//! bytes of a SCRAM client nonce left empty. The [`coroutine::ImapIo`],
-//! [`coroutine::ImapAuthenticateIo`] and [`coroutine::ImapSessionIo`]
-//! bounds name what they ask, so they run over the [`coroutine::Imap`]
-//! vocabulary or over any application vocabulary holding those requests:
-//! one host answers IMAP and the application's other protocols in one
-//! match.
+//! and random bytes, which the tag of each command is drawn from, and a
+//! SCRAM client nonce left empty. The [`coroutine::ImapIo`] and
+//! [`coroutine::ImapSessionIo`] bounds name what they ask, so they run
+//! over the [`coroutine::Imap`] vocabulary or over any application
+//! vocabulary holding those requests: one host answers IMAP and the
+//! application's other protocols in one match.
 //!
-//! Coroutines never generate tags nor draw random bytes themselves, which
-//! keeps the core free of std; only raw commands carry the tags their
-//! caller wrote. The bytes a host reads stay in its read buffer, lent to the
-//! coroutines: an exchange consumes the responses of its own command, and
-//! the bytes past them reach the next one on the stream.
+//! Coroutines never draw random bytes themselves, which keeps the core
+//! free of std, and keep no state between commands; only raw commands
+//! carry the tags their caller wrote. The bytes a host reads stay in its
+//! read buffer, lent to the coroutines: an exchange consumes the
+//! responses of its own command, and the bytes past them reach the next
+//! one on the stream.
 //!
 //! ## The command exchange
 //!
-//! Every command goes through one exchange, [`send::imap_send`]: it asks
-//! the tag, serialises the command through imap-codec (a synchronising
-//! literal waiting for the server's continuation request, each literal
-//! written as a request of its own, uncopied), then collects the
-//! response: data and untagged status lines accumulate, the tagged
+//! Every command goes through one exchange, [`send::imap_send`]: it
+//! draws its tag, serialises the command through imap-codec (a
+//! synchronising literal waiting for the server's continuation request,
+//! each literal written as a request of its own, uncopied), then collects
+//! the response: data and untagged status lines accumulate, the tagged
 //! completion of its own command, a BYE or a continuation request ends
 //! it, and undecodable untagged lines and the tagged completions of other
 //! commands are skipped. A FETCH line that does not decode is split into
@@ -112,7 +112,7 @@
 //! and an authenticated session: the connection, the optional STARTTLS
 //! upgrade, the greeting, PREAUTH detection, the SASL-IR policy and the
 //! SASL exchange. It asks transport requests (connect this socket,
-//! upgrade that one) alongside the usual tag, read and write requests, so
+//! upgrade that one) alongside the usual random, read and write requests, so
 //! a host on any runtime answers them with its own sockets and inherits
 //! the ordering and the provider quirks. It runs
 //! [`session::imap_session_connect`], then [`session::imap_session_start`]
@@ -135,11 +135,11 @@
 //! ## The commands
 //!
 //! The crate ships no client. An application declares its catalogue with
-//! io-free's `app!`, a net module, a random module and the [`tag`] module
-//! among its modules, and runs the commands of the extension traits of
-//! [`client`] on it, blocking or as `Send` futures: [`client::ImapRun`] opens a
-//! session and runs its commands, [`client::ImapBodyRun`] streams message
-//! bodies through the catalogue's [`body`] module, and
+//! io-free's `app!`, a net module and a random module among its modules,
+//! and runs the commands of the extension traits of [`client`] on it,
+//! blocking or as `Send` futures: [`client::ImapRun`] opens a session and
+//! runs its commands, [`client::ImapBodyRun`] streams message bodies
+//! through the catalogue's [`body`] module, and
 //! [`client::ImapWatchRun`] watches a mailbox, its events handed to the
 //! catalogue's module of the [`watch::ImapMailboxWatch`] slot.
 //!
@@ -219,9 +219,6 @@ pub mod server;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod session;
-#[cfg(feature = "client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
-pub mod tag;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod watch;

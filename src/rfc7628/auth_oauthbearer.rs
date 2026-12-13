@@ -35,11 +35,9 @@
 //!     rfc7628::auth_oauthbearer::{
 //!         ImapAuthOauthbearerOptions, imap_auth_oauthbearer,
 //!     },
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let io = Io::<Imap>::new();
 //! let coroutine = pin!(imap_auth_oauthbearer(
@@ -60,8 +58,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -73,7 +73,7 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
-//!                 "the command only asks tags, reads and writes"
+//!                 "the command only asks random octets, reads and writes"
 //!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,

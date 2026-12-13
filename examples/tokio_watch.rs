@@ -46,10 +46,7 @@ use io_free::{
     time::*,
     vocab,
 };
-use io_imap::{
-    coroutine::ImapTagNext, rfc2177::idle::imap_idle_done, session::*, tag::ImapTags,
-    types::mailbox::Mailbox, watch::*,
-};
+use io_imap::{rfc2177::idle::imap_idle_done, session::*, types::mailbox::Mailbox, watch::*};
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use rustls::{ClientConfig, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
@@ -68,7 +65,6 @@ vocab! {
         Write(NetWrite),
         Connect(NetConnect),
         TlsUpgrade(NetTlsUpgrade),
-        Tag(ImapTagNext),
         Random(RandomBytes),
         Now(TimeNow),
         Sleep(TimeSleep),
@@ -132,7 +128,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
     let mut pump = Pump::<App, _, _>::new(program, &mut buffer);
-    let mut tags = ImapTags::default();
     let mut stream = None;
     let mut stopping = false;
     let start = Instant::now();
@@ -160,7 +155,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             AppYield::Connect(_) => answer.fail::<NetConnect>(implicit_tls_only()),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(implicit_tls_only()),
-            AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
             AppYield::Random(len) => answer.reply(AppOutput::Random(random_bytes(len))),
             AppYield::Read(NetReadParams { handle, timeout }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;

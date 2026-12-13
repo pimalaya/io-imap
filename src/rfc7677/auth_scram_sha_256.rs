@@ -39,14 +39,12 @@
 //!     rfc7677::auth_scram_sha_256::{
 //!         ImapAuthScramSha256Options, imap_auth_scram_sha256,
 //!     },
-//!     tag::ImapTags,
 //! };
 //! use io_sasl::{
 //!     rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let creds = SaslScramCreds {
 //!     username: "alice".into(),
@@ -71,8 +69,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -84,7 +84,7 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
-//!                 "the command only asks tags, reads and writes"
+//!                 "the command only asks random octets, reads and writes"
 //!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
@@ -115,7 +115,7 @@ use io_sasl::{
 };
 
 use crate::{
-    coroutine::ImapAuthenticateIo,
+    coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
     sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
@@ -277,7 +277,7 @@ pub struct ImapAuthScramSha256Options {
 /// Depending on `opts.initial_request`, the client-first-message goes
 /// inline with the AUTHENTICATE command (SASL-IR) or is uploaded after
 /// the server challenge.
-pub async fn imap_auth_scram_sha256<V: ImapAuthenticateIo>(
+pub async fn imap_auth_scram_sha256<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     mut creds: SaslScramCreds,

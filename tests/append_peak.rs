@@ -21,9 +21,8 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_imap::{
-    coroutine::{Imap, ImapOutput, ImapYield},
+    coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
     rfc3501::append::{ImapMessageAppendOptions, imap_message_append},
-    types::core::Tag,
 };
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -87,7 +86,6 @@ fn buffered_append_adds_one_copy_of_the_message() {
 
     let message = vec![b'x'; LEN];
     let mailbox = "INBOX".try_into().expect("valid mailbox");
-    let tag = Tag::try_from("A1").unwrap();
     let mut buffer = ReadBuffer::new(1024, 1024);
     let mut replies: VecDeque<&[u8]> = VecDeque::from([b"+ go\r\n".as_slice(), b"A1 OK done\r\n"]);
 
@@ -98,7 +96,7 @@ fn buffered_append_adds_one_copy_of_the_message() {
     let opts = ImapMessageAppendOptions::default();
     let append = pin!(imap_message_append(io, Handle(0), mailbox, &message, opts));
     let mut pump = Pump::<Imap, _, _>::new(append, &mut buffer);
-    let mut tag = Some(tag);
+    let mut tags = 0;
     let mut written = 0;
 
     loop {
@@ -107,9 +105,12 @@ fn buffered_append_adds_one_copy_of_the_message() {
                 request,
                 mut answer,
             } => match request {
-                ImapYield::Tag(()) => {
-                    let tag = tag.take().expect("one command, one tag");
-                    answer.reply(ImapOutput::Tag(tag));
+                ImapYield::Random(len) => {
+                    assert_eq!(len, IMAP_TAG_LEN, "APPEND draws one tag only");
+                    assert_eq!(tags, 0, "one command, one tag");
+                    tags += 1u64;
+                    let octets = tags.to_be_bytes().to_vec();
+                    answer.reply(ImapOutput::Random(Ok(octets)));
                 }
                 ImapYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
                     written += bytes.len();
@@ -122,7 +123,7 @@ fn buffered_append_adds_one_copy_of_the_message() {
                     spare[..reply.len()].copy_from_slice(reply);
                     answer.filled(handle, reply.len());
                 }
-                _ => unreachable!("APPEND only tags, reads and writes"),
+                _ => unreachable!("APPEND only draws tags, reads and writes"),
             },
             PumpState::Complete(Ok(_)) => break,
             PumpState::Complete(Err(err)) => panic!("{err}"),

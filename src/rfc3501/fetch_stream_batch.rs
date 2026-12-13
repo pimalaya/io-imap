@@ -48,7 +48,6 @@
 //!     vocab,
 //! };
 //! use io_imap::{
-//!     coroutine::ImapTagNext,
 //!     rfc3501::{
 //!         fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
 //!         fetch_stream_batch::{
@@ -57,7 +56,6 @@
 //!             imap_message_fetch_stream_batch,
 //!         },
 //!     },
-//!     tag::ImapTags,
 //!     types::sequence::SequenceSet,
 //! };
 //!
@@ -65,7 +63,7 @@
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Tag(ImapTagNext),
+//!         Random(io_free::random::RandomBytes),
 //!         Start(ImapMessageBodyStart),
 //!         Chunk(ImapMessageBodyChunk),
 //!         Stream(ImapMessageBodyStream),
@@ -75,7 +73,6 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = ImapTags::default();
 //!     let mut sink: Option<File> = None;
 //!
 //!     let set: SequenceSet = "1:*".try_into().unwrap();
@@ -99,8 +96,10 @@
 //!                 request,
 //!                 mut answer,
 //!             } => match request {
-//!                 AppYield::Tag(()) => {
-//!                     answer.reply(AppOutput::Tag(tags.generate()))
+//!                 AppYield::Random(len) => {
+//!                     let mut bytes = vec![0; len];
+//!                     getrandom::fill(&mut bytes).unwrap();
+//!                     answer.reply(AppOutput::Random(Ok(bytes)));
 //!                 }
 //!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                     stream.write_all(&bytes).unwrap();
@@ -165,6 +164,7 @@ use imap_codec::imap_types::{
 use io_free::{
     io::Io,
     net::{Handle, NetError},
+    random::RandomError,
     vocab::Yields,
 };
 use log::{debug, trace};
@@ -220,6 +220,9 @@ pub enum ImapMessageFetchStreamBatchError {
     ///
     /// The stream is then mid-exchange: close it.
     Net(NetError),
+    /// The host gave no random octets for the tag of the command, which
+    /// was then never sent.
+    Random(RandomError),
 }
 
 impl ImapMessageFetchStreamBatchError {
@@ -234,15 +237,16 @@ impl ImapMessageFetchStreamBatchError {
             | Self::LineTooLong(_)
             | Self::LiteralTooLong { .. }
             | Self::UidRepeated(_)
-            | Self::Net(_) => None,
+            | Self::Net(_)
+            | Self::Random(_) => None,
         }
     }
 
     /// Whether the stream is left closed or inside a response: every
-    /// failure but a NO or a BAD.
+    /// failure but a NO, a BAD or a tag never drawn.
     pub(crate) fn ends_session(&self) -> bool {
         match self {
-            Self::No(_) | Self::Bad(_) => false,
+            Self::No(_) | Self::Bad(_) | Self::Random(_) => false,
             Self::Bye(_)
             | Self::MissingTagged
             | Self::ShortBody
@@ -281,7 +285,7 @@ impl fmt::Display for ImapMessageFetchStreamBatchError {
             Self::UidRepeated(uid) => {
                 write!(f, "IMAP batched FETCH failed: body of UID {uid} sent twice")
             }
-            Self::Net(_) => f.write_str("IMAP batched FETCH failed"),
+            Self::Net(_) | Self::Random(_) => f.write_str("IMAP batched FETCH failed"),
         }
     }
 }
@@ -290,6 +294,7 @@ impl Error for ImapMessageFetchStreamBatchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Net(err) => Some(err),
+            Self::Random(err) => Some(err),
             _ => None,
         }
     }
@@ -305,6 +310,7 @@ impl From<ImapFetchBodyError> for ImapMessageFetchStreamBatchError {
             ImapFetchBodyError::ShortBody => Self::ShortBody,
             ImapFetchBodyError::LineTooLong(max) => Self::LineTooLong(max),
             ImapFetchBodyError::Net(err) => Self::Net(err),
+            ImapFetchBodyError::Random(err) => Self::Random(err),
         }
     }
 }

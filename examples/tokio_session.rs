@@ -273,7 +273,6 @@ mod random {
 io_free::app_async! {
     net: crate::net;
     random: crate::random;
-    tag: io_imap::tag;
 }
 
 #[tokio::main]

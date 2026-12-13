@@ -7,15 +7,28 @@ capability: coroutines
 
 ## Requirements
 
-### Requirement: Command tags come from the caller
+### Requirement: Command tags are drawn
 
-Before each tagged command, a coroutine SHALL ask the tag request `ImapTagNext` and build the command from the tag the host replies, a typed `Tag` that can be neither missing nor invalid. An application's catalogue SHALL answer it from its tag module (see "Tags come from the tag module", commands).
+Before each tagged command, a coroutine SHALL draw its tag: it asks the host `coroutine::IMAP_TAG_LEN` (8) random octets with io-free's `RandomBytes` and builds the command from `A` followed by those octets read as a big-endian integer, in decimal, a typed `Tag` that can be neither missing nor invalid. No coroutine, module nor catalogue SHALL keep a tag count: RFC 3501 §2.2.1 asks a different tag for each command of a connection, and two draws of 64 bits never meet in practice.
+
+A host giving no octets, or fewer than asked, SHALL fail the command before a byte of it is written, the random error as its source, giving no status and losing no connection: `send::ImapSendError::Random` on the command exchange, and the `Random` variant of `ImapStartTlsError`, `ImapMessageFetchStreamError` and `ImapMessageFetchStreamBatchError` for the exchanges drawing their tag themselves.
 
 #### Scenario: Chained command
 
 - **GIVEN** an AUTHENTICATE completing on the bytes it read, and a CAPABILITY chained after it
 - **WHEN** the exchange of the CAPABILITY starts
-- **THEN** it asks the tag request instead of reading those bytes as its tag
+- **THEN** it draws its tag instead of reading those bytes as its tag
+
+#### Scenario: The form of a tag
+
+- **WHEN** the host answers the draw with eight octets `0xff`
+- **THEN** the tag is `A18446744073709551615`
+
+#### Scenario: A tag never drawn
+
+- **GIVEN** a session whose random module has no source
+- **WHEN** a NOOP runs on it
+- **THEN** it fails reading `IMAP NOOP failed`, `Draw IMAP command tag error`, `No secure source of random bytes on the host`, nothing is written, the session is kept, and the next NOOP, its tag drawn, runs
 
 ### Requirement: The bare core is no_std
 
@@ -322,11 +335,11 @@ AUTHENTICATE PLAIN and SCRAM-SHA-256 SHALL send, or derive from, the SASLprep fo
 
 ### Requirement: Coroutines on io-free
 
-Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, the tag request, and for authenticating the random bytes of a SCRAM nonce), with no transport nor source of randomness of its own. `coroutine::ImapIo` SHALL bound the commands, `coroutine::ImapAuthenticateIo` (`ImapIo` and io-free's `RandomIo`, whatever the features) AUTHENTICATE and its mechanisms, `coroutine::ImapSessionIo` (`ImapAuthenticateIo`, the connect and the TLS upgrade) the session opening.
+Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, and the random octets of each tag and of a SCRAM nonce left empty), with no transport nor source of randomness of its own. `coroutine::ImapIo` (the reads, the writes and io-free's `RandomIo`, whatever the features) SHALL bound the commands, AUTHENTICATE and its mechanisms included, `coroutine::ImapSessionIo` (`ImapIo`, the connect and the TLS upgrade) the session opening.
 
 #### Scenario: One host for IMAP and SMTP
 
-- **GIVEN** an application vocabulary embedding io-free's network group and IMAP's tag request
+- **GIVEN** an application vocabulary embedding io-free's network group and its random request
 - **WHEN** an IMAP and an SMTP coroutine run over it
 - **THEN** one host answers both
 
@@ -366,11 +379,11 @@ Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOve
 
 ### Requirement: One vocabulary over io-free's network group
 
-`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside the tag request and io-free's `RandomBytes` (`Random`), for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo`, `ImapAuthenticateIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
+`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside io-free's `RandomBytes` (`Random`), for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
 
 #### Scenario: A coroutine on a catalogue
 
-- **GIVEN** an application's catalogue holding a net module, a random module and the tag module
+- **GIVEN** an application's catalogue holding a net module and a random module
 - **WHEN** a command runs on it
 - **THEN** its coroutine runs over the catalogue's vocabulary, not over `Imap`
 

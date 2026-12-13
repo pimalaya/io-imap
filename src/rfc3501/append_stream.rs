@@ -32,28 +32,25 @@
 //!     vocab,
 //! };
 //! use io_imap::{
-//!     coroutine::ImapTagNext,
 //!     rfc3501::{
 //!         append::ImapMessageAppendOptions,
 //!         append_stream::{
 //!             ImapMessageBodyWrite, imap_message_append_stream,
 //!         },
 //!     },
-//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Tag(ImapTagNext),
+//!         Random(io_free::random::RandomBytes),
 //!         Body(ImapMessageBodyWrite),
 //!     }
 //! }
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = ImapTags::default();
 //!
 //!     let message: &[u8] = b"From: a@b\r\nSubject: hi\r\n\r\nhello";
 //!     let mut source = message;
@@ -77,8 +74,10 @@
 //!                 request,
 //!                 mut answer,
 //!             } => match request {
-//!                 AppYield::Tag(()) => {
-//!                     answer.reply(AppOutput::Tag(tags.generate()))
+//!                 AppYield::Random(len) => {
+//!                     let mut bytes = vec![0; len];
+//!                     getrandom::fill(&mut bytes).unwrap();
+//!                     answer.reply(AppOutput::Random(Ok(bytes)));
 //!                 }
 //!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                     stream.write_all(&bytes).unwrap();
@@ -137,7 +136,7 @@ use io_free::{
 use log::{debug, trace};
 
 use crate::{
-    coroutine::{ImapIo, ImapTagNext},
+    coroutine::{ImapIo, imap_tag_next},
     rfc3501::{
         append::{ImapMessageAppendOptions, ImapMessageAppendOutput},
         fetch_stream::imap_body_request,
@@ -264,7 +263,9 @@ pub async fn imap_message_append_stream<V: ImapMessageAppendStreamIo>(
     };
     let broken = |err| failed(ImapCommandFailure::Send(err));
 
-    let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
+    let tag = imap_tag_next(io)
+        .await
+        .map_err(|err| broken(ImapSendError::Random(err)))?;
     let command = Command {
         tag: tag.clone(),
         body,

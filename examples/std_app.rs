@@ -70,7 +70,6 @@ io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
     random: io_free_hosts::random;
-    tag: io_imap::tag;
     body: crate::body;
 }
 

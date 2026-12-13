@@ -1,15 +1,15 @@
 //! # Scripted hosts
 //!
-//! Hosts running coroutines with no socket, tags answered `A1`, `A2` and so
-//! on, random bytes 0, 1, 2 and so on. [`Scripted`] checks each network
+//! Hosts running coroutines with no socket, the random octets of a tag
+//! drawn so that it reads `A1`, `A2` and so on ([`draw`]), any other
+//! random bytes 0, 1, 2 and so on. [`Scripted`] checks each network
 //! request against the next step of a script; [`Host`] answers each read
 //! with the next canned chunk, then with the end of the stream, and
 //! records every write. [`stream`] adds the body requests.
 //!
 //! The test catalogues, [`blocking`] and [`futures`], run the commands of
 //! the extension traits over the scripted modules ([`net`], [`random`],
-//! [`body`], [`watch`], [`time`]) and io-imap's [`tag`](io_imap::tag)
-//! module.
+//! [`body`], [`watch`], [`time`]).
 //!
 //! A canned read larger than the free space of the buffer is handed over in
 //! as many reads as it takes. Each test binary uses only some of it.
@@ -38,9 +38,8 @@ use io_free::{
 };
 use io_imap::{
     client::ImapSession,
-    coroutine::{Imap, ImapOutput, ImapYield},
+    coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
     send::IMAP_MAX_MESSAGE_LEN,
-    types::core::Tag,
 };
 
 /// The handle every scripted connection gets.
@@ -51,7 +50,6 @@ pub mod blocking {
     io_free::app! {
         net: crate::scripted::net;
         random: crate::scripted::random;
-        tag: io_imap::tag;
         body: crate::scripted::body;
         watch: crate::scripted::watch;
         time: crate::scripted::time;
@@ -63,7 +61,6 @@ pub mod futures {
     io_free::app_async! {
         net: crate::scripted::net;
         random: crate::scripted::random;
-        tag: io_imap::tag;
         body: crate::scripted::body;
         watch: crate::scripted::watch;
         time: crate::scripted::time;
@@ -140,19 +137,10 @@ impl<'a> Scripted<'a> {
         loop {
             let (ask, mut answer) = match pump.resume() {
                 PumpState::Yielded {
-                    request: ImapYield::Tag(()),
-                    answer,
-                } => {
-                    *tags += 1;
-                    let tag = Tag::try_from(format!("A{tags}")).unwrap();
-                    answer.reply(ImapOutput::Tag(tag));
-                    continue;
-                }
-                PumpState::Yielded {
                     request: ImapYield::Random(len),
                     answer,
                 } => {
-                    answer.reply(ImapOutput::Random(Ok(counting(len))));
+                    answer.reply(ImapOutput::Random(Ok(draw(tags, len))));
                     continue;
                 }
                 PumpState::Yielded {
@@ -284,12 +272,9 @@ impl Host {
             };
 
             match request {
-                ImapYield::Tag(()) => {
-                    self.tags += 1;
-                    let tag = Tag::try_from(format!("A{}", self.tags)).unwrap();
-                    answer.reply(ImapOutput::Tag(tag));
+                ImapYield::Random(len) => {
+                    answer.reply(ImapOutput::Random(Ok(draw(&mut self.tags, len))))
                 }
-                ImapYield::Random(len) => answer.reply(ImapOutput::Random(Ok(counting(len)))),
                 ImapYield::Net(NetYield::Write(params)) => {
                     self.writes.push(params.bytes);
                     answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
@@ -418,6 +403,19 @@ fn escape(bytes: &[u8]) -> String {
 
 /// The random bytes a hand-pumped host gives: 0, 1, 2 and so on, as the
 /// random module of the catalogues does.
+/// The random octets of a script: a draw of [`IMAP_TAG_LEN`] octets is a
+/// tag's, counted in `tags` and read back as `A1`, `A2` and so on, and
+/// any other the bytes 0, 1, 2 and so on.
+pub fn draw(tags: &mut usize, len: usize) -> Vec<u8> {
+    match len {
+        IMAP_TAG_LEN => {
+            *tags += 1;
+            (*tags as u64).to_be_bytes().to_vec()
+        }
+        len => counting(len),
+    }
+}
+
 fn counting(len: usize) -> Vec<u8> {
     (0..len).map(|n| n as u8).collect()
 }

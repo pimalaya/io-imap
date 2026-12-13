@@ -44,10 +44,8 @@ use io_free::{
     vocab,
 };
 use io_imap::{
-    coroutine::ImapTagNext,
     rfc3501::{fetch_stream::*, select::*},
     session::*,
-    tag::ImapTags,
     types::mailbox::Mailbox,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
@@ -66,7 +64,6 @@ vocab! {
         Write(NetWrite),
         Connect(NetConnect),
         TlsUpgrade(NetTlsUpgrade),
-        Tag(ImapTagNext),
         Random(RandomBytes),
         Chunk(ImapMessageBodyChunk),
         Stream(ImapMessageBodyStream),
@@ -130,7 +127,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sink = File::create(&path).await?;
     let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
     let mut pump = Pump::<App, _, _>::new(program, &mut buffer);
-    let mut tags = ImapTags::default();
     let mut stream = None;
     let mut copy = vec![0u8; BODY_COPY_BUFFER_SIZE];
 
@@ -157,7 +153,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             AppYield::Connect(_) => answer.fail::<NetConnect>(implicit_tls_only()),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(implicit_tls_only()),
-            AppYield::Tag(()) => answer.reply(AppOutput::Tag(tags.generate())),
             AppYield::Random(len) => answer.reply(AppOutput::Random(random_bytes(len))),
             AppYield::Read(NetReadParams { handle, .. }) => {
                 let stream = stream.as_mut().ok_or_else(missing)?;

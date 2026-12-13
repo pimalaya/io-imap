@@ -15,6 +15,7 @@ use io_free::{
     io::Io,
     net::{Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
+    random::RandomBytes,
     time::TimeNow,
     vocab,
 };
@@ -29,12 +30,11 @@ use io_imap::{
 };
 #[cfg(feature = "client")]
 use io_imap::{
-    coroutine::ImapTagNext,
+    coroutine::IMAP_TAG_LEN,
     rfc2177::idle::*,
     rfc3501::{append::*, fetch::*, greeting::*, login::*, logout::*, select::*},
     sasl::auth_plain::*,
     types::{
-        core::Tag,
         fetch::{MacroOrMessageDataItemNames, MessageDataItemName},
         sequence::SequenceSet,
     },
@@ -580,7 +580,7 @@ vocab! {
     Peer, PeerYield, PeerOutput {
         Read(NetRead),
         Write(NetWrite),
-        Tag(ImapTagNext),
+        Random(RandomBytes),
         Now(TimeNow),
         Emit(ImapIdleEmit),
     }
@@ -608,8 +608,8 @@ impl Client {
     }
 
     /// Runs `coroutine` against the server of `link`: each write is fed to
-    /// the server, each read takes what it wrote, tags are answered `T1`,
-    /// `T2` and so on, and the clock stands still.
+    /// the server, each read takes what it wrote, tags are drawn `A1`,
+    /// `A2` and so on, and the clock stands still.
     ///
     /// An IDLE event handed over interrupts the next read, as a host
     /// stopping an IDLE does.
@@ -628,10 +628,11 @@ impl Client {
             };
 
             match request {
-                PeerYield::Tag(()) => {
+                PeerYield::Random(len) => {
+                    assert_eq!(len, IMAP_TAG_LEN, "the client draws tags only");
                     self.tags += 1;
-                    let tag = Tag::try_from(format!("T{}", self.tags)).unwrap();
-                    answer.reply(PeerOutput::Tag(tag));
+                    let octets = (self.tags as u64).to_be_bytes().to_vec();
+                    answer.reply(PeerOutput::Random(Ok(octets)));
                 }
                 PeerYield::Write(NetWriteParams { bytes, .. }) => {
                     link.feed(Some(&bytes));

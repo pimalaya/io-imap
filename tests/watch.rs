@@ -23,17 +23,17 @@ use io_free::{
     io::Io,
     net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
+    random::RandomBytes,
     time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab,
 };
 use io_imap::{
     client::error::ImapClientError,
-    coroutine::ImapTagNext,
+    coroutine::IMAP_TAG_LEN,
     rfc2177::idle::ImapIdling,
     rfc3501::fetch::ImapMessageFetchError,
     send::{ImapCommandError, ImapCommandFailure, ImapSendError},
     types::{
-        core::Tag,
         flag::Flag,
         mailbox::Mailbox,
         response::{Capability, StatusKind},
@@ -57,7 +57,7 @@ vocab! {
     WatchTest, WatchTestYield, WatchTestOutput {
         Read(NetRead),
         Write(NetWrite),
-        Tag(ImapTagNext),
+        Random(RandomBytes),
         Now(TimeNow),
         Sleep(TimeSleep),
         Emit(ImapMailboxWatchEmit),
@@ -67,7 +67,7 @@ vocab! {
 
 /// One request the watch must ask, and how the host answers it. Tags,
 /// the clock (always at zero), the events and the opening need no
-/// step: the host answers tags `A1`, `A2` and so on, and keeps the
+/// step: the host draws tags `A1`, `A2` and so on, and keeps the
 /// events and the opening in the [`Run`].
 #[derive(Clone, Debug)]
 enum Step<'a> {
@@ -122,10 +122,11 @@ fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Outp
         };
 
         match request {
-            WatchTestYield::Tag(()) => {
-                tags += 1;
-                let tag = Tag::try_from(format!("A{tags}")).unwrap();
-                answer.reply(WatchTestOutput::Tag(tag));
+            WatchTestYield::Random(len) => {
+                assert_eq!(len, IMAP_TAG_LEN, "the watch draws tags only");
+                tags += 1u64;
+                let octets = tags.to_be_bytes().to_vec();
+                answer.reply(WatchTestOutput::Random(Ok(octets)));
             }
             WatchTestYield::Now(()) => {
                 answer.reply(WatchTestOutput::Now(Duration::ZERO));
@@ -189,7 +190,7 @@ fn describe(request: &WatchTestYield) -> String {
     match request {
         WatchTestYield::Write(NetWriteParams { bytes, .. }) => escape(bytes),
         WatchTestYield::Read(_) => String::from("Read"),
-        WatchTestYield::Tag(()) => String::from("Tag"),
+        WatchTestYield::Random(_) => String::from("Random"),
         WatchTestYield::Now(()) => String::from("Now"),
         WatchTestYield::Sleep(duration) => format!("Sleep({})", duration.as_secs()),
         WatchTestYield::Emit(event) => format!("Emit({event:?})"),

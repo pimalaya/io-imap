@@ -42,18 +42,16 @@
 //!     vocab,
 //! };
 //! use io_imap::{
-//!     coroutine::ImapTagNext,
 //!     rfc2177::idle::{
 //!         ImapIdleEmit, ImapIdleOptions, imap_idle, imap_idle_done,
 //!     },
-//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Tag(ImapTagNext),
+//!         Random(io_free::random::RandomBytes),
 //!         Now(TimeNow),
 //!         Emit(ImapIdleEmit),
 //!     }
@@ -63,7 +61,6 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = ImapTags::default();
 //!     let start = Instant::now();
 //!
 //!     let io = Io::<App>::new();
@@ -83,8 +80,10 @@
 //!         };
 //!
 //!         match request {
-//!             AppYield::Tag(()) => {
-//!                 answer.reply(AppOutput::Tag(tags.generate()));
+//!             AppYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(AppOutput::Random(Ok(bytes)));
 //!             }
 //!             AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                 stream.write_all(&bytes).unwrap();

@@ -12,12 +12,12 @@
 //! every other runtime, so it lives here as a coroutine instead.
 //!
 //! Unlike a command coroutine, [`imap_session_open`] asks transport
-//! requests as well as tags, reads and writes: connect this socket,
-//! upgrade that one to TLS. Any host answers them with whatever sockets
-//! its runtime has, and inherits the ordering and the provider quirks for
-//! free. It runs [`imap_session_connect`], then [`imap_session_start`] on
-//! the handle the connection gave: a host kept alive after a failed start
-//! runs the two itself and closes that handle.
+//! requests as well as random octets, reads and writes: connect this
+//! socket, upgrade that one to TLS. Any host answers them with whatever
+//! sockets its runtime has, and inherits the ordering and the provider
+//! quirks for free. It runs [`imap_session_connect`], then
+//! [`imap_session_start`] on the handle the connection gave: a host kept
+//! alive after a failed start runs the two itself and closes that handle.
 //!
 //! # Example
 //!
@@ -67,9 +67,8 @@
 //!             ImapYield::Net(NetYield::TlsUpgrade(_)) => {
 //!                 todo!("upgrade the stream")
 //!             }
-//!             ImapYield::Tag(()) => todo!("reply the next tag"),
 //!             ImapYield::Random(_) => {
-//!                 todo!("draw the bytes of a SCRAM nonce left empty")
+//!                 todo!("draw the bytes of a tag or a SCRAM nonce left empty")
 //!             }
 //!             ImapYield::Net(NetYield::Read(_)) => {
 //!                 todo!("read into the answer's spare bytes")

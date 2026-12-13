@@ -1,8 +1,8 @@
 //! # Scripted body host
 //!
 //! [`run`] checks each request of a streaming coroutine against the next
-//! step: reads, writes and tags as the scripted host does, and the body
-//! requests beside them.
+//! step: reads and writes as the scripted host does, tags drawn as it
+//! draws them ([`draw`]), and the body requests beside them.
 
 use core::{future::Future, pin::pin};
 
@@ -10,25 +10,22 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     net::{NetError, NetRead, NetWrite},
     pump::{Pump, PumpState},
+    random::RandomBytes,
     vocab,
 };
-use io_imap::{
-    coroutine::ImapTagNext,
-    rfc3501::{
-        append_stream::ImapMessageBodyWrite,
-        fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
-        fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
-    },
-    types::core::Tag,
+use io_imap::rfc3501::{
+    append_stream::ImapMessageBodyWrite,
+    fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
+    fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
 };
 
-use crate::scripted::HANDLE;
+use crate::scripted::{HANDLE, draw};
 
 vocab! {
     ImapStream, ImapStreamYield, ImapStreamOutput {
         Read(NetRead),
         Write(NetWrite),
-        Tag(ImapTagNext),
+        Random(RandomBytes),
         Start(ImapMessageBodyStart),
         Chunk(ImapMessageBodyChunk),
         Stream(ImapMessageBodyStream),
@@ -95,10 +92,8 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
             PumpState::Complete(output) => break output,
         };
 
-        if let ImapStreamYield::Tag(()) = ask {
-            tags += 1;
-            let tag = Tag::try_from(format!("A{tags}")).unwrap();
-            answer.reply(ImapStreamOutput::Tag(tag));
+        if let ImapStreamYield::Random(len) = ask {
+            answer.reply(ImapStreamOutput::Random(Ok(draw(&mut tags, len))));
             continue;
         }
 
@@ -196,7 +191,7 @@ fn describe(ask: &ImapStreamYield) -> String {
     match ask {
         ImapStreamYield::Read(_) => String::from("Read"),
         ImapStreamYield::Write(params) => format!("Write({:?})", escape(&params.bytes)),
-        ImapStreamYield::Tag(()) => String::from("Tag"),
+        ImapStreamYield::Random(_) => String::from("Random"),
         ImapStreamYield::Start(uid) => format!("Start({uid})"),
         ImapStreamYield::Chunk(bytes) => format!("Chunk({:?})", escape(bytes)),
         ImapStreamYield::Stream((_, len)) => format!("Stream({len})"),

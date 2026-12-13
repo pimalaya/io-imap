@@ -7,7 +7,8 @@
 //!
 //! [`sasl`] holds the credentials, [`message_add`] APPENDs, the private
 //! session module opens and closes. The vocabulary carries every request:
-//! the network, the tags, the SCRAM nonce and what the secret source asks.
+//! the network, the random octets of the tags and of the SCRAM nonce, and
+//! what the secret source asks.
 
 pub mod message_add;
 pub mod sasl;

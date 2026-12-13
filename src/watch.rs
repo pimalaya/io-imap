@@ -85,9 +85,7 @@
 //!     vocab,
 //! };
 //! use io_imap::{
-//!     coroutine::ImapTagNext,
 //!     rfc2177::idle::imap_idle_done,
-//!     tag::ImapTags,
 //!     types::response::Capability,
 //!     watch::{
 //!         ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch,
@@ -98,7 +96,7 @@
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Tag(ImapTagNext),
+//!         Random(io_free::random::RandomBytes),
 //!         Now(TimeNow),
 //!         Sleep(TimeSleep),
 //!         Emit(ImapMailboxWatchEmit),
@@ -110,7 +108,6 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = ImapTags::default();
 //!     let start = Instant::now();
 //!
 //!     // The server's advertised capabilities select the path: QRESYNC
@@ -143,8 +140,10 @@
 //!         };
 //!
 //!         match request {
-//!             AppYield::Tag(()) => {
-//!                 answer.reply(AppOutput::Tag(tags.generate()));
+//!             AppYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(AppOutput::Random(Ok(bytes)));
 //!             }
 //!             AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                 stream.write_all(&bytes).unwrap();

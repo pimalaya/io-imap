@@ -6,7 +6,7 @@
 //! # Examples
 //!
 //! Every coroutine runs the same way: a pump over the [`Imap`]
-//! vocabulary, its host answering tags, reads and writes.
+//! vocabulary, its host answering random octets, reads and writes.
 //!
 //! [`Imap`]: crate::coroutine::Imap
 //!
@@ -28,12 +28,10 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch},
-//!     tag::ImapTags,
 //!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let sequence_set = "1:*".try_into().unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
@@ -50,8 +48,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -62,7 +62,9 @@
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(read.handle, n);
 //!             }
-//!             _ => unreachable!("FETCH only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "FETCH only asks random octets, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -92,12 +94,10 @@
 //!     rfc3501::fetch::{
 //!         ImapMessageFetchOptions, imap_message_fetch_first,
 //!     },
-//!     tag::ImapTags,
 //!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let id = NonZeroU32::new(42).unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
@@ -114,8 +114,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -126,7 +128,9 @@
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(read.handle, n);
 //!             }
-//!             _ => unreachable!("FETCH only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "FETCH only asks random octets, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

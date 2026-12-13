@@ -659,6 +659,7 @@ dependencies = [
  "base64-codec",
  "chrono",
  "env_logger",
+ "getrandom 0.4.3",
  "hmac",
  "imap-codec",
  "io-free",

@@ -1,97 +1,133 @@
 //! # IMAP coroutines
 //!
-//! The IMAP side of the coroutine core: the tag request, the vocabulary
-//! the IMAP coroutines run over, and the capabilities they ask of any
-//! other.
+//! The vocabulary the IMAP coroutines run over, the capabilities they ask
+//! of any other, and the tag each command is drawn.
 //!
 //! The core itself (requests, vocabularies, driver, pump, buffers,
 //! layers) lives in [io-free](io_free). Every client coroutine of this
-//! crate is an `async fn` bounded by [`ImapIo`], [`ImapAuthenticateIo`]
-//! or [`ImapSessionIo`], so it runs over any vocabulary holding the
-//! requests it asks: [`Imap`] for a host speaking IMAP only, or an
-//! application's own vocabulary declared by its `app!` catalogue and
-//! holding [`ImapTagNext`] beside the network requests. [`Imap`] embeds io-free's whole network group beside the tag
-//! request and io-free's [`RandomBytes`], which authenticating asks for a
-//! SCRAM client nonce left empty; [`ImapTagNext`] is a slot of its own,
-//! which the [`tag`](crate::tag) module fills.
+//! crate is an `async fn` bounded by [`ImapIo`] or [`ImapSessionIo`], so
+//! it runs over any vocabulary holding the requests it asks: [`Imap`] for
+//! a host speaking IMAP only, or an application's own vocabulary declared
+//! by its `app!` catalogue, with a net and a random module. [`Imap`]
+//! embeds io-free's whole network group beside io-free's [`RandomBytes`],
+//! which draws the tag of each command and a SCRAM client nonce left
+//! empty.
 //!
 //! Each vocabulary they run over compiles a copy of them, in the crate
 //! picking it: a binary driving IMAP over [`Imap`] and over a vocabulary
-//! of its own keeps the session on [`Imap`],
-//! inside a layer forwarding every request into its own vocabulary, for a
-//! fraction of that cost. Such a layer forwards the network group with
-//! its sum's `forward` method, and [`ImapTagNext`] and [`RandomBytes`] as
-//! they are, with [`Forward::forward`].
+//! of its own keeps the session on [`Imap`], inside a layer forwarding
+//! every request into its own vocabulary, for a fraction of that cost.
+//! Such a layer forwards the network group with its sum's `forward`
+//! method, and [`RandomBytes`] as it is, with its `Forward::forward`.
 //!
 //! The server session (the `server` module) keeps a hand-written state
 //! machine of its own.
 
-use core::future::Future;
+use alloc::format;
 
 use imap_codec::imap_types::core::Tag;
 use io_free::{
-    buffer::HostBuffers,
-    forward::{self, Forward},
     io::Io,
     net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
-    pump::Answer,
-    random::{RandomBytes, RandomIo},
-    slot::Route,
+    random::{RandomBytes, RandomError, RandomIo},
     vocab,
-    vocab::{Request, Yields},
+    vocab::Yields,
 };
 
-/// Asks the host for the tag of the next command.
-///
-/// Tags come from the caller, unique on the connection: a coroutine asks
-/// one before each tagged command and builds the command from it. A typed
-/// [`Tag`] can be neither missing nor invalid, so the exchange cannot fail
-/// on it.
-pub enum ImapTagNext {}
+/// The random octets a tag is drawn from.
+pub const IMAP_TAG_LEN: usize = 8;
 
-impl Request for ImapTagNext {
-    type Params = ();
-    type Output<'a> = Tag<'static>;
-}
+/// What every IMAP command asks: bytes, and random octets for its tag.
+pub trait ImapIo: Yields<NetRead> + Yields<NetWrite> + RandomIo {}
 
-/// A tag is a slot of its own, which [`tag`](crate::tag) fills.
-impl Route for ImapTagNext {
-    type Slot = Self;
-}
+impl<V: Yields<NetRead> + Yields<NetWrite> + RandomIo> ImapIo for V {}
 
-/// A tag goes up as is: a layer passes the request one level down.
-impl Forward for ImapTagNext {
-    fn forward<V, W, B>(io: Io<V>, ask: (), answer: Answer<'_, W, B>) -> impl Future<Output = ()>
-    where
-        V: Yields<Self>,
-        W: Yields<Self>,
-        B: HostBuffers,
-    {
-        forward::owned::<Self, _, _, _, _>(io, ask, answer)
-    }
-}
+/// What opening an IMAP session asks: a command's, plus the connection
+/// and its TLS upgrade.
+pub trait ImapSessionIo: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
-/// What every IMAP command asks: bytes and tags.
-pub trait ImapIo: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext> {}
-
-impl<V: Yields<NetRead> + Yields<NetWrite> + Yields<ImapTagNext>> ImapIo for V {}
-
-/// What authenticating asks: a command's, plus random bytes for a SCRAM
-/// client nonce left empty, whatever the features.
-pub trait ImapAuthenticateIo: ImapIo + RandomIo {}
-
-impl<V: ImapIo + RandomIo> ImapAuthenticateIo for V {}
-
-/// What opening an IMAP session asks: authenticating's, plus the
-/// connection and its TLS upgrade.
-pub trait ImapSessionIo: ImapAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
-
-impl<V: ImapAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V {}
+impl<V: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V {}
 
 vocab! {
     Imap, ImapYield, ImapOutput {
         Net(group io_free::net_group),
-        Tag(ImapTagNext),
         Random(RandomBytes),
+    }
+}
+
+/// Draws the tag of the next command: `A` followed by the decimal of
+/// [`IMAP_TAG_LEN`] random octets read as a big-endian integer.
+///
+/// RFC 3501 §2.2.1 asks a different tag for each command of a
+/// connection: two commands drawing the same 64 bits never happens in
+/// practice, and no state is kept between commands.
+pub(crate) async fn imap_tag_next<V: RandomIo>(io: Io<V>) -> Result<Tag<'static>, RandomError> {
+    let bytes = io.random_bytes(IMAP_TAG_LEN).await?;
+    let mut octets = [0; IMAP_TAG_LEN];
+    octets.copy_from_slice(&bytes);
+    let n = u64::from_be_bytes(octets);
+    Ok(Tag::unvalidated(format!("A{n}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+
+    use alloc::vec;
+
+    use io_free::{
+        buffer::ReadBuffer,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+
+    use crate::coroutine::*;
+
+    /// Draws one tag, the random module answering `octets`.
+    fn tag(octets: [u8; IMAP_TAG_LEN]) -> Tag<'static> {
+        let draw = pin!(imap_tag_next(Io::<Imap>::new()));
+        let mut pump = Pump::<Imap, _, _>::new(draw, ReadBuffer::new(8, 8));
+
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ImapYield::Random(len),
+                    answer,
+                } => {
+                    assert_eq!(IMAP_TAG_LEN, len);
+                    answer.reply(ImapOutput::Random(Ok(octets.to_vec())));
+                }
+                PumpState::Yielded { .. } => panic!("a tag asks random octets only"),
+                PumpState::Complete(tag) => break tag.unwrap(),
+            }
+        }
+    }
+
+    /// The octets read as a big-endian integer, every bit counted.
+    #[test]
+    fn a_tag_is_a_followed_by_its_octets_in_decimal() {
+        assert_eq!("A0", tag([0; 8]).as_ref());
+        assert_eq!("A258", tag([0, 0, 0, 0, 0, 0, 1, 2]).as_ref());
+        assert_eq!("A18446744073709551615", tag([0xff; 8]).as_ref());
+    }
+
+    /// A host giving fewer octets than asked fails the draw.
+    #[test]
+    fn a_short_draw_fails() {
+        let draw = pin!(imap_tag_next(Io::<Imap>::new()));
+        let mut pump = Pump::<Imap, _, _>::new(draw, ReadBuffer::new(8, 8));
+
+        let PumpState::Yielded { answer, .. } = pump.resume() else {
+            panic!("a tag asks random octets");
+        };
+        answer.reply(ImapOutput::Random(Ok(vec![0; 4])));
+
+        let PumpState::Complete(drawn) = pump.resume() else {
+            panic!("a tag asks random octets once");
+        };
+        assert!(
+            matches!(drawn, Err(RandomError::Length { asked: 8, given: 4 })),
+            "{drawn:?}"
+        );
     }
 }

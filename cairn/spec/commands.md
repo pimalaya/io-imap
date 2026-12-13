@@ -15,7 +15,7 @@ io-imap SHALL ship no client building its own host. Its commands SHALL be the me
 
 - **GIVEN** a catalogue whose net module answers a greeting then a NOOP
 - **WHEN** the application opens a session and runs `imap_noop` on it
-- **THEN** the session runs on the stream the net module connected, and the NOOP is tagged by the tag module
+- **THEN** the session runs on the stream the net module connected, and the NOOP is tagged from the random module
 
 #### Scenario: A borrowing command spawned
 
@@ -61,10 +61,6 @@ A command whose run was dropped before it completed (an asynchronous timeout, a 
 
 - **WHEN** the server greets with `* BYE too busy`
 - **THEN** the open fails with `SessionOpen`, and the net module saw the connect then the close of that stream
-
-### Requirement: Tags come from the tag module
-
-`ImapTagNext` SHALL be a slot of its own (`Route::Slot = ImapTagNext`), which `tag::ImapTags` fills in a catalogue line of its own (`tag: io_imap::tag;`): `A1`, `A2` and so on, counted per catalogue, so that no two commands of one connection share a tag.
 
 ### Requirement: Message bodies move through the body module
 

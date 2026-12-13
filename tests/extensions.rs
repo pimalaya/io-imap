@@ -24,12 +24,13 @@ mod idle {
         io::Io,
         net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
         pump::{Pump, PumpState},
+        random::RandomBytes,
         time::TimeNow,
         vocab,
     };
     use io_imap::{
         client::error::ImapClientError,
-        coroutine::ImapTagNext,
+        coroutine::IMAP_TAG_LEN,
         rfc2177::idle::*,
         send::{ImapCommandError, ImapCommandFailure, ImapSendError},
         types::{
@@ -45,7 +46,7 @@ mod idle {
         IdleTest, IdleTestYield, IdleTestOutput {
             Read(NetRead),
             Write(NetWrite),
-            Tag(ImapTagNext),
+            Random(RandomBytes),
             Now(TimeNow),
             Emit(ImapIdleEmit),
         }
@@ -93,12 +94,13 @@ mod idle {
         let output = loop {
             let (request, mut answer) = match pump.resume() {
                 PumpState::Yielded {
-                    request: IdleTestYield::Tag(()),
+                    request: IdleTestYield::Random(len),
                     answer,
                 } => {
-                    tags += 1;
-                    let tag = Tag::try_from(format!("A{tags}")).unwrap();
-                    answer.reply(IdleTestOutput::Tag(tag));
+                    assert_eq!(len, IMAP_TAG_LEN, "IDLE draws tags only");
+                    tags += 1u64;
+                    let octets = tags.to_be_bytes().to_vec();
+                    answer.reply(IdleTestOutput::Random(Ok(octets)));
                     continue;
                 }
                 PumpState::Yielded { request, answer } => (request, answer),
@@ -153,7 +155,7 @@ mod idle {
             IdleTestYield::Write(NetWriteParams { bytes, .. }) => {
                 format!("Write({:?})", escape(&bytes))
             }
-            IdleTestYield::Tag(()) => String::from("Tag"),
+            IdleTestYield::Random(_) => String::from("Random"),
             IdleTestYield::Now(()) => String::from("Now"),
             IdleTestYield::Emit(event) => format!("Emit({event:?})"),
         }

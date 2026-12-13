@@ -27,12 +27,10 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::authenticate::{ImapAuthenticateOptions, imap_authenticate},
-//!     tag::ImapTags,
 //! };
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let sasl = SaslPlainCreds {
 //!     authzid: None,
@@ -56,8 +54,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -68,7 +68,9 @@
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(read.handle, n);
 //!             }
-//!             _ => unreachable!("AUTHENTICATE asks tags, reads, writes"),
+//!             _ => unreachable!(
+//!                 "AUTHENTICATE asks random octets, reads, writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }
@@ -102,7 +104,7 @@ use secrecy::ExposeSecret;
 #[cfg(feature = "scram")]
 use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
-    coroutine::ImapAuthenticateIo,
+    coroutine::ImapIo,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
     send::ImapStatusError,
@@ -261,7 +263,7 @@ pub struct ImapAuthenticateOptions {
 /// written. SCRAM credentials with an empty client nonce get one drawn
 /// from the host's random bytes before anything is written; every other
 /// mechanism asks none.
-pub async fn imap_authenticate<V: ImapAuthenticateIo>(
+pub async fn imap_authenticate<V: ImapIo>(
     io: Io<V>,
     handle: Handle,
     sasl: Sasl,

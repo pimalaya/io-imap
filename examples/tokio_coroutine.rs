@@ -9,11 +9,10 @@
 
 use std::{env, error::Error, pin::pin, sync::Arc};
 
-use io_free::{buffer::*, io::*, net::*, pump::*};
+use io_free::{buffer::*, io::*, net::*, pump::*, random::RandomError};
 use io_imap::{
     coroutine::*,
     rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
-    tag::ImapTags,
 };
 use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
@@ -40,7 +39,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let server_name = ServerName::try_from(host.as_str())?.to_owned();
     let sock = TcpStream::connect((host.as_str(), port)).await?;
     let mut stream = connector.connect(server_name, sock).await?;
-    let mut tags = ImapTags::default();
 
     let opts = ImapGreetingGetOptions {
         ensure_capabilities: true,
@@ -54,7 +52,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 request,
                 mut answer,
             } => match request {
-                ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+                ImapYield::Random(len) => {
+                    let mut bytes = vec![0; len];
+                    let drawn = getrandom::fill(&mut bytes).map(|()| bytes);
+                    answer.reply(ImapOutput::Random(
+                        drawn.map_err(|_| RandomError::Unavailable),
+                    ));
+                }
                 ImapYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
                     let n = stream.read(answer.spare(handle)?).await?;
                     answer.filled(handle, n);

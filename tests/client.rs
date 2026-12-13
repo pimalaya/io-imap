@@ -27,6 +27,7 @@ use io_free::{
     buffer::HostBuffers,
     io::Io,
     net::{Handle, NetError, NetOutOfStep, connect::NetEndpoint},
+    random::RandomError,
 };
 #[cfg(feature = "scram")]
 use io_imap::rfc7677::auth_scram_sha_256::*;
@@ -135,6 +136,93 @@ fn an_opened_session_runs_its_commands_on_its_stream() {
     assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
 }
 
+/// A tag the random module cannot draw fails the command before a byte
+/// is written, the random error as its source, and keeps the session:
+/// the next command, its tag drawn, runs.
+#[test]
+fn a_tag_never_drawn_fails_the_command_unwritten() {
+    let (mut app, mut session) = replies([b"A1 OK done\r\n".as_slice()]);
+    app.modules.random.unavailable = true;
+
+    let err = app.imap_noop(&mut session).unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            ImapClientError::Command(ImapCommandError {
+                command: "NOOP",
+                failure: ImapCommandFailure::Send(ImapSendError::Random(RandomError::Unavailable)),
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        chain(&err),
+        [
+            "IMAP NOOP failed",
+            "Draw IMAP command tag error",
+            "No secure source of random bytes on the host",
+        ]
+    );
+    assert_eq!(None, err.status());
+    assert!(!err.is_connection_lost(), "{err:?}");
+    assert!(!session.is_lost());
+    assert!(app.modules.net.written().is_empty());
+
+    app.modules.random.unavailable = false;
+    app.imap_noop(&mut session).unwrap();
+    assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
+}
+
+/// The same for a streamed FETCH, which draws its tag itself.
+#[test]
+fn a_tag_never_drawn_fails_a_streamed_fetch_unwritten() {
+    let (mut app, mut session) = replies([]);
+    app.modules.random.unavailable = true;
+
+    let err = app
+        .imap_message_fetch_stream(&mut session, NonZeroU32::MIN, Default::default())
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            ImapClientError::MessageFetchStream(ImapMessageFetchStreamError::Random(
+                RandomError::Unavailable
+            ))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(None, err.status());
+    assert!(!err.is_connection_lost(), "{err:?}");
+    assert!(app.modules.net.written().is_empty());
+}
+
+/// The same for STARTTLS, which draws its tag after the greeting.
+#[test]
+fn a_tag_never_drawn_fails_starttls_unwritten() {
+    let mut app = blocking::App::new(&());
+    app.modules.random.unavailable = true;
+    app.modules.net.script([b"* OK ready\r\n".as_slice()]);
+
+    let opts = ImapSessionOpenOptions {
+        starttls: true,
+        ..Default::default()
+    };
+    let err = app.imap_session_open(&transport(), None, opts).unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            ImapClientError::SessionOpen(ImapSessionOpenError::StartTls(
+                ImapStartTlsError::Random(RandomError::Unavailable)
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(app.modules.net.written().is_empty());
+}
+
 /// A session whose greeting ends it closes the stream it connected,
 /// which the application never got the handle of.
 #[test]
@@ -212,8 +300,6 @@ fn an_empty_scram_nonce_is_drawn_on_authenticate() {
 #[cfg(feature = "scram")]
 #[test]
 fn a_random_module_failing_writes_no_authenticate() {
-    use io_free::random::RandomError;
-
     let mut app = blocking::App::new(&());
     app.modules.random.unavailable = true;
     let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n";
@@ -853,6 +939,10 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
         (Client::StartTls(StartTls::LineTooLong(1)), KEPT),
         (Client::StartTls(StartTls::Injection), KEPT),
         (Client::StartTls(StartTls::Net(NetError::Eof)), LOST),
+        (
+            Client::StartTls(StartTls::Random(RandomError::Unavailable)),
+            KEPT,
+        ),
         (Client::Raw(Raw::NoCommand), KEPT),
         (Client::Raw(Raw::MissingTag), KEPT),
         (Client::Raw(Raw::DuplicateTag(text())), KEPT),
@@ -880,6 +970,10 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
         ),
         (Client::MessageFetchStream(Stream::Net(NetError::Eof)), LOST),
         (
+            Client::MessageFetchStream(Stream::Random(RandomError::Unavailable)),
+            KEPT,
+        ),
+        (
             Client::MessageFetchStreamBatch(Batch::No(refused(StatusKind::No))),
             NO,
         ),
@@ -904,6 +998,10 @@ fn an_error_of_its_own_shape_answers_status_and_connection_lost() {
         (
             Client::MessageFetchStreamBatch(Batch::Net(NetError::Eof)),
             LOST,
+        ),
+        (
+            Client::MessageFetchStreamBatch(Batch::Random(RandomError::Unavailable)),
+            KEPT,
         ),
         (
             Client::MessageAppendStream(ImapMessageAppendStreamError::ShortMessage),
@@ -1052,4 +1150,17 @@ fn a_url_error_answers_status_and_connection_lost() {
 
     let (errs, answers): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     assert_answers(errs, answers, |err| err);
+}
+
+/// The messages of `err` and of its sources, outermost first.
+fn chain(err: &ImapClientError) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut level: Option<&dyn Error> = Some(err);
+
+    while let Some(err) = level {
+        chain.push(err.to_string());
+        level = err.source();
+    }
+
+    chain
 }

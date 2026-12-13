@@ -110,8 +110,8 @@ impl ImapClientError {
     /// with [`ConnectionLost`](Self::ConnectionLost).
     ///
     /// The session cannot be used again, whatever command failed. A BYE
-    /// answering the CAPABILITY or ID chained after a login is not
-    /// seen: the next command fails on the end of the stream.
+    /// answering the CAPABILITY chained after a login is not seen: the
+    /// next command fails on the end of the stream.
     ///
     /// Past the lost stream found in the sources, each variant holding
     /// the error of a command asks it, and the match has no wildcard: a

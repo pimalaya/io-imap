@@ -20,11 +20,9 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3691::unselect::imap_mailbox_unselect,
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let coroutine =
 //!     pin!(imap_mailbox_unselect(Io::<Imap>::new(), Handle(0)));
@@ -37,8 +35,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -50,7 +50,7 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
-//!                 "UNSELECT only asks tags, reads and writes"
+//!                 "UNSELECT only asks random octets, reads and writes"
 //!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,

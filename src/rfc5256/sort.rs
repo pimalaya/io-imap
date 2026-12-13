@@ -16,7 +16,7 @@
 //! # Example
 //!
 //! Every coroutine runs the same way: a pump over the [`Imap`]
-//! vocabulary, its host answering tags, reads and writes.
+//! vocabulary, its host answering random octets, reads and writes.
 //!
 //! [`Imap`]: crate::coroutine::Imap
 //!
@@ -36,7 +36,6 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc5256::sort::{ImapMessageSortOptions, imap_message_sort},
-//!     tag::ImapTags,
 //!     types::{
 //!         core::Vec1,
 //!         extensions::sort::{SortCriterion, SortKey},
@@ -45,7 +44,6 @@
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let sort_criteria = Vec1::from(SortCriterion {
 //!     reverse: true,
@@ -71,8 +69,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -83,7 +83,9 @@
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(read.handle, n);
 //!             }
-//!             _ => unreachable!("SORT only asks tags, reads and writes"),
+//!             _ => unreachable!(
+//!                 "SORT only asks random octets, reads and writes"
+//!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
 //!     }

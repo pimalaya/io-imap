@@ -8,10 +8,10 @@
 //! [`ImapWatchRunAsync`] watch a mailbox.
 //!
 //! The crate builds no host: an application declares its catalogue with
-//! `app!`, a net module, a random module and the [`tag`](crate::tag)
-//! module among its modules, and calls the commands on it, passing the
-//! [`ImapSession`] the open gave from command to command. The random
-//! module draws the SCRAM client nonce a caller left empty.
+//! `app!`, a net module and a random module among its modules, and calls
+//! the commands on it, passing the [`ImapSession`] the open gave from
+//! command to command. The random module draws the tag of each command,
+//! and the SCRAM client nonce a caller left empty.
 //!
 //! ```rust,ignore
 //! use io_imap::client::ImapRun;
@@ -19,7 +19,6 @@
 //! io_free::app! {
 //!     net: io_free_hosts::net::std;
 //!     random: io_free_hosts::random;
-//!     tag: io_imap::tag;
 //! }
 //!
 //! let mut app = App::new(&config);

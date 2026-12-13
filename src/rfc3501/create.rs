@@ -20,11 +20,9 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::create::imap_mailbox_create,
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let mailbox = "Archive".try_into().unwrap();
 //! let io = Io::<Imap>::new();
@@ -38,8 +36,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -51,7 +51,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("CREATE only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "CREATE only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,

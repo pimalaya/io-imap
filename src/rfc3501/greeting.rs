@@ -21,11 +21,9 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let opts = ImapGreetingGetOptions {
 //!     ensure_capabilities: true,
@@ -41,8 +39,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -54,7 +54,7 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
-//!                 "the greeting only asks tags, reads and writes"
+//!                 "the greeting only asks random octets, reads and writes"
 //!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,

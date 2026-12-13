@@ -20,12 +20,10 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::status::imap_mailbox_status,
-//!     tag::ImapTags,
 //!     types::status::StatusDataItemName,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let items =
@@ -42,8 +40,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -55,7 +55,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("STATUS only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "STATUS only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,

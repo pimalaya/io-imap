@@ -22,11 +22,9 @@
 //!     rfc3501::examine::{
 //!         ImapMailboxExamineOptions, imap_mailbox_examine,
 //!     },
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let opts = ImapMailboxExamineOptions::default();
@@ -45,8 +43,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -58,7 +58,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("EXAMINE only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "EXAMINE only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,

@@ -172,7 +172,6 @@ io_free::app! {
     env: io_free_hosts::env::std;
     random: io_free_hosts::random;
     time: io_free_hosts::time::std;
-    tag: io_imap::tag;
     body: crate::common::body;
     watch: crate::common::watch;
 }

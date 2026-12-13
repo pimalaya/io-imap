@@ -34,19 +34,17 @@
 //!     vocab,
 //! };
 //! use io_imap::{
-//!     coroutine::ImapTagNext,
 //!     rfc3501::fetch_stream::{
 //!         ImapMessageBodyChunk, ImapMessageBodyStream,
 //!         ImapMessageFetchStreamOptions, imap_message_fetch_stream,
 //!     },
-//!     tag::ImapTags,
 //! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Tag(ImapTagNext),
+//!         Random(io_free::random::RandomBytes),
 //!         Chunk(ImapMessageBodyChunk),
 //!         Stream(ImapMessageBodyStream),
 //!     }
@@ -54,7 +52,6 @@
 //!
 //! fn main() {
 //!     let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!     let mut tags = ImapTags::default();
 //!     let mut sink = Vec::new();
 //!
 //!     let id = NonZeroU32::new(42).unwrap();
@@ -77,8 +74,10 @@
 //!                 request,
 //!                 mut answer,
 //!             } => match request {
-//!                 AppYield::Tag(()) => {
-//!                     answer.reply(AppOutput::Tag(tags.generate()))
+//!                 AppYield::Random(len) => {
+//!                     let mut bytes = vec![0; len];
+//!                     getrandom::fill(&mut bytes).unwrap();
+//!                     answer.reply(AppOutput::Random(Ok(bytes)));
 //!                 }
 //!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
 //!                     stream.write_all(&bytes).unwrap();
@@ -141,12 +140,13 @@ use imap_codec::{
 use io_free::{
     io::Io,
     net::{Handle, NetError},
+    random::RandomError,
     vocab::Yields,
 };
 use log::{debug, trace};
 
 use crate::{
-    coroutine::{ImapIo, ImapTagNext},
+    coroutine::{ImapIo, imap_tag_next},
     rfc3501::fetch_stream_batch::DEFAULT_MAX_LITERAL_LEN,
     send::{ImapCompletion, ImapStatusError, decode_completion, literal_len},
 };
@@ -186,6 +186,9 @@ pub enum ImapMessageFetchStreamError {
     ///
     /// The stream is then mid-exchange: close it.
     Net(NetError),
+    /// The host gave no random octets for the tag of the command, which
+    /// was then never sent.
+    Random(RandomError),
 }
 
 impl ImapMessageFetchStreamError {
@@ -199,15 +202,16 @@ impl ImapMessageFetchStreamError {
             | Self::UnexpectedLiteral
             | Self::LineTooLong(_)
             | Self::LiteralTooLong { .. }
-            | Self::Net(_) => None,
+            | Self::Net(_)
+            | Self::Random(_) => None,
         }
     }
 
     /// Whether the stream is left closed or inside a response: every
-    /// failure but a NO or a BAD.
+    /// failure but a NO, a BAD or a tag never drawn.
     pub(crate) fn ends_session(&self) -> bool {
         match self {
-            Self::No(_) | Self::Bad(_) => false,
+            Self::No(_) | Self::Bad(_) | Self::Random(_) => false,
             Self::Bye(_)
             | Self::MissingTagged
             | Self::ShortBody
@@ -242,7 +246,7 @@ impl fmt::Display for ImapMessageFetchStreamError {
                 f,
                 "IMAP FETCH failed: body announces {len} octets, over {max}"
             ),
-            Self::Net(_) => f.write_str("IMAP FETCH failed"),
+            Self::Net(_) | Self::Random(_) => f.write_str("IMAP FETCH failed"),
         }
     }
 }
@@ -251,6 +255,7 @@ impl Error for ImapMessageFetchStreamError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Net(err) => Some(err),
+            Self::Random(err) => Some(err),
             _ => None,
         }
     }
@@ -266,6 +271,7 @@ impl From<ImapFetchBodyError> for ImapMessageFetchStreamError {
             ImapFetchBodyError::ShortBody => Self::ShortBody,
             ImapFetchBodyError::LineTooLong(max) => Self::LineTooLong(max),
             ImapFetchBodyError::Net(err) => Self::Net(err),
+            ImapFetchBodyError::Random(err) => Self::Random(err),
         }
     }
 }
@@ -279,6 +285,7 @@ pub(crate) enum ImapFetchBodyError {
     ShortBody,
     LineTooLong(usize),
     Net(NetError),
+    Random(RandomError),
 }
 
 /// Declares requests answered with `Result<(), NetError>`, routed to the
@@ -446,7 +453,9 @@ pub(crate) async fn fetch_send<V: ImapIo>(
     handle: Handle,
     body: CommandBody<'_>,
 ) -> Result<Tag<'static>, ImapFetchBodyError> {
-    let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
+    let tag = imap_tag_next(io)
+        .await
+        .map_err(ImapFetchBodyError::Random)?;
 
     let command = Command {
         tag: tag.clone(),

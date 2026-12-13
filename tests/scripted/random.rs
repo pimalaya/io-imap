@@ -1,7 +1,8 @@
 //! # Scripted random module
 //!
-//! [`RandomScripted`], the random module of a test catalogue: it hands
-//! the bytes 0, 1, 2 and so on, or fails when told to.
+//! [`RandomScripted`], the random module of a test catalogue: it draws
+//! tags `A1`, `A2` and so on and any other bytes 0, 1, 2 and so on
+//! ([`draw`]), or fails when told to.
 
 use io_free::{
     app::{self, Serve, ServeAsync},
@@ -11,23 +12,30 @@ use io_free::{
     slot,
     vocab::Yields,
 };
+use io_imap::coroutine::IMAP_TAG_LEN;
+
+use crate::scripted::draw;
 
 /// What the module was asked, and whether it fails.
 #[derive(Debug, Default)]
 pub struct RandomScripted {
-    /// How many bytes each request asked.
+    /// How many bytes each request asked, the tags apart.
     pub asked: Vec<usize>,
+    /// How many tags were drawn.
+    pub tags: usize,
     /// Whether to fail every request with [`RandomError::Unavailable`].
     pub unavailable: bool,
 }
 
 impl RandomScripted {
     fn bytes(&mut self, len: usize) -> Result<Vec<u8>, RandomError> {
-        self.asked.push(len);
+        if len != IMAP_TAG_LEN {
+            self.asked.push(len);
+        }
 
         match self.unavailable {
             true => Err(RandomError::Unavailable),
-            false => Ok((0..len).map(|n| n as u8).collect()),
+            false => Ok(draw(&mut self.tags, len)),
         }
     }
 }

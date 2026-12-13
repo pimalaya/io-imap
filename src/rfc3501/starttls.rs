@@ -25,11 +25,9 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::starttls::imap_start_tls,
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let coroutine = pin!(imap_start_tls(Io::<Imap>::new(), Handle(0)));
 //! let buffer = ReadBuffer::new(4096, 1024 * 1024);
@@ -41,8 +39,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -54,7 +54,7 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => unreachable!(
-//!                 "STARTTLS only asks tags, reads and writes"
+//!                 "STARTTLS only asks random octets, reads and writes"
 //!             ),
 //!         },
 //!         PumpState::Complete(output) => break output,
@@ -72,10 +72,11 @@ use imap_codec::imap_types::utils::escape_byte_string;
 use io_free::{
     io::Io,
     net::{Handle, NetError},
+    random::RandomError,
 };
 use log::{debug, trace};
 
-use crate::coroutine::{ImapIo, ImapTagNext};
+use crate::coroutine::{ImapIo, imap_tag_next};
 
 /// Longest response line accepted before the upgrade, in octets.
 const MAX_LINE_LEN: usize = 64 * 1024;
@@ -102,6 +103,9 @@ pub enum ImapStartTlsError {
     Injection,
     /// The host failed a network request.
     Net(NetError),
+    /// The host gave no random octets for the tag of the command, which
+    /// was then never sent.
+    Random(RandomError),
 }
 
 impl ImapStartTlsError {
@@ -110,9 +114,12 @@ impl ImapStartTlsError {
     pub(crate) fn ends_session(&self) -> bool {
         match self {
             Self::Bye(_) | Self::Eof => true,
-            Self::No(_) | Self::Bad(_) | Self::LineTooLong(_) | Self::Injection | Self::Net(_) => {
-                false
-            }
+            Self::No(_)
+            | Self::Bad(_)
+            | Self::LineTooLong(_)
+            | Self::Injection
+            | Self::Net(_)
+            | Self::Random(_) => false,
         }
     }
 }
@@ -131,7 +138,7 @@ impl fmt::Display for ImapStartTlsError {
             Self::Injection => f.write_str(
                 "IMAP STARTTLS failed: bytes past the tagged response, refusing the TLS upgrade",
             ),
-            Self::Net(_) => f.write_str("IMAP STARTTLS failed"),
+            Self::Net(_) | Self::Random(_) => f.write_str("IMAP STARTTLS failed"),
         }
     }
 }
@@ -140,6 +147,7 @@ impl Error for ImapStartTlsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Net(err) => Some(err),
+            Self::Random(err) => Some(err),
             _ => None,
         }
     }
@@ -172,7 +180,7 @@ pub async fn imap_start_tls<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<(), 
         return Err(ImapStartTlsError::Bye(text));
     }
 
-    let tag = io.r#yield::<ImapTagNext, _, _>((), |tag| tag).await;
+    let tag = imap_tag_next(io).await.map_err(ImapStartTlsError::Random)?;
     let tag = tag.as_ref().as_bytes();
 
     let early = io.peek(handle, |mut view| {

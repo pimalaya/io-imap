@@ -9,7 +9,7 @@
 //! # Example
 //!
 //! Every coroutine runs the same way: a pump over the [`Imap`]
-//! vocabulary, its host answering tags, reads and writes.
+//! vocabulary, its host answering random octets, reads and writes.
 //!
 //! [`Imap`]: crate::coroutine::Imap
 //!
@@ -29,7 +29,6 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc4315::appenduid::{ImapAppendUidOptions, imap_append_uid},
-//!     tag::ImapTags,
 //!     types::{
 //!         core::Literal,
 //!         extensions::binary::LiteralOrLiteral8,
@@ -37,7 +36,6 @@
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let mailbox = "INBOX".try_into().unwrap();
 //! let message =
@@ -57,8 +55,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -70,7 +70,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("APPEND only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "APPEND only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,

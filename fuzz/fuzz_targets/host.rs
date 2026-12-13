@@ -1,5 +1,5 @@
 //! The host the client targets share: it runs a coroutine through a pump,
-//! answering its reads with the fuzz input cut into reads, every tag with
+//! answering its reads with the fuzz input cut into reads, every tag drawn
 //! `A1` and every write with success, and reporting the body requests of
 //! the streamed FETCHes to the target's oracle.
 
@@ -10,15 +10,12 @@ use io_free::{
     io::Io,
     net::{Handle, NetError, NetRead, NetReadParams, NetWrite},
     pump::{Pump, PumpState},
+    random::RandomBytes,
     vocab,
 };
-use io_imap::{
-    coroutine::ImapTagNext,
-    rfc3501::{
-        fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
-        fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
-    },
-    types::core::Tag,
+use io_imap::rfc3501::{
+    fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
+    fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
 };
 
 use crate::reads::Reads;
@@ -27,7 +24,7 @@ vocab! {
     Fuzz, FuzzYield, FuzzOutput {
         Read(NetRead),
         Write(NetWrite),
-        Tag(ImapTagNext),
+        Random(RandomBytes),
         Chunk(ImapMessageBodyChunk),
         Stream(ImapMessageBodyStream),
         Start(ImapMessageBodyStart),
@@ -135,9 +132,10 @@ pub fn run<F: Future>(coroutine: F, data: &[u8], mut body: impl FnMut(Body)) -> 
                 Err(err) => answer.fail::<NetRead>(err.into()),
             },
             FuzzYield::Write(_) => answer.reply(FuzzOutput::Write(Ok(()))),
-            FuzzYield::Tag(()) => {
-                let tag = Tag::try_from("A1").unwrap();
-                answer.reply(FuzzOutput::Tag(tag));
+            FuzzYield::Random(len) => {
+                let mut octets = vec![0; len];
+                octets[len - 1] = 1;
+                answer.reply(FuzzOutput::Random(Ok(octets)));
             }
             FuzzYield::Chunk(bytes) => {
                 body(Body::Chunk(bytes.len()));

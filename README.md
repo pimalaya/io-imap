@@ -65,7 +65,7 @@ This library is composed of 2 layers, all no_std, and an I/O-free server session
 
 ## Usage
 
-An application declares its catalogue once with io-free's `app!`, io-imap's `tag` module beside its net and random modules, then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
+An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules (the random module draws the tag of each command), then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
 
 ```rust,ignore
 use io_imap::{client::ImapRun, session::ImapSessionTransport};
@@ -74,7 +74,6 @@ io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
     random: io_free_hosts::random;
-    tag: io_imap::tag;
 }
 
 let mut app = App::new(&config);

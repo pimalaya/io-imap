@@ -2,10 +2,11 @@
 //!
 //! Blocking, rustls-only example: open a TCP+TLS connection by hand,
 //! drive [`imap_greeting_get`] with a [`Pump`], print the server's
-//! CAPABILITY list, the tags given by io-imap's [`ImapTags`].
+//! CAPABILITY list.
 //!
-//! The host owns the socket, the read buffer and the tags; the coroutine
-//! asks for them and parses the responses in place.
+//! The host owns the socket, the read buffer and the random source the
+//! tags are drawn from; the coroutine asks for them and parses the
+//! responses in place.
 //!
 //! Run with: `HOST=imap.example.org cargo run --example std_coroutine`
 
@@ -18,11 +19,10 @@ use std::{
     sync::Arc,
 };
 
-use io_free::{buffer::*, io::*, net::*, pump::*};
+use io_free::{buffer::*, io::*, net::*, pump::*, random::RandomError};
 use io_imap::{
     coroutine::*,
     rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
-    tag::ImapTags,
 };
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
@@ -43,7 +43,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tls = ClientConnection::new(config, server_name)?;
     let sock = TcpStream::connect((host.as_str(), port))?;
     let mut stream = StreamOwned::new(tls, sock);
-    let mut tags = ImapTags::default();
 
     let opts = ImapGreetingGetOptions {
         ensure_capabilities: true,
@@ -57,7 +56,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 request,
                 mut answer,
             } => match request {
-                ImapYield::Tag(()) => answer.reply(ImapOutput::Tag(tags.generate())),
+                ImapYield::Random(len) => {
+                    let mut bytes = vec![0; len];
+                    let drawn = getrandom::fill(&mut bytes).map(|()| bytes);
+                    answer.reply(ImapOutput::Random(
+                        drawn.map_err(|_| RandomError::Unavailable),
+                    ));
+                }
                 ImapYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
                     let n = stream.read(answer.spare(handle)?)?;
                     answer.filled(handle, n);

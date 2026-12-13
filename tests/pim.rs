@@ -194,8 +194,8 @@ mod pass {
     pub type Slot = slot::Process;
 }
 
-/// The random module: what it answers, and how many bytes each request
-/// asked.
+/// The random module: tags `A1`, `A2` and so on, what it answers to any
+/// other request, and how many bytes each of those asked.
 mod random {
     use io_free::{
         app::{self, Serve},
@@ -205,12 +205,14 @@ mod random {
         slot,
         vocab::Yields,
     };
+    use io_imap::coroutine::IMAP_TAG_LEN;
 
-    /// No source of random bytes, unless a test gives one.
+    /// No source of random bytes but for tags, unless a test gives one.
     #[derive(Debug)]
     pub struct Random {
         pub reply: Result<Vec<u8>, RandomError>,
         pub asked: Vec<usize>,
+        pub tags: u64,
     }
 
     impl app::Module<'_> for Random {
@@ -221,12 +223,18 @@ mod random {
             Self {
                 reply: Err(RandomError::Unavailable),
                 asked: Vec::new(),
+                tags: 0,
             }
         }
     }
 
     impl<V: Yields<RandomBytes>> Serve<RandomBytes, V> for Random {
         fn serve<B: HostBuffers>(&mut self, len: usize, answer: Answer<'_, V, B>) {
+            if len == IMAP_TAG_LEN {
+                self.tags += 1;
+                return answer.reply(V::reply(Ok(self.tags.to_be_bytes().to_vec())));
+            }
+
             self.asked.push(len);
             answer.reply(V::reply(self.reply.clone()));
         }
@@ -239,7 +247,6 @@ mod random {
 
 io_free::app! {
     net: crate::tcp;
-    tag: io_imap::tag;
     process: crate::pass;
     random: crate::random;
 }

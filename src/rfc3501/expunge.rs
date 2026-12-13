@@ -5,7 +5,7 @@
 //! # Example
 //!
 //! Every coroutine runs the same way: a pump over the [`Imap`]
-//! vocabulary, its host answering tags, reads and writes.
+//! vocabulary, its host answering random octets, reads and writes.
 //!
 //! [`Imap`]: crate::coroutine::Imap
 //!
@@ -25,11 +25,9 @@
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::expunge::imap_mailbox_expunge,
-//!     tag::ImapTags,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//! let mut tags = ImapTags::default();
 //!
 //! let coroutine =
 //!     pin!(imap_mailbox_expunge(Io::<Imap>::new(), Handle(0)));
@@ -42,8 +40,10 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ImapYield::Tag(()) => {
-//!                 answer.reply(ImapOutput::Tag(tags.generate()))
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
 //!             }
 //!             ImapYield::Net(NetYield::Write(write)) => {
 //!                 stream.write_all(&write.bytes).unwrap();
@@ -55,7 +55,9 @@
 //!                 answer.filled(read.handle, n);
 //!             }
 //!             _ => {
-//!                 unreachable!("EXPUNGE only asks tags, reads and writes")
+//!                 unreachable!(
+//!                     "EXPUNGE only asks random octets, reads and writes"
+//!                 )
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output,
