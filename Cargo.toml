@@ -89,3 +89,4 @@ io-free-hosts = { git = "https://github.com/pimalaya/io-free-hosts", branch = "m
 io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
 io-pim.git = "https://github.com/pimalaya/io-pim"
+io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }

@@ -149,7 +149,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
+source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
 
 [[package]]
 name = "io-imap"
