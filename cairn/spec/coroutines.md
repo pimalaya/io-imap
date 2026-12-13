@@ -399,7 +399,9 @@ A command with no failure of its own (ID, APPEND and its APPENDUID twin, CHECK, 
 
 A command with a failure of its own SHALL declare its own error, written by hand the same way. It SHALL hold the common error in one `Command` variant, printing its message and returning its source, when it runs on the command exchange (CAPABILITY, FETCH, THREAD, SORT, LOGIN, LOGOUT, IDLE, the streamed APPEND, the six AUTHENTICATE mechanisms), and SHALL keep its own variants when it reads the stream itself (the two streamed FETCHes, STARTTLS, the greeting, the raw command).
 
-An error holding the common error in two variants SHALL NOT let it convert into the second one: the ID chained after a LOGIN or an AUTHENTICATE reaches `ServerId` through a constructor handed by name, the SEARCH of a client-side SORT is mapped to `Search`, and `ImapMailboxWatchError` converts from neither its EXAMINE nor its ENABLE, each mapped where it runs.
+The ID chained after a LOGIN or an AUTHENTICATE SHALL fail in the `Command` variant of the authentication's error, its `command` reading `ID`: it answers its status and its BYE as any command.
+
+An error holding the common error in two variants SHALL NOT let it convert into the second one: the SEARCH of a client-side SORT is mapped to `Search`, and `ImapMailboxWatchError` converts from neither its EXAMINE nor its ENABLE, each mapped where it runs.
 
 #### Scenario: A refused UID EXPUNGE
 
@@ -415,7 +417,7 @@ An error holding the common error in two variants SHALL NOT let it convert into 
 
 - **GIVEN** a LOGIN, or an AUTHENTICATE PLAIN, chaining an ID
 - **WHEN** the authentication completes with OK and the ID with `NO refused`
-- **THEN** it fails with the `ServerId` variant, reading `IMAP ID failed: NO refused`
+- **THEN** it fails with the `Command` variant, whose `command` is `ID`, reading `IMAP ID failed: NO refused` and giving the kind `NO`
 
 #### Scenario: A SEARCH refused in a client-side sort
 

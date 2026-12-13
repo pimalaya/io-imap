@@ -764,7 +764,7 @@ fn a_command_error_answers_status_and_connection_lost() {
     assert_seen(|err| Client::MailboxWatch(Watch::Enable(err)));
 }
 
-/// A CAPABILITY or ID chained after a greeting, a login or an
+/// A CAPABILITY chained after a greeting, a login or an
 /// authentication answers neither question, but for a lost stream.
 #[test]
 fn a_chained_command_error_answers_for_a_lost_stream_only() {
@@ -777,47 +777,31 @@ fn a_chained_command_error_answers_for_a_lost_stream_only() {
     assert_chained(|err| Client::SessionOpen(Session::Greeting(greeting(err))));
 
     let capability = |err| ImapLoginError::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapLoginError::ServerId;
     assert_chained(|err| Client::Login(capability(err)));
-    assert_chained(|err| Client::Login(id(err)));
     assert_chained(|err| Client::SessionOpen(Session::Login(capability(err))));
-    assert_chained(|err| Client::SessionOpen(Session::Login(id(err))));
 
     let capability = |err| ImapAuthAnonymousError::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapAuthAnonymousError::ServerId;
     assert_chained(|err| Client::Authenticate(Auth::Anonymous(capability(err))));
-    assert_chained(|err| Client::Authenticate(Auth::Anonymous(id(err))));
 
     let capability = |err| ImapAuthLoginError::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapAuthLoginError::ServerId;
     assert_chained(|err| Client::Authenticate(Auth::Login(capability(err))));
-    assert_chained(|err| Client::Authenticate(Auth::Login(id(err))));
 
     let capability = |err| ImapAuthPlainError::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapAuthPlainError::ServerId;
     assert_chained(|err| Client::Authenticate(Auth::Plain(capability(err))));
-    assert_chained(|err| Client::Authenticate(Auth::Plain(id(err))));
     assert_chained(|err| Client::SessionOpen(Session::AuthPlain(capability(err))));
-    assert_chained(|err| Client::SessionOpen(Session::AuthPlain(id(err))));
 
     let capability =
         |err| ImapAuthOauthbearerError::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapAuthOauthbearerError::ServerId;
     assert_chained(|err| Client::Authenticate(Auth::Oauthbearer(capability(err))));
-    assert_chained(|err| Client::Authenticate(Auth::Oauthbearer(id(err))));
 
     let capability = |err| ImapAuthXoauth2Error::Capability(ImapCapabilityGetError::Command(err));
-    let id = ImapAuthXoauth2Error::ServerId;
     assert_chained(|err| Client::Authenticate(Auth::Xoauth2(capability(err))));
-    assert_chained(|err| Client::Authenticate(Auth::Xoauth2(id(err))));
 
     #[cfg(feature = "scram")]
     {
         let capability =
             |err| ImapAuthScramSha256Error::Capability(ImapCapabilityGetError::Command(err));
-        let id = ImapAuthScramSha256Error::ServerId;
         assert_chained(|err| Client::Authenticate(Auth::ScramSha256(capability(err))));
-        assert_chained(|err| Client::Authenticate(Auth::ScramSha256(id(err))));
     }
 }
 

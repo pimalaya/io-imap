@@ -103,8 +103,9 @@ use crate::{
 /// Failure causes during the SASL PLAIN flow.
 #[derive(Clone, Debug)]
 pub enum ImapAuthPlainError {
-    /// The AUTHENTICATE command failed: a NO refuses the credentials,
-    /// a BAD the command.
+    /// The AUTHENTICATE command, or the ID chained after it, failed: its
+    /// `command` tells which, a NO to the AUTHENTICATE refusing the
+    /// credentials and a BAD the command.
     Command(ImapCommandError),
     /// The server never sent the expected continuation request.
     ExpectedContinuationRequest,
@@ -118,8 +119,6 @@ pub enum ImapAuthPlainError {
     Mechanism(SaslPlainError),
     /// The follow-up CAPABILITY command failed.
     Capability(ImapCapabilityGetError),
-    /// The follow-up ID command failed.
-    ServerId(ImapCommandError),
 }
 
 impl ImapAuthPlainError {
@@ -130,8 +129,7 @@ impl ImapAuthPlainError {
             Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
+            | Self::Capability(_) => None,
         }
     }
 
@@ -142,8 +140,7 @@ impl ImapAuthPlainError {
             Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
+            | Self::Capability(_) => false,
         }
     }
 }
@@ -156,7 +153,6 @@ impl fmt::Display for ImapAuthPlainError {
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE PLAIN failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE PLAIN failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
-            Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -167,7 +163,6 @@ impl Error for ImapAuthPlainError {
             Self::Command(err) => err.source(),
             Self::Mechanism(err) => Some(err),
             Self::Capability(err) => err.source(),
-            Self::ServerId(err) => err.source(),
             _ => None,
         }
     }
@@ -193,10 +188,6 @@ impl From<ImapCapabilityGetError> for ImapAuthPlainError {
 
 impl ImapAuthFailure<SaslPlain> for ImapAuthPlainError {
     const COMMAND: &'static str = "AUTHENTICATE PLAIN";
-
-    fn server_id(err: ImapCommandError) -> Self {
-        Self::ServerId(err)
-    }
 
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest

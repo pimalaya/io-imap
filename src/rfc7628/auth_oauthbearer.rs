@@ -113,8 +113,9 @@ use crate::{
 /// Failure causes during the SASL OAUTHBEARER flow.
 #[derive(Clone, Debug)]
 pub enum ImapAuthOauthbearerError {
-    /// The AUTHENTICATE command failed: a NO refuses the credentials,
-    /// a BAD the command.
+    /// The AUTHENTICATE command, or the ID chained after it, failed: its
+    /// `command` tells which, a NO to the AUTHENTICATE refusing the
+    /// credentials and a BAD the command.
     Command(ImapCommandError),
     /// The server rejected authentication with a tagged NO after
     /// returning an error payload in a challenge.
@@ -136,8 +137,6 @@ pub enum ImapAuthOauthbearerError {
     Mechanism(SaslOauthbearerError),
     /// The follow-up CAPABILITY command failed.
     Capability(ImapCapabilityGetError),
-    /// The follow-up ID command failed.
-    ServerId(ImapCommandError),
 }
 
 impl ImapAuthOauthbearerError {
@@ -149,8 +148,7 @@ impl ImapAuthOauthbearerError {
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
+            | Self::Capability(_) => None,
         }
     }
 
@@ -162,8 +160,7 @@ impl ImapAuthOauthbearerError {
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
+            | Self::Capability(_) => false,
         }
     }
 }
@@ -177,7 +174,6 @@ impl fmt::Display for ImapAuthOauthbearerError {
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE OAUTHBEARER failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE OAUTHBEARER failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
-            Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -188,7 +184,6 @@ impl Error for ImapAuthOauthbearerError {
             Self::Command(err) => err.source(),
             Self::Mechanism(err) => Some(err),
             Self::Capability(err) => err.source(),
-            Self::ServerId(err) => err.source(),
             _ => None,
         }
     }
@@ -214,10 +209,6 @@ impl From<ImapCapabilityGetError> for ImapAuthOauthbearerError {
 
 impl ImapAuthFailure<SaslOauthbearer> for ImapAuthOauthbearerError {
     const COMMAND: &'static str = "AUTHENTICATE OAUTHBEARER";
-
-    fn server_id(err: ImapCommandError) -> Self {
-        Self::ServerId(err)
-    }
 
     /// Turns a NO into the reason the mechanism holds, when it holds
     /// one: the JSON explaining a rejected token was sent in a

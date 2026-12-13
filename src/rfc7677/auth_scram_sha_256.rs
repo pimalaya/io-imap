@@ -128,8 +128,9 @@ const NONCE_LEN: usize = 18;
 /// Failure causes during the SASL SCRAM-SHA-256 flow.
 #[derive(Clone, Debug)]
 pub enum ImapAuthScramSha256Error {
-    /// The AUTHENTICATE command failed: a NO refuses the credentials,
-    /// a BAD the command.
+    /// The AUTHENTICATE command, or the ID chained after it, failed: its
+    /// `command` tells which, a NO to the AUTHENTICATE refusing the
+    /// credentials and a BAD the command.
     Command(ImapCommandError),
     /// The client nonce left empty could not be drawn: the host's random
     /// bytes failed, before anything was written.
@@ -148,8 +149,6 @@ pub enum ImapAuthScramSha256Error {
     Mechanism(SaslScramError),
     /// The follow-up CAPABILITY command failed.
     Capability(ImapCapabilityGetError),
-    /// The follow-up ID command failed.
-    ServerId(ImapCommandError),
 }
 
 impl ImapAuthScramSha256Error {
@@ -161,8 +160,7 @@ impl ImapAuthScramSha256Error {
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => None,
+            | Self::Capability(_) => None,
         }
     }
 
@@ -174,8 +172,7 @@ impl ImapAuthScramSha256Error {
             | Self::ExpectedContinuationRequest
             | Self::UnexpectedOk
             | Self::Mechanism(_)
-            | Self::Capability(_)
-            | Self::ServerId(_) => false,
+            | Self::Capability(_) => false,
         }
     }
 }
@@ -189,7 +186,6 @@ impl fmt::Display for ImapAuthScramSha256Error {
             Self::UnexpectedOk => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed: server returned OK before the mechanism could complete"),
             Self::Mechanism(_) => f.write_str("IMAP AUTHENTICATE SCRAM-SHA-256 failed"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
-            Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -201,7 +197,6 @@ impl Error for ImapAuthScramSha256Error {
             Self::Random(err) => Some(err),
             Self::Mechanism(err) => Some(err),
             Self::Capability(err) => err.source(),
-            Self::ServerId(err) => err.source(),
             _ => None,
         }
     }
@@ -233,10 +228,6 @@ impl From<ImapCapabilityGetError> for ImapAuthScramSha256Error {
 
 impl ImapAuthFailure<SaslScramSha256> for ImapAuthScramSha256Error {
     const COMMAND: &'static str = "AUTHENTICATE SCRAM-SHA-256";
-
-    fn server_id(err: ImapCommandError) -> Self {
-        Self::ServerId(err)
-    }
 
     fn expected_continuation() -> Self {
         Self::ExpectedContinuationRequest

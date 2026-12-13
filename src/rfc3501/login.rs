@@ -91,23 +91,22 @@ use crate::{
 /// Failure causes during the IMAP LOGIN flow.
 #[derive(Clone, Debug)]
 pub enum ImapLoginError {
-    /// The LOGIN command failed: a NO refuses the credentials.
+    /// The LOGIN command, or the ID chained after it, failed: its
+    /// `command` tells which, a NO to the LOGIN refusing the credentials.
     Command(ImapCommandError),
     /// The user or password failed imap-types validation: a NUL, which
     /// no IMAP string carries. Nothing was written.
     InvalidCredentials(ValidationError),
     /// The post-login CAPABILITY round-trip failed.
     Capability(ImapCapabilityGetError),
-    /// The post-login ID round-trip failed.
-    ServerId(ImapCommandError),
 }
 
 impl ImapLoginError {
-    /// The status of the NO or BAD that refused the LOGIN.
+    /// The status of the NO or BAD that refused the LOGIN or its ID.
     pub(crate) fn status(&self) -> Option<&ImapStatusError> {
         match self {
             Self::Command(err) => err.status(),
-            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => None,
+            Self::InvalidCredentials(_) | Self::Capability(_) => None,
         }
     }
 
@@ -115,7 +114,7 @@ impl ImapLoginError {
     pub(crate) fn is_bye(&self) -> bool {
         match self {
             Self::Command(err) => err.is_bye(),
-            Self::InvalidCredentials(_) | Self::Capability(_) | Self::ServerId(_) => false,
+            Self::InvalidCredentials(_) | Self::Capability(_) => false,
         }
     }
 }
@@ -126,7 +125,6 @@ impl fmt::Display for ImapLoginError {
             Self::Command(err) => fmt::Display::fmt(err, f),
             Self::InvalidCredentials(_) => f.write_str("Invalid IMAP LOGIN credentials"),
             Self::Capability(err) => fmt::Display::fmt(err, f),
-            Self::ServerId(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -137,7 +135,6 @@ impl Error for ImapLoginError {
             Self::Command(err) => err.source(),
             Self::InvalidCredentials(err) => Some(err),
             Self::Capability(err) => err.source(),
-            Self::ServerId(err) => err.source(),
         }
     }
 }
@@ -198,7 +195,6 @@ pub async fn imap_login<V: ImapIo>(
     let observed = capability_from(out.code(), &out);
 
     let ensure = opts.ensure_capabilities;
-    let server_id = ImapLoginError::ServerId;
 
-    imap_auth_done(io, handle, observed, ensure, opts.auto_id, server_id).await
+    imap_auth_done(io, handle, observed, ensure, opts.auto_id).await
 }

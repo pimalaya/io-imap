@@ -133,10 +133,17 @@ The body requests (`ImapMessageBodyStart`, `ImapMessageBodyChunk`, `ImapMessageB
 - **WHEN** the FETCH of a client-side sort ends on a BYE
 - **THEN** the command error asks the sort error, which asks its FETCH error, and the connection is lost
 
-#### Scenario: A CAPABILITY or an ID chained after a login
+#### Scenario: A CAPABILITY chained after a login
 
-- **WHEN** the CAPABILITY or the ID chained after a LOGIN is refused with NO, or answered with a BYE
+- **WHEN** the CAPABILITY chained after a LOGIN is refused with NO, or answered with a BYE
 - **THEN** the command error gives no status, and the connection is not lost
+
+#### Scenario: An ID chained after a login
+
+- **WHEN** the ID chained after a LOGIN, or an AUTHENTICATE, is refused with NO
+- **THEN** the command error gives the status of that NO, and the connection is kept
+- **WHEN** it is answered with a BYE
+- **THEN** the connection is lost
 
 ### Requirement: The command error holds the commands with no failure of their own in one variant
 

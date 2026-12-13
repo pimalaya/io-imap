@@ -119,9 +119,9 @@ const LOGGED_OUT: [Failure; 4] = [
     UNDECODABLE,
 ];
 
-/// The failures of a CAPABILITY or ID chained after a login or an
+/// The failures of a CAPABILITY chained after a login or an
 /// authentication: the messages are those of the command, and only the
-/// lost stream is seen.
+/// lost stream is seen. An ID chained there fails as any command.
 const CHAINED: [Failure; 6] = [
     Failure {
         answers: KEPT,
@@ -540,7 +540,7 @@ fn cases() -> Vec<Case> {
             );
             logged.err()
         }),
-        Case::second("ID", "A1 OK done\r\n", &CHAINED, |client| {
+        Case::second("ID", "A1 OK done\r\n", &SEEN, |client| {
             let logged =
                 client
                     .app
@@ -585,7 +585,7 @@ fn cases() -> Vec<Case> {
             );
             authenticated.err()
         }),
-        Case::second("ID", "A1 OK done\r\n", &CHAINED, |client| {
+        Case::second("ID", "A1 OK done\r\n", &SEEN, |client| {
             client
                 .app
                 .imap_authenticate(&mut client.session, plain(), inline_then_id())
@@ -652,11 +652,10 @@ fn a_failed_command_names_itself_and_says_each_level_once() {
     }
 }
 
-/// An ID refused after a LOGIN or an AUTHENTICATE that succeeded is not
-/// the refusal of the authentication: it keeps its own variant, gives no
-/// status and keeps the connection.
+/// The ID chained after a LOGIN or an AUTHENTICATE that succeeded fails
+/// in the `Command` variant of the authentication, named `ID`.
 #[test]
-fn a_refused_chained_id_is_not_a_refused_authentication() {
+fn a_chained_id_fails_in_the_command_variant() {
     let replies = || ["A1 OK done\r\n".as_bytes(), b"A2 NO refused\r\n"];
 
     let mut client = Client::new(replies());
@@ -666,12 +665,9 @@ fn a_refused_chained_id_is_not_a_refused_authentication() {
     let err = logged.expect_err("ID after LOGIN");
 
     assert!(
-        matches!(err, ImapClientError::Login(ImapLoginError::ServerId(_))),
+        matches!(&err, ImapClientError::Login(ImapLoginError::Command(id)) if id.command == "ID"),
         "{err:?}"
     );
-    assert_eq!(["IMAP ID failed: NO refused"], *chain(&err));
-    assert!(err.status().is_none(), "{err:?}");
-    assert!(!err.is_connection_lost(), "{err:?}");
 
     let mut client = Client::new(replies());
     let authenticated =
@@ -682,16 +678,13 @@ fn a_refused_chained_id_is_not_a_refused_authentication() {
 
     assert!(
         matches!(
-            err,
+            &err,
             ImapClientError::Authenticate(ImapAuthenticateError::Plain(
-                ImapAuthPlainError::ServerId(_)
-            ))
+                ImapAuthPlainError::Command(id)
+            )) if id.command == "ID"
         ),
         "{err:?}"
     );
-    assert_eq!(["IMAP ID failed: NO refused"], *chain(&err));
-    assert!(err.status().is_none(), "{err:?}");
-    assert!(!err.is_connection_lost(), "{err:?}");
 }
 
 /// The SEARCH of a client-side SORT refused with NO fails the SORT with

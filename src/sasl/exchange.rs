@@ -39,17 +39,13 @@ pub(crate) type ImapAutoId = Option<Vec<(IString<'static>, NString<'static>)>>;
 
 /// How the error of an AUTHENTICATE coroutine reports its failures.
 ///
-/// The failure of the command itself converts into it; the failure of
-/// the ID chained after it is the same type and never converts: it goes
-/// through [`server_id`](Self::server_id).
+/// The failure of the command itself, and of the ID chained after it,
+/// converts into it.
 pub(crate) trait ImapAuthFailure<M: SaslCoroutine>:
     From<ImapCommandError> + From<M::Error> + From<ImapCapabilityGetError>
 {
     /// The command as its failure names it, such as `AUTHENTICATE PLAIN`.
     const COMMAND: &'static str;
-
-    /// The ID chained after the authentication failed.
-    fn server_id(err: ImapCommandError) -> Self;
 
     /// The server refused the exchange with NO.
     ///
@@ -196,27 +192,25 @@ where
         let observed = capability_from(tagged.body.code.as_ref(), &out);
         let ensure = policy.ensure_capabilities;
 
-        return imap_auth_done(io, handle, observed, ensure, policy.auto_id, E::server_id).await;
+        return imap_auth_done(io, handle, observed, ensure, policy.auto_id).await;
     }
 }
 
 /// Ends a successful authentication: fetches the capabilities when asked
 /// and none were observed, then sends ID when asked.
 ///
-/// A failed ID is handed to `server_id`, never converted: its error is
-/// the type of a failed command, which the caller holds for its own
-/// command too.
+/// A failed ID converts as a failed command: its NO or BAD gives its
+/// status, its BYE loses the connection.
 pub(crate) async fn imap_auth_done<V, E>(
     io: Io<V>,
     handle: Handle,
     observed: Option<Vec<Capability<'static>>>,
     ensure_capabilities: bool,
     auto_id: ImapAutoId,
-    server_id: fn(ImapCommandError) -> E,
 ) -> Result<Vec<Capability<'static>>, E>
 where
     V: ImapIo,
-    E: From<ImapCapabilityGetError>,
+    E: From<ImapCommandError> + From<ImapCapabilityGetError>,
 {
     debug!("authenticated");
     let mut capability = observed.unwrap_or_default();
@@ -229,8 +223,7 @@ where
     if let Some(parameters) = auto_id {
         debug!("send id");
         let parameters = (!parameters.is_empty()).then_some(parameters);
-        let id = imap_server_id(io, handle, ImapServerIdOptions { parameters }).await;
-        id.map_err(server_id)?;
+        imap_server_id(io, handle, ImapServerIdOptions { parameters }).await?;
     }
 
     Ok(capability)
