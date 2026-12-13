@@ -23,11 +23,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{
-//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
-//!     },
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
@@ -39,12 +36,15 @@
 //!         },
 //!     },
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Random(io_free::random::RandomBytes),
+//!         Random(io_random::RandomBytes),
 //!         Body(ImapMessageBodyWrite),
 //!     }
 //! }
@@ -128,11 +128,8 @@ use imap_codec::{
         response::{Code, Data},
     },
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
 
 use crate::{

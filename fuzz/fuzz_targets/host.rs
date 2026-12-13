@@ -6,17 +6,17 @@
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetError, NetRead, NetReadParams, NetWrite},
     pump::{Pump, PumpState},
-    random::RandomBytes,
     vocab,
 };
 use io_imap::rfc3501::{
     fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
     fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
 };
+use io_net::{NetAnswer, NetError, NetRead, NetReadParams, NetWrite};
+use io_random::RandomBytes;
 
 use crate::reads::Reads;
 

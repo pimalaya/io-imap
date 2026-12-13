@@ -17,15 +17,15 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::expunge::imap_mailbox_expunge,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
@@ -72,7 +72,7 @@ use core::num::NonZeroU32;
 use alloc::vec::Vec;
 
 use imap_codec::imap_types::{command::CommandBody, response::Data};
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::trace;
 
 use crate::{

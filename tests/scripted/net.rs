@@ -9,14 +9,13 @@ use std::{collections::VecDeque, future};
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
-    net::{
-        Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield, connect::NetConnect,
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::NetConnect, tls::NetTlsUpgrade,
 };
 
 /// The canned side of the streams, and what the module saw.
@@ -74,7 +73,6 @@ impl<V: NetIo> Serve<Net, V> for NetReplies {
             }
             NetYield::Close(handle) => {
                 self.seen.push(format!("close {}", handle.0));
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Write(params) => {
@@ -125,4 +123,4 @@ impl<V: NetIo> ServeAsync<Net, V> for NetReplies {
 pub type Module<'a> = NetReplies;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

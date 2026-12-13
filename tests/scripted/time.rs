@@ -9,10 +9,9 @@ use io_free::{
     app::{self, Serve, ServeAsync},
     buffer::HostBuffers,
     pump::Answer,
-    slot,
-    time::{Time, TimeInterrupted, TimeIo, TimeNow, TimeSleep, TimeYield},
     vocab::Yields,
 };
+use io_time::{Time, TimeInterrupted, TimeIo, TimeNow, TimeSleep, TimeSlot, TimeYield};
 
 /// The sleeps asked.
 #[derive(Debug, Default)]
@@ -52,4 +51,4 @@ impl<V: TimeIo> ServeAsync<Time, V> for Clock {
 pub type Module<'a> = Clock;
 
 /// Its slot.
-pub type Slot = slot::Time;
+pub type Slot = TimeSlot;

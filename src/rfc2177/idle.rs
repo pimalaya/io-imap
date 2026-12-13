@@ -32,13 +32,9 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{
-//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
-//!     },
 //!     pump::{Pump, PumpState},
-//!     time::TimeNow,
 //!     vocab,
 //! };
 //! use io_imap::{
@@ -46,12 +42,16 @@
 //!         ImapIdleEmit, ImapIdleOptions, imap_idle, imap_idle_done,
 //!     },
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
+//! use io_time::TimeNow;
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Random(io_free::random::RandomBytes),
+//!         Random(io_random::RandomBytes),
 //!         Now(TimeNow),
 //!         Emit(ImapIdleEmit),
 //!     }
@@ -139,14 +139,14 @@ use imap_codec::{
     },
 };
 use io_free::{
-    buffer::HostBuffers,
+    buffer::{Handle, HostBuffers, ReadView},
     forward::{self, Forward},
     io::Io,
-    net::{Handle, NetError, ReadView},
     pump::Answer,
-    time::TimeNow,
     vocab::{Request, Yields},
 };
+use io_net::{NetAsk, NetError};
+use io_time::{TimeAsk, TimeNow};
 use log::{debug, trace};
 
 use crate::{
@@ -574,7 +574,7 @@ impl EventReader {
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::ReadView;
+    use io_free::buffer::ReadView;
 
     use crate::rfc2177::idle::*;
 

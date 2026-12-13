@@ -17,8 +17,8 @@
 //! use io_imap::client::ImapRun;
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     random: io_free_hosts::random;
+//!     net: io_net_std;
+//!     random: io_random_std;
 //! }
 //!
 //! let mut app = App::new(&config);
@@ -51,10 +51,8 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::{
-    net::{Handle, NetClose},
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, vocab::Yields};
+use io_net::{NetAsk, NetClose};
 use io_sasl::mechanism::Sasl;
 use secrecy::{ExposeSecret, SecretString};
 
@@ -156,7 +154,8 @@ io_free::run_traits! {
     ///
     /// Everything [`ImapRun`] says holds; each future is `Send`. A future
     /// dropped mid-command leaves its stream out of step: the next command
-    /// fails with a lost connection, and `App::close` clears the stream.
+    /// fails with a lost connection, and closing the stream clears it
+    /// (`app.run(|io| io.close(handle))`).
     pub trait ImapRunAsync;
 
     vocab: ImapRunIo;
@@ -245,7 +244,8 @@ io_free::run_traits! {
         session.run(imap_authenticate(io, session.handle, sasl, opts))
     }
 
-    /// `LOGOUT`; ends the session, its stream left for `App::close`.
+    /// `LOGOUT`; ends the session, its stream left for the caller to close
+    /// (`app.run(|io| io.close(session.handle))`).
     fn imap_logout(session: &mut ImapSession) -> Result<(), ImapClientError> {
         session.run(imap_logout(io, session.handle))
     }

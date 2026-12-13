@@ -20,9 +20,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -30,6 +29,7 @@
 //!     rfc3501::store::{ImapMessageStoreOptions, imap_message_store},
 //!     types::flag::{Flag, StoreType},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
@@ -84,9 +84,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -96,6 +95,7 @@
 //!     },
 //!     types::flag::{Flag, StoreType},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
@@ -153,7 +153,7 @@ use imap_codec::imap_types::{
     response::Data,
     sequence::SequenceSet,
 };
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::trace;
 
 use crate::{

@@ -11,13 +11,7 @@ mod scripted;
 
 use alloc::{string::ToString, vec};
 
-use io_free::{
-    io::Io,
-    net::{
-        Handle, NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
-};
+use io_free::{buffer::Handle, io::Io};
 #[cfg(feature = "scram")]
 use io_imap::rfc7677::auth_scram_sha_256::*;
 use io_imap::{
@@ -26,6 +20,10 @@ use io_imap::{
     send::{ImapCommandError, ImapCommandFailure},
     session::*,
     types::response::Capability,
+};
+use io_net::{
+    NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;

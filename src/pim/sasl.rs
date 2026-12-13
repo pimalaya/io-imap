@@ -10,8 +10,11 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "scram")]
 use base64_codec::codec::Base64Codec;
-use io_free::{io::Io, random::RandomIo};
+use io_free::io::Io;
 use io_pim::{error::PimError, secret::PimSecret};
+#[cfg(feature = "scram")]
+use io_random::RandomAsk;
+use io_random::RandomIo;
 use io_sasl::{
     login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
     rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,

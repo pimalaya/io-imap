@@ -21,10 +21,7 @@ use alloc::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
-    random::RandomBytes,
-    time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab,
 };
 use io_imap::{
@@ -40,6 +37,9 @@ use io_imap::{
     },
     watch::*,
 };
+use io_net::{NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams};
+use io_random::RandomBytes;
+use io_time::{TimeInterrupted, TimeNow, TimeSleep};
 
 use crate::scripted::HANDLE;
 

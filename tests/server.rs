@@ -11,12 +11,9 @@ use std::{future::Future, pin::pin, time::Duration};
 
 #[cfg(feature = "client")]
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
     pump::{Pump, PumpState},
-    random::RandomBytes,
-    time::TimeNow,
     vocab,
 };
 use io_imap::{
@@ -39,6 +36,12 @@ use io_imap::{
         sequence::SequenceSet,
     },
 };
+#[cfg(feature = "client")]
+use io_net::{NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams};
+#[cfg(feature = "client")]
+use io_random::RandomBytes;
+#[cfg(feature = "client")]
+use io_time::TimeNow;
 use secrecy::ExposeSecret;
 
 #[cfg(feature = "client")]

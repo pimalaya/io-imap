@@ -24,10 +24,9 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use std::{error::Error, io};
 
 use io_free::{
-    buffer::HostBuffers,
+    buffer::{Handle, HostBuffers},
     io::Io,
-    net::{Handle, NetError, NetOutOfStep, connect::NetEndpoint},
-    random::RandomError,
+    run::RunAsync,
 };
 #[cfg(feature = "scram")]
 use io_imap::rfc7677::auth_scram_sha_256::*;
@@ -54,6 +53,8 @@ use io_imap::{
     },
     watch::*,
 };
+use io_net::{NetAsk, NetError, NetOutOfStep, connect::NetEndpoint};
+use io_random::RandomError;
 use io_sasl::{
     login::SaslLoginCreds,
     mechanism::{Sasl, SaslMechanism},
@@ -407,7 +408,7 @@ fn a_run_dropped_mid_command_loses_the_session() {
     assert!(session.is_lost());
     assert_eq!(b"A1 NOOP\r\n".as_slice(), app.modules.net.written());
 
-    block_on(app.close(HANDLE)).unwrap();
+    block_on(app.run(|io| io.close(HANDLE))).unwrap();
     assert!(!app.buffers.out_of_step(HANDLE));
 }
 

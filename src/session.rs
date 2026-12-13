@@ -27,7 +27,6 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::NetYield,
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -36,6 +35,7 @@
 //!         ImapSessionOpenOptions, ImapSessionTransport, imap_session_open,
 //!     },
 //! };
+//! use io_net::NetYield;
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let transport = ImapSessionTransport::Tcp {
@@ -95,12 +95,10 @@ use imap_codec::imap_types::{
     core::{IString, NString},
     response::Capability,
 };
-use io_free::{
-    io::Io,
-    net::{
-        Handle, NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
+use io_free::{buffer::Handle, io::Io};
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;

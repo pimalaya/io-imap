@@ -42,7 +42,7 @@
 //! there: it starts at the resync, so what changed meanwhile is emitted.
 //!
 //! Beside the reads, writes and tags of every command, the watch asks the
-//! host's clock ([`TimeNow`](io_free::time::TimeNow) for the IDLE refresh,
+//! host's clock ([`TimeNow`](io_time::TimeNow) for the IDLE refresh,
 //! [`TimeSleep`] between two re-reads of a polling watch), hands each
 //! change over with [`ImapMailboxWatchEmit`], and tells once with
 //! [`ImapMailboxWatchOpen`] that its mailbox is open, which tells an
@@ -75,13 +75,9 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{
-//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
-//!     },
 //!     pump::{Pump, PumpState},
-//!     time::{TimeInterrupted, TimeNow, TimeSleep},
 //!     vocab,
 //! };
 //! use io_imap::{
@@ -91,12 +87,16 @@
 //!         ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch,
 //!     },
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
+//! use io_time::{TimeInterrupted, TimeNow, TimeSleep};
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Random(io_free::random::RandomBytes),
+//!         Random(io_random::RandomBytes),
 //!         Now(TimeNow),
 //!         Sleep(TimeSleep),
 //!         Emit(ImapMailboxWatchEmit),
@@ -218,16 +218,15 @@ use imap_codec::imap_types::{
     sequence::{Sequence, SequenceSet},
 };
 use io_free::{
-    buffer::HostBuffers,
+    buffer::{Handle, HostBuffers},
     forward::{self, Forward},
     io::Io,
-    net::Handle,
     pump::Answer,
     slot::Route,
-    time::TimeSleep,
     vocab,
     vocab::{Request, Yields},
 };
+use io_time::{TimeAsk, TimeSleep};
 use log::{debug, trace};
 
 use crate::{

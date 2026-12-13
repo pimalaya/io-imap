@@ -150,7 +150,7 @@ fn the_end_of_the_stream_fails_the_next_command() {
 mod send {
     use core::error::Error;
 
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
     use io_imap::{
         codec::{ResponseCodec, decode::Decoder},
         coroutine::Imap,
@@ -165,6 +165,7 @@ mod send {
             response::{Data, Response, Status, StatusKind, Tagged},
         },
     };
+    use io_net::NetError;
 
     use crate::scripted::{HANDLE, Step::*, run, script};
 

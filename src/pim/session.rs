@@ -4,7 +4,8 @@
 //! `NOOP`, opened and authenticated otherwise, ended by `close`. A session
 //! the application lent is taken as is and left open.
 
-use io_free::net::Handle;
+use io_free::buffer::Handle;
+use io_net::NetAsk;
 use io_pim::{error::PimError, secret::PimSecret};
 use log::debug;
 

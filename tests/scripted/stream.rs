@@ -8,9 +8,7 @@ use core::{future::Future, pin::pin};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
-    net::{NetError, NetRead, NetWrite},
     pump::{Pump, PumpState},
-    random::RandomBytes,
     vocab,
 };
 use io_imap::rfc3501::{
@@ -18,6 +16,8 @@ use io_imap::rfc3501::{
     fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
     fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
 };
+use io_net::{NetAnswer, NetError, NetRead, NetWrite};
+use io_random::RandomBytes;
 
 use crate::scripted::{HANDLE, draw};
 

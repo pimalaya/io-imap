@@ -3,15 +3,16 @@
 //! The vocabulary the IMAP coroutines run over, the capabilities they ask
 //! of any other, and the tag each command is drawn.
 //!
-//! The core itself (requests, vocabularies, driver, pump, buffers,
-//! layers) lives in [io-free](io_free). Every client coroutine of this
-//! crate is an `async fn` bounded by [`ImapIo`] or [`ImapSessionIo`], so
-//! it runs over any vocabulary holding the requests it asks: [`Imap`] for
-//! a host speaking IMAP only, or an application's own vocabulary declared
-//! by its `app!` catalogue, with a net and a random module. [`Imap`]
-//! embeds io-free's whole network group beside io-free's [`RandomBytes`],
-//! which draws the tag of each command and a SCRAM client nonce left
-//! empty.
+//! The core itself (vocabularies, driver, pump, buffers, layers) lives in
+//! [io-free](io_free), the requests in [io-net](io_net),
+//! [io-random](io_random) and [io-time](io_time). Every client coroutine
+//! of this crate is an `async fn` bounded by [`ImapIo`] or
+//! [`ImapSessionIo`], so it runs over any vocabulary holding the requests
+//! it asks: [`Imap`] for a host speaking IMAP only, or an application's
+//! own vocabulary declared by its `app!` catalogue, with a net and a
+//! random module. [`Imap`] embeds io-net's whole network group beside
+//! io-random's [`RandomBytes`], which draws the tag of each command and a
+//! SCRAM client nonce left empty.
 //!
 //! Each vocabulary they run over compiles a copy of them, in the crate
 //! picking it: a binary driving IMAP over [`Imap`] and over a vocabulary
@@ -26,13 +27,9 @@
 use alloc::format;
 
 use imap_codec::imap_types::core::Tag;
-use io_free::{
-    io::Io,
-    net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
-    random::{RandomBytes, RandomError, RandomIo},
-    vocab,
-    vocab::Yields,
-};
+use io_free::{io::Io, vocab, vocab::Yields};
+use io_net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
+use io_random::{RandomAsk, RandomBytes, RandomError, RandomIo};
 
 /// The random octets a tag is drawn from.
 pub const IMAP_TAG_LEN: usize = 8;
@@ -50,7 +47,7 @@ impl<V: ImapIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ImapSessionIo for V
 
 vocab! {
     Imap, ImapYield, ImapOutput {
-        Net(group io_free::net_group),
+        Net(group io_net::net_group),
         Random(RandomBytes),
     }
 }

@@ -39,11 +39,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{
-//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
-//!     },
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
@@ -58,12 +55,15 @@
 //!     },
 //!     types::sequence::SequenceSet,
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Random(io_free::random::RandomBytes),
+//!         Random(io_random::RandomBytes),
 //!         Start(ImapMessageBodyStart),
 //!         Chunk(ImapMessageBodyChunk),
 //!         Stream(ImapMessageBodyStream),
@@ -161,12 +161,9 @@ use imap_codec::imap_types::{
     fetch::{MacroOrMessageDataItemNames, MessageDataItemName},
     sequence::SequenceSet,
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-    random::RandomError,
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::NetError;
+use io_random::RandomError;
 use log::{debug, trace};
 
 use crate::{

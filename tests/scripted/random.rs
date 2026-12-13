@@ -8,11 +8,10 @@ use io_free::{
     app::{self, Serve, ServeAsync},
     buffer::HostBuffers,
     pump::Answer,
-    random::{RandomBytes, RandomError},
-    slot,
     vocab::Yields,
 };
 use io_imap::coroutine::IMAP_TAG_LEN;
+use io_random::{RandomBytes, RandomError, RandomSlot};
 
 use crate::scripted::draw;
 
@@ -65,4 +64,4 @@ impl<V: Yields<RandomBytes>> ServeAsync<RandomBytes, V> for RandomScripted {
 pub type Module<'a> = RandomScripted;
 
 /// Its slot.
-pub type Slot = slot::Random;
+pub type Slot = RandomSlot;

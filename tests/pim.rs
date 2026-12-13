@@ -19,9 +19,10 @@ use std::{
 
 #[cfg(feature = "scram")]
 use base64_codec::codec::Base64Codec;
-#[cfg(feature = "scram")]
-use io_free::random::RandomError;
-use io_free::{buffer::ReadBuffers, net::Handle, run::Run};
+use io_free::{
+    buffer::{Handle, ReadBuffers},
+    run::Run,
+};
 use io_imap::{
     client::ImapRun,
     pim::{ImapPimBackend, ImapPimConfig, sasl::ImapPimSasl},
@@ -44,6 +45,8 @@ use io_pim::{
         raw::PimSecretRaw,
     },
 };
+#[cfg(feature = "scram")]
+use io_random::RandomError;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 #[cfg(feature = "scram")]
 use secrecy::SecretString;
@@ -60,14 +63,13 @@ mod tcp {
 
     use io_free::{
         app::{self, Serve},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetEndpoint},
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint},
     };
 
     /// The open sockets, by handle.
@@ -136,7 +138,6 @@ mod tcp {
                         stream.take();
                     }
 
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 _ => panic!("unexpected stream request"),
@@ -146,7 +147,7 @@ mod tcp {
 
     pub type Module<'a> = Tcp;
 
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }
 
 /// The program module: every program prints the password.
@@ -154,11 +155,10 @@ mod pass {
     use io_free::{
         app::{self, Serve},
         buffer::HostBuffers,
-        process::{ProcessCommand, ProcessExec, ProcessOutput},
         pump::Answer,
-        slot,
         vocab::Yields,
     };
+    use io_process::{ProcessCommand, ProcessExec, ProcessOutput, ProcessSlot};
 
     use crate::PASSWORD;
 
@@ -191,7 +191,7 @@ mod pass {
 
     pub type Module<'a> = Pass;
 
-    pub type Slot = slot::Process;
+    pub type Slot = ProcessSlot;
 }
 
 /// The random module: tags `A1`, `A2` and so on, what it answers to any
@@ -201,11 +201,10 @@ mod random {
         app::{self, Serve},
         buffer::HostBuffers,
         pump::Answer,
-        random::{RandomBytes, RandomError},
-        slot,
         vocab::Yields,
     };
     use io_imap::coroutine::IMAP_TAG_LEN;
+    use io_random::{RandomBytes, RandomError, RandomSlot};
 
     /// No source of random bytes but for tags, unless a test gives one.
     #[derive(Debug)]
@@ -242,7 +241,7 @@ mod random {
 
     pub type Module<'a> = Random;
 
-    pub type Slot = slot::Random;
+    pub type Slot = RandomSlot;
 }
 
 io_free::app! {

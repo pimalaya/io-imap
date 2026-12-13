@@ -1,7 +1,7 @@
 //! # Live test helpers
 //!
 //! Shared helpers for provider integration tests, on an `app!` catalogue
-//! over io-free-hosts' net module: [`run_imaps`] and [`run_imap`] log in
+//! over io-net-std's net module: [`run_imaps`] and [`run_imap`] log in
 //! with LOGIN and run a short flow, [`run_client`] opens a session with
 //! SASL and runs every command the server advertises, a watch on a second
 //! connection beside it, then tears down what it created.
@@ -25,8 +25,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use io_free::buffer::ReadBuffers;
-use io_free_hosts::{net::view::NetView, time::std::TimeHostStd};
+use io_free::{buffer::ReadBuffers, run::Run};
 use io_imap::{
     client::{ImapBodyRun, ImapRun, ImapSession, ImapWatchRun, error::ImapClientError},
     rfc3501::{
@@ -54,7 +53,10 @@ use io_imap::{
     },
     watch::{ImapMailboxWatchEvent, ImapMailboxWatchOptions},
 };
+use io_net::NetAsk;
+use io_net_std::view::NetView;
 use io_sasl::mechanism::Sasl;
+use io_time_std::TimeHostStd;
 use url::Url;
 
 /// Unique subject of the message appended mid-flow, used to recognise it
@@ -68,8 +70,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub mod body {
     use std::{collections::VecDeque, io};
 
-    use io_free::net::NetError;
     use io_imap::body::{ImapMessageBodies, ImapMessageBody, ImapMessageBodySink};
+    use io_net::NetError;
 
     /// The bodies the module got, and the message it appends.
     #[derive(Debug, Default)]
@@ -168,10 +170,10 @@ pub mod watch {
 }
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
-    time: io_free_hosts::time::std;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
+    time: io_time_std;
     body: crate::common::body;
     watch: crate::common::watch;
 }
@@ -349,7 +351,7 @@ fn run(url: &Url, username: &str, password: &str) {
 
     app.imap_mailbox_expunge(&mut session).expect("EXPUNGE");
     app.imap_logout(&mut session).expect("LOGOUT");
-    app.close(session.handle).ok();
+    app.run(|io| io.close(session.handle)).ok();
 }
 
 /// A shared end-to-end flow over the commands of the extension traits.
@@ -703,7 +705,7 @@ fn watch(
 
         app.imap_mailbox_watch(&mut session, &capabilities, mailbox, &mut state, opts)
             .expect("watch mailbox");
-        app.close(session.handle).ok();
+        app.run(|io| io.close(session.handle)).ok();
     });
 
     (events, opened, stop, watcher)

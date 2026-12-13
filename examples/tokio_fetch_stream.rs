@@ -35,19 +35,14 @@ use core::num::NonZeroU32;
 
 use std::{env, error::Error, io, pin::pin, sync::Arc};
 
-use io_free::{
-    buffer::*,
-    io::*,
-    net::{connect::*, tls::*, *},
-    pump::*,
-    random::*,
-    vocab,
-};
+use io_free::{buffer::*, io::*, pump::*, vocab};
 use io_imap::{
     rfc3501::{fetch_stream::*, select::*},
     session::*,
     types::mailbox::Mailbox,
 };
+use io_net::{connect::*, tls::*, *};
+use io_random::*;
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use rustls::{ClientConfig, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;

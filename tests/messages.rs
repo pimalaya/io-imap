@@ -1176,14 +1176,12 @@ mod fetch_stream {
 
     use alloc::vec;
 
-    use io_free::{
-        io::Io,
-        net::{Handle, NetError},
-    };
+    use io_free::{buffer::Handle, io::Io};
     use io_imap::{
         rfc3501::{fetch_stream::*, fetch_stream_batch::DEFAULT_MAX_LITERAL_LEN},
         types::response::{Code, StatusKind},
     };
+    use io_net::NetError;
 
     use crate::scripted::stream::{ImapStream, Run, Step, Step::*, run};
 
@@ -1437,8 +1435,9 @@ mod fetch_stream {
 mod fetch_stream_batch {
     use alloc::{collections::BTreeMap, vec};
 
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
     use io_imap::{rfc3501::fetch_stream_batch::*, types::sequence::SequenceSet};
+    use io_net::NetError;
 
     use crate::scripted::{
         HANDLE,

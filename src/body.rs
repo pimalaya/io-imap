@@ -33,15 +33,15 @@ use alloc::{vec, vec::Vec};
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
+    buffer::{Handle, HostBuffers},
     forward::{self, Forward},
-    io::{Io, WRITE_CHUNK},
-    net::{Handle, NetError, NetFallible},
+    io::Io,
     pump::Answer,
     slot::Route,
     vocab,
-    vocab::{Request, Yields},
+    vocab::{Fallible, Request, Yields},
 };
+use io_net::{NET_WRITE_CHUNK, NetAsk, NetError};
 use log::trace;
 
 use crate::rfc3501::{
@@ -66,7 +66,9 @@ impl Route for ImapMessageBodyRead {
     type Slot = ImapMessageBody;
 }
 
-impl NetFallible for ImapMessageBodyRead {
+impl Fallible for ImapMessageBodyRead {
+    type Error = NetError;
+
     fn fail<'a>(err: NetError) -> Self::Output<'a> {
         Err(err)
     }
@@ -263,7 +265,7 @@ async fn imap_message_body_from_stream<V: ImapMessageBodyIo>(
 }
 
 /// Moves exactly `len` octets of the sink's message to `handle`, at most
-/// [`WRITE_CHUNK`] at a time; the message ending first is
+/// [`NET_WRITE_CHUNK`] at a time; the message ending first is
 /// [`NetError::Eof`].
 async fn imap_message_body_to_stream<V: ImapMessageBodyIo>(
     io: Io<V>,
@@ -274,7 +276,7 @@ async fn imap_message_body_to_stream<V: ImapMessageBodyIo>(
     trace!("stream {left} message octets from the sink");
 
     while left > 0 {
-        let want = left.min(WRITE_CHUNK);
+        let want = left.min(NET_WRITE_CHUNK);
         let mut chunk = io
             .r#yield::<ImapMessageBodyRead, _, _>(want, |read| read)
             .await?;

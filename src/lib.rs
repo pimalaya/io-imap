@@ -44,10 +44,12 @@
 //!
 //! The crate runs on [io-free](io_free): every client coroutine is an
 //! `async fn` taking an [`Io`](io_free::io::Io) token and the
-//! [`Handle`](io_free::net::Handle) of the stream it runs on, and asking
-//! its host requests instead of performing I/O: network reads and writes,
-//! and random bytes, which the tag of each command is drawn from, and a
-//! SCRAM client nonce left empty. The [`coroutine::ImapIo`] and
+//! [`Handle`](io_free::buffer::Handle) of the stream it runs on, and
+//! asking its host requests instead of performing I/O: network reads and
+//! writes ([io-net](io_net)), and random bytes ([io-random](io_random)),
+//! which the tag of each command is drawn from, and a SCRAM client nonce
+//! left empty; the mailbox watch also asks the host's clock
+//! ([io-time](io_time)). The [`coroutine::ImapIo`] and
 //! [`coroutine::ImapSessionIo`] bounds name what they ask, so they run
 //! over the [`coroutine::Imap`] vocabulary or over any application
 //! vocabulary holding those requests: one host answers IMAP and the

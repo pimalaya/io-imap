@@ -39,7 +39,7 @@ io-imap SHALL ship no client building its own host. Its commands SHALL be the me
 
 ### Requirement: A run dropped mid-command loses the session
 
-A command whose run was dropped before it completed (an asynchronous timeout, a `select`) leaves its stream out of step in the catalogue: the next command on the session SHALL fail unwritten with the network error whose source is io-free's `NetOutOfStep`, which SHALL lose the session; `App::close` clears the stream.
+A command whose run was dropped before it completed (an asynchronous timeout, a `select`) leaves its stream out of step in the catalogue: the next command on the session SHALL fail unwritten with the network error whose source is io-net's `NetOutOfStep`, which SHALL lose the session; closing the stream (`app.run(|io| io.close(handle))`, the pump forgetting its buffer and mark) clears it.
 
 #### Scenario: A NOOP dropped while reading
 
@@ -64,7 +64,7 @@ A command whose run was dropped before it completed (an asynchronous timeout, a 
 
 ### Requirement: Message bodies move through the body module
 
-The body requests (`ImapMessageBodyStart`, `ImapMessageBodyChunk`, `ImapMessageBodyStream`, `ImapMessageBodyEnd`, `ImapMessageBodyWrite`, and `body::ImapMessageBodyRead`, the next octets of a message to append, none once it ended) SHALL route to one slot, `body::ImapMessageBody`, the group holding them. `body::ImapMessageBodies<S>` SHALL serve it over the sink `S` (`ImapMessageBodySink`: `start`, `write`, `end`, `read`), its `sink` set by the application on the catalogue before a command. A body moving on a stream SHALL be answered by a coroutine of the module run on the same catalogue: `ImapMessageBodyStream` reads exactly its octets off the stream through the net module, chunk by chunk to the sink, the octets read past them left unread in the catalogue's buffer for the response; `ImapMessageBodyWrite` asks the sink at most `io_free::io::WRITE_CHUNK` octets at a time and writes them, a message ending first failing with `NetError::Eof`. A sink failing SHALL fail the request with its error, which the command returns as a source, the session lost.
+The body requests (`ImapMessageBodyStart`, `ImapMessageBodyChunk`, `ImapMessageBodyStream`, `ImapMessageBodyEnd`, `ImapMessageBodyWrite`, and `body::ImapMessageBodyRead`, the next octets of a message to append, none once it ended) SHALL route to one slot, `body::ImapMessageBody`, the group holding them. `body::ImapMessageBodies<S>` SHALL serve it over the sink `S` (`ImapMessageBodySink`: `start`, `write`, `end`, `read`), its `sink` set by the application on the catalogue before a command. A body moving on a stream SHALL be answered by a coroutine of the module run on the same catalogue: `ImapMessageBodyStream` reads exactly its octets off the stream through the net module, chunk by chunk to the sink, the octets read past them left unread in the catalogue's buffer for the response; `ImapMessageBodyWrite` asks the sink at most `io_net::NET_WRITE_CHUNK` octets at a time and writes them, a message ending first failing with `NetError::Eof`. A sink failing SHALL fail the request with its error, which the command returns as a source, the session lost.
 
 #### Scenario: A body read past its line
 

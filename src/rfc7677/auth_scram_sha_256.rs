@@ -12,7 +12,7 @@
 //! the refusal of an exchange that ends before that verification ran.
 //!
 //! The client nonce travels with the credentials; left empty, the
-//! coroutine draws one from the host's random bytes (io-free's
+//! coroutine draws one from the host's random bytes (io-random's
 //! [`RandomBytes`]) before anything is written.
 //!
 //! SCRAM: <https://www.rfc-editor.org/rfc/rfc5802>
@@ -29,9 +29,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -40,6 +39,7 @@
 //!         ImapAuthScramSha256Options, imap_auth_scram_sha256,
 //!     },
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //! use io_sasl::{
 //!     rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds,
 //! };
@@ -94,7 +94,7 @@
 //! println!("{:?}", output.unwrap());
 //! ```
 //!
-//! [`RandomBytes`]: io_free::random::RandomBytes
+//! [`RandomBytes`]: io_random::RandomBytes
 
 use core::{error::Error, fmt};
 
@@ -106,7 +106,8 @@ use imap_codec::imap_types::{
     core::{IString, NString},
     response::Capability,
 };
-use io_free::{io::Io, net::Handle, random::RandomError};
+use io_free::{buffer::Handle, io::Io};
+use io_random::{RandomAsk, RandomError};
 use io_sasl::{
     coroutine::SaslCoroutine,
     mechanism::SaslMechanism,

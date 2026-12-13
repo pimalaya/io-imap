@@ -17,15 +17,15 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
 //!     coroutine::{Imap, ImapOutput, ImapYield},
 //!     rfc3501::starttls::imap_start_tls,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
@@ -69,11 +69,9 @@ use core::{error::Error, fmt};
 use alloc::{string::String, vec::Vec};
 
 use imap_codec::imap_types::utils::escape_byte_string;
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-    random::RandomError,
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
+use io_random::RandomError;
 use log::{debug, trace};
 
 use crate::coroutine::{ImapIo, imap_tag_next};

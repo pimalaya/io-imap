@@ -25,11 +25,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{
-//!         Handle, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
-//!     },
 //!     pump::{Pump, PumpState},
 //!     vocab,
 //! };
@@ -39,12 +36,15 @@
 //!         ImapMessageFetchStreamOptions, imap_message_fetch_stream,
 //!     },
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
 //!
 //! vocab! {
 //!     App, AppYield, AppOutput {
 //!         Read(NetRead),
 //!         Write(NetWrite),
-//!         Random(io_free::random::RandomBytes),
+//!         Random(io_random::RandomBytes),
 //!         Chunk(ImapMessageBodyChunk),
 //!         Stream(ImapMessageBodyStream),
 //!     }
@@ -137,12 +137,9 @@ use imap_codec::{
         utils::escape_byte_string,
     },
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-    random::RandomError,
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError};
+use io_random::RandomError;
 use log::{debug, trace};
 
 use crate::{
@@ -300,15 +297,17 @@ macro_rules! imap_body_request {
 
             impl ::io_free::vocab::Request for $name {
                 type Params = $params;
-                type Output<'a> = ::core::result::Result<(), ::io_free::net::NetError>;
+                type Output<'a> = ::core::result::Result<(), ::io_net::NetError>;
             }
 
             impl ::io_free::slot::Route for $name {
                 type Slot = $crate::body::ImapMessageBody;
             }
 
-            impl ::io_free::net::NetFallible for $name {
-                fn fail<'a>(err: ::io_free::net::NetError) -> Self::Output<'a> {
+            impl ::io_free::vocab::Fallible for $name {
+                type Error = ::io_net::NetError;
+
+                fn fail<'a>(err: ::io_net::NetError) -> Self::Output<'a> {
                     ::core::result::Result::Err(err)
                 }
             }

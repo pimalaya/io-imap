@@ -6,8 +6,8 @@
 
 use std::collections::VecDeque;
 
-use io_free::net::NetError;
 use io_imap::body::{ImapMessageBodies, ImapMessageBody, ImapMessageBodySink};
+use io_net::NetError;
 
 /// What the sink got, and what it gives.
 #[derive(Debug, Default)]

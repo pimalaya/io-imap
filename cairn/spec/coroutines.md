@@ -9,7 +9,7 @@ capability: coroutines
 
 ### Requirement: Command tags are drawn
 
-Before each tagged command, a coroutine SHALL draw its tag: it asks the host `coroutine::IMAP_TAG_LEN` (8) random octets with io-free's `RandomBytes` and builds the command from `A` followed by those octets read as a big-endian integer, in decimal, a typed `Tag` that can be neither missing nor invalid. No coroutine, module nor catalogue SHALL keep a tag count: RFC 3501 §2.2.1 asks a different tag for each command of a connection, and two draws of 64 bits never meet in practice.
+Before each tagged command, a coroutine SHALL draw its tag: it asks the host `coroutine::IMAP_TAG_LEN` (8) random octets with io-random's `RandomBytes` and builds the command from `A` followed by those octets read as a big-endian integer, in decimal, a typed `Tag` that can be neither missing nor invalid. No coroutine, module nor catalogue SHALL keep a tag count: RFC 3501 §2.2.1 asks a different tag for each command of a connection, and two draws of 64 bits never meet in practice.
 
 A host giving no octets, or fewer than asked, SHALL fail the command before a byte of it is written, the random error as its source, giving no status and losing no connection: `send::ImapSendError::Random` on the command exchange, and the `Random` variant of `ImapStartTlsError`, `ImapMessageFetchStreamError` and `ImapMessageFetchStreamBatchError` for the exchanges drawing their tag themselves.
 
@@ -254,7 +254,7 @@ FETCH over a sequence set, STORE, SEARCH, SORT, THREAD, STATUS, LIST, LSUB, EXPU
 
 ### Requirement: A literal is written uncopied
 
-A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-free's `WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND SHALL borrow its message (`&[u8]`) and SHALL add no more than one copy of it to the heap, the one its encoder makes, its caller keeping the message.
+A send SHALL drop the command once it is encoded, and write each literal in write requests of its own, never appended to a line nor a line to it: up to io-net's `NET_WRITE_CHUNK` octets, the literal moved out of the encoded command as the payload of one request; past it, copied one chunk at a time. A buffered APPEND SHALL borrow its message (`&[u8]`) and SHALL add no more than one copy of it to the heap, the one its encoder makes, its caller keeping the message.
 
 #### Scenario: Synchronising literal
 
@@ -291,7 +291,7 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 
 ### Requirement: A SCRAM client nonce left empty is drawn
 
-`imap_auth_scram_sha256` SHALL draw a client nonce left empty before anything is written: 18 bytes asked of the host with io-free's `RandomBytes`, in standard base64 (24 characters), whatever runs the coroutine (`imap_authenticate`, the session opening, the commands, a host pumping it by hand). A host failing to give them SHALL fail the exchange with `ImapAuthScramSha256Error::Random`, nothing written and the connection kept. A nonce given SHALL be sent untouched; one shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism before anything is written. An empty nonce SHALL never reach the wire, and SHALL never be refused.
+`imap_auth_scram_sha256` SHALL draw a client nonce left empty before anything is written: 18 bytes asked of the host with io-random's `RandomBytes`, in standard base64 (24 characters), whatever runs the coroutine (`imap_authenticate`, the session opening, the commands, a host pumping it by hand). A host failing to give them SHALL fail the exchange with `ImapAuthScramSha256Error::Random`, nothing written and the connection kept. A nonce given SHALL be sent untouched; one shorter than 18 bytes, or holding a comma or a byte outside printable ASCII, SHALL fail with the `InvalidNonce` error of the mechanism before anything is written. An empty nonce SHALL never reach the wire, and SHALL never be refused.
 
 #### Scenario: Empty nonce
 
@@ -335,11 +335,11 @@ AUTHENTICATE PLAIN and SCRAM-SHA-256 SHALL send, or derive from, the SASLprep fo
 
 ### Requirement: Coroutines on io-free
 
-Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, and the random octets of each tag and of a SCRAM nonce left empty), with no transport nor source of randomness of its own. `coroutine::ImapIo` (the reads, the writes and io-free's `RandomIo`, whatever the features) SHALL bound the commands, AUTHENTICATE and its mechanisms included, `coroutine::ImapSessionIo` (`ImapIo`, the connect and the TLS upgrade) the session opening.
+Every client coroutine SHALL be an `async fn` over a vocabulary bound by the requests it yields (network reads and writes, and the random octets of each tag and of a SCRAM nonce left empty), with no transport nor source of randomness of its own. `coroutine::ImapIo` (the reads, the writes and io-random's `RandomIo`, whatever the features) SHALL bound the commands, AUTHENTICATE and its mechanisms included, `coroutine::ImapSessionIo` (`ImapIo`, the connect and the TLS upgrade) the session opening.
 
 #### Scenario: One host for IMAP and SMTP
 
-- **GIVEN** an application vocabulary embedding io-free's network group and its random request
+- **GIVEN** an application vocabulary embedding io-net's network group and io-random's request
 - **WHEN** an IMAP and an SMTP coroutine run over it
 - **THEN** one host answers both
 
@@ -377,9 +377,9 @@ Opening a session with STARTTLS over a local socket SHALL fail with `StartTlsOve
 - **WHEN** the session connects
 - **THEN** the connect request names profile 3
 
-### Requirement: One vocabulary over io-free's network group
+### Requirement: One vocabulary over io-net's network group
 
-`coroutine::Imap` SHALL embed io-free's network group (`Net(group io_free::net_group)`) beside io-free's `RandomBytes` (`Random`), for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
+`coroutine::Imap` SHALL embed io-net's network group (`Net(group io_net::net_group)`) beside io-random's `RandomBytes` (`Random`), for a host or a test pumping the coroutines by hand. The coroutines SHALL stay bounded by `ImapIo` and `ImapSessionIo`, never by `Imap`, so that they run on an application's catalogue. The docs of `ImapRun` SHALL say that the commands read with no deadline of their own, the catalogue's net module bounding each read.
 
 #### Scenario: A coroutine on a catalogue
 

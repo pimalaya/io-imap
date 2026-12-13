@@ -9,11 +9,13 @@
 
 use std::{env, error::Error, pin::pin, sync::Arc};
 
-use io_free::{buffer::*, io::*, net::*, pump::*, random::RandomError};
+use io_free::{buffer::*, io::*, pump::*};
 use io_imap::{
     coroutine::*,
     rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
 };
+use io_net::*;
+use io_random::RandomError;
 use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::{

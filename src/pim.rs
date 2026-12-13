@@ -17,12 +17,13 @@ mod session;
 use core::fmt;
 
 use io_free::{
+    buffer::Handle,
     io::Io,
-    net::{Handle, NetClose},
-    random::RandomIo,
     vocab::{Vocab, Yields},
 };
+use io_net::NetClose;
 use io_pim::{pim_impl, secret::PimSecret};
+use io_random::RandomIo;
 
 use crate::{
     coroutine::ImapSessionIo,

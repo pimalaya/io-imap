@@ -23,9 +23,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_imap::{
@@ -34,6 +33,7 @@
 //!         ImapAuthAnonymousOptions, imap_auth_anonymous,
 //!     },
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
@@ -87,7 +87,7 @@ use imap_codec::imap_types::{
     core::{IString, NString},
     response::Capability,
 };
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
 
 use crate::{

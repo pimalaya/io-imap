@@ -6,7 +6,7 @@
 
 use core::{error::Error, fmt};
 
-use io_free::net::NetError;
+use io_net::NetError;
 
 use crate::{
     rfc3501::{

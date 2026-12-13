@@ -28,18 +28,18 @@ use core::{future::Future, pin::pin};
 use std::{collections::VecDeque, io};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
-    net::{
-        Handle, NetClose, NetError, NetOutput, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBuffers},
     pump::{Pump, PumpState},
 };
 use io_imap::{
     client::ImapSession,
     coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
     send::IMAP_MAX_MESSAGE_LEN,
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetOutput, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
+    tls::NetTlsUpgrade,
 };
 
 /// The handle every scripted connection gets.

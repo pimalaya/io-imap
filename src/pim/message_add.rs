@@ -12,6 +12,7 @@ use alloc::{
 };
 
 use imap_codec::imap_types::{IntoStatic, flag::Flag, mailbox::Mailbox};
+use io_net::NetAsk;
 use io_pim::{
     error::PimError,
     mail::message_add::{PimMailMessageAddOutput, PimMailMessageAddParams},

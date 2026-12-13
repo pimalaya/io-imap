@@ -39,11 +39,9 @@ use imap_codec::{
         utils::escape_byte_string,
     },
 };
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-    random::RandomError,
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
+use io_random::RandomError;
 use log::{debug, trace};
 
 use crate::coroutine::{ImapIo, imap_tag_next};

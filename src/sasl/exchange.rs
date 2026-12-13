@@ -19,7 +19,7 @@ use imap_codec::{
         secret::Secret,
     },
 };
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use io_sasl::coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield};
 use log::{debug, trace};
 
@@ -277,11 +277,11 @@ mod tests {
 
     use imap_codec::imap_types::core::Tag;
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::{Handle, ReadBuffer},
         io::Io,
-        net::{Handle, NetOutput, NetYield},
         pump::{Pump, PumpState},
     };
+    use io_net::{NetAnswer, NetOutput, NetYield};
 
     use crate::{
         coroutine::{Imap, ImapOutput, ImapYield},

@@ -13,7 +13,7 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-On top of the standard layers, io-imap gates the SCRAM-SHA-256 mechanism behind the `scram` feature (it enables io-sasl's SCRAM), the io-pim backend behind `pim` and URL parsing behind `url`. The default set is `client`, `scram` and `url`. The crate builds no host and picks no TLS provider: the application's catalogue does, its net module from io-free-hosts or its own. Check every layer:
+On top of the standard layers, io-imap gates the SCRAM-SHA-256 mechanism behind the `scram` feature (it enables io-sasl's SCRAM), the io-pim backend behind `pim` and URL parsing behind `url`. The default set is `client`, `scram` and `url`. The crate builds no host and picks no TLS provider: the application's catalogue does, its net module from io-net-std or its own. Check every layer:
 
 ```sh
 cargo build --no-default-features                            # types and codec only, no std leak

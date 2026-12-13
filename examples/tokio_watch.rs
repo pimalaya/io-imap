@@ -37,17 +37,12 @@
 
 use std::{env, error::Error, io, pin::pin, sync::Arc, time::Duration};
 
-use io_free::{
-    buffer::*,
-    io::*,
-    net::{connect::*, tls::*, *},
-    pump::*,
-    random::*,
-    time::*,
-    vocab,
-};
+use io_free::{buffer::*, io::*, pump::*, vocab};
 use io_imap::{rfc2177::idle::imap_idle_done, session::*, types::mailbox::Mailbox, watch::*};
+use io_net::{connect::*, tls::*, *};
+use io_random::*;
 use io_sasl::rfc4616::plain::SaslPlainCreds;
+use io_time::*;
 use rustls::{ClientConfig, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::{

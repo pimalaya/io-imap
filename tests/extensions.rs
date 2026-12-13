@@ -22,10 +22,7 @@ mod idle {
     use io_free::{
         buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
         io::Io,
-        net::{NetError, NetRead, NetReadParams, NetWrite, NetWriteParams},
         pump::{Pump, PumpState},
-        random::RandomBytes,
-        time::TimeNow,
         vocab,
     };
     use io_imap::{
@@ -39,6 +36,9 @@ mod idle {
         },
         watch::ImapMailboxWatchError,
     };
+    use io_net::{NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams};
+    use io_random::RandomBytes;
+    use io_time::TimeNow;
 
     use crate::scripted::HANDLE;
 

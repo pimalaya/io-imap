@@ -12,7 +12,7 @@
 //! nothing: which socket the URL scheme implies, that the greeting
 //! precedes STARTTLS, that CAPABILITY is re-issued after the upgrade and
 //! whether the initial response rides along are the session's. Unlike
-//! io-free-hosts' net module, it knows no proxy.
+//! io-net-std's net module, it knows no proxy.
 //!
 //! Run with: `URL=imaps://imap.example.org LOGIN=alice PASSWORD=secret cargo run --example tokio_session`
 //!
@@ -37,15 +37,14 @@ mod net {
 
     use io_free::{
         app::{self, ServeAsync},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetConnectTo, NetEndpoint},
-            tls::NetTlsUpgrade,
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint},
+        tls::NetTlsUpgrade,
     };
     use rustls::{ClientConfig, pki_types::ServerName};
     use rustls_platform_verifier::ConfigVerifierExt;
@@ -128,7 +127,6 @@ mod net {
                         stream.take();
                     }
 
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 _ => unreachable!("an IMAP session asks no other stream request"),
@@ -229,7 +227,7 @@ mod net {
 
     pub type Module<'a> = NetTokio;
 
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }
 
 /// The random module: the secure source of the TLS provider, for a SCRAM
@@ -239,10 +237,9 @@ mod random {
         app::{self, ServeAsync},
         buffer::HostBuffers,
         pump::Answer,
-        random::{RandomBytes, RandomError},
-        slot,
         vocab::Yields,
     };
+    use io_random::{RandomBytes, RandomError, RandomSlot};
 
     /// Draws the random bytes the coroutines ask for.
     pub struct RandomTokio;
@@ -267,7 +264,7 @@ mod random {
 
     pub type Module<'a> = RandomTokio;
 
-    pub type Slot = slot::Random;
+    pub type Slot = RandomSlot;
 }
 
 io_free::app_async! {

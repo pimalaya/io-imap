@@ -15,15 +15,15 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_imap::{
     coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
     rfc3501::append::{ImapMessageAppendOptions, imap_message_append},
 };
+use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);

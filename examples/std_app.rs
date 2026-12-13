@@ -5,7 +5,7 @@
 //! and streams the body of its message `UID` into the file `OUT`
 //! (body.eml by default), then logs out.
 //!
-//! The net module of io-free-hosts opens the stream, through the proxy
+//! The net module of io-net-std opens the stream, through the proxy
 //! `ALL_PROXY` names when set, and secures it with its default TLS; the
 //! body module writes the body to the file as it comes.
 //!
@@ -13,13 +13,15 @@
 
 use std::{env, error::Error, num::NonZeroU32, sync::Arc};
 
-use io_free_hosts::net::view::NetView;
+use io_free::run::Run;
 use io_imap::{
     client::{ImapBodyRun, ImapRun},
     rfc3501::fetch_stream::ImapMessageFetchStreamOptions,
     session::ImapSessionTransport,
     types::mailbox::{ListMailbox, Mailbox},
 };
+use io_net::NetAsk;
+use io_net_std::view::NetView;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 use url::Url;
 
@@ -27,8 +29,8 @@ use url::Url;
 mod body {
     use std::{fs::File, io, io::Write};
 
-    use io_free::net::NetError;
     use io_imap::body::{ImapMessageBodies, ImapMessageBody, ImapMessageBodySink};
+    use io_net::NetError;
 
     /// The file the body goes to, opened before the command.
     #[derive(Default)]
@@ -67,9 +69,9 @@ mod body {
 }
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
     body: crate::body;
 }
 
@@ -122,6 +124,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("body of {uid} written to {out}");
 
     app.imap_logout(&mut session)?;
-    app.close(session.handle)?;
+    app.run(|io| io.close(session.handle))?;
     Ok(())
 }
