@@ -103,3 +103,31 @@ pub struct ImapPimConfig<S> {
     /// such as sirup) or a server greeting with PREAUTH skips it.
     pub sasl: Option<ImapPimSasl<S>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use io_pim::{capability::MAIL_MESSAGE_ADD, pim::Pim, secret::raw::PimSecretRaw};
+
+    use crate::{
+        coroutine::Imap,
+        pim::{ImapPimBackend, ImapPimConfig},
+        session::ImapSessionTransport,
+    };
+
+    #[test]
+    fn the_backend_states_message_add_only() {
+        let config = ImapPimConfig::<PimSecretRaw> {
+            transport: ImapSessionTransport::Tcp {
+                host: String::from("imap.example.org"),
+                port: 143,
+            },
+            session: Default::default(),
+            sasl: None,
+        };
+        let backend = ImapPimBackend::<_, Imap>::new(config);
+
+        assert_eq!(backend.capabilities(), [MAIL_MESSAGE_ADD]);
+    }
+}

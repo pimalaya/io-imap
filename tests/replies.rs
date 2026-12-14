@@ -1,9 +1,9 @@
 //! # Replies
 //!
-//! How the commands read responses on a catalogue, whatever the server's
-//! bytes are cut into, and what they leave unread for the next command;
-//! then the command exchange every coroutine runs on, on the scripted
-//! host.
+//! How the commands read responses over one read buffer, whatever the
+//! server's bytes are cut into, and what they leave unread for the next
+//! command; then the command exchange every coroutine runs on, on the
+//! scripted host.
 
 #![cfg(feature = "client")]
 
@@ -11,8 +11,16 @@ mod scripted;
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
+use io_free::{buffer::HostBuffers, io::Io};
 use io_imap::{
-    client::ImapRun,
+    client::error::ImapClientError,
+    coroutine::Imap,
+    rfc3501::{
+        fetch::imap_message_fetch,
+        greeting::{ImapGreetingGetOptions, imap_greeting_get},
+        noop::imap_noop,
+        raw::imap_raw,
+    },
     types::{
         core::Vec1,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
@@ -21,7 +29,9 @@ use io_imap::{
     },
 };
 
-use crate::scripted::{replies, unread};
+use crate::scripted::{HANDLE, Host, new_buffer};
+
+const IO: Io<Imap> = Io::new();
 
 /// A greeting.
 const GREETING: &[u8] = b"* OK [CAPABILITY IMAP4rev1] ready\r\n";
@@ -40,10 +50,16 @@ type Seen = (
 );
 
 /// Reads the greeting then FETCHes the flags and body of message 12 over
-/// `chunks`.
+/// `chunks`, both on one read buffer.
 fn greeting_then_fetch(chunks: Vec<&[u8]>) -> Seen {
-    let (mut app, mut session) = replies(chunks);
-    let greeting = app.imap_greeting_get(&mut session).expect("greeting");
+    let mut buffer = new_buffer();
+    let mut host = Host::new(chunks);
+    let opts = ImapGreetingGetOptions {
+        ensure_capabilities: true,
+    };
+    let greeting = host
+        .pump(&mut buffer, imap_greeting_get(IO, HANDLE, opts))
+        .expect("greeting");
 
     let set = SequenceSet::try_from("12").unwrap();
     let body = MessageDataItemName::BodyExt {
@@ -53,15 +69,14 @@ fn greeting_then_fetch(chunks: Vec<&[u8]>) -> Seen {
     };
     let items =
         MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Flags, body]);
-    let fetched = app
-        .imap_message_fetch(&mut session, set, items, Default::default())
-        .expect("FETCH");
+    let fetch = imap_message_fetch(IO, HANDLE, set, items, Default::default());
+    let fetched = host.pump(&mut buffer, fetch).expect("FETCH");
 
     (
         greeting.capability,
         fetched.data,
-        app.modules.net.written(),
-        unread(&mut app.buffers),
+        host.written(),
+        buffer.view(HANDLE).data().to_vec(),
     )
 }
 
@@ -102,21 +117,23 @@ fn a_response_ends_the_same_whatever_the_reads() {
 #[test]
 fn bytes_past_a_completion_reach_the_next_command() {
     let first: &[u8] = b"A1 OK done\r\n* 3 EXISTS\r\n";
-    let (mut app, mut session) = replies([first, b"A2 OK done\r\n".as_slice()]);
+    let mut buffer = new_buffer();
+    let mut host = Host::new([first, b"A2 OK done\r\n".as_slice()]);
 
-    let noop = app.imap_noop(&mut session).expect("first NOOP");
+    let noop = host
+        .pump(&mut buffer, imap_noop(IO, HANDLE))
+        .expect("first NOOP");
     assert_eq!(None, noop.data.exists);
-    assert_eq!(b"* 3 EXISTS\r\n".as_slice(), unread(&mut app.buffers));
+    assert_eq!(b"* 3 EXISTS\r\n".as_slice(), buffer.view(HANDLE).data());
 
-    let noop = app.imap_noop(&mut session).expect("second NOOP");
+    let noop = host
+        .pump(&mut buffer, imap_noop(IO, HANDLE))
+        .expect("second NOOP");
     assert_eq!(Some(3), noop.data.exists);
-    assert!(unread(&mut app.buffers).is_empty());
+    assert!(buffer.view(HANDLE).data().is_empty());
 
-    assert_eq!(2, app.modules.net.read_count);
-    assert_eq!(
-        b"A1 NOOP\r\nA2 NOOP\r\n".as_slice(),
-        app.modules.net.written()
-    );
+    assert_eq!(2, host.read_count);
+    assert_eq!(b"A1 NOOP\r\nA2 NOOP\r\n".as_slice(), host.written());
 }
 
 /// RAW ends on the completion of its last command: the responses read
@@ -124,26 +141,35 @@ fn bytes_past_a_completion_reach_the_next_command() {
 #[test]
 fn raw_leaves_the_bytes_past_its_completion_unread() {
     let raw: &[u8] = b"raw1 OK done\r\n* 2 EXISTS\r\n";
-    let (mut app, mut session) = replies([raw, b"A1 OK done\r\n".as_slice()]);
+    let mut buffer = new_buffer();
+    let mut host = Host::new([raw, b"A1 OK done\r\n".as_slice()]);
 
-    let responses = app.imap_raw(&mut session, b"raw1 NOOP\r\n").expect("RAW");
+    let command = b"raw1 NOOP\r\n".to_vec();
+    let raw = imap_raw(IO, HANDLE, command, Default::default());
+    let responses = host.pump(&mut buffer, raw).expect("RAW");
     assert_eq!(vec![b"raw1 OK done\r\n".to_vec()], responses);
 
-    let noop = app.imap_noop(&mut session).expect("NOOP");
+    let noop = host.pump(&mut buffer, imap_noop(IO, HANDLE)).expect("NOOP");
     assert_eq!(Some(2), noop.data.exists);
-    assert_eq!(2, app.modules.net.read_count);
+    assert_eq!(2, host.read_count);
 }
 
 /// A greeting followed by the end of the stream fails the next command,
-/// its read answered with nothing.
+/// its read answered with nothing, and loses the connection.
 #[test]
 fn the_end_of_the_stream_fails_the_next_command() {
-    let (mut app, mut session) = replies([b"* OK [CAPABILITY IMAP4rev1] ready\r\n".as_slice()]);
-    app.imap_greeting_get(&mut session).expect("greeting");
+    let mut buffer = new_buffer();
+    let mut host = Host::new([GREETING]);
+    let opts = ImapGreetingGetOptions {
+        ensure_capabilities: true,
+    };
+    host.pump(&mut buffer, imap_greeting_get(IO, HANDLE, opts))
+        .expect("greeting");
 
-    let err = app
-        .imap_noop(&mut session)
+    let err = host
+        .pump(&mut buffer, imap_noop(IO, HANDLE))
         .expect_err("NOOP after the end of the stream");
+    let err = ImapClientError::from(err);
     assert!(err.is_connection_lost(), "{err:?}");
 }
 
@@ -152,17 +178,15 @@ mod send {
 
     use io_free::io::Io;
     use io_imap::{
-        codec::{ResponseCodec, decode::Decoder},
         coroutine::Imap,
         rfc3501::select::imap_mailbox_select,
         send::*,
         types::{
-            IntoStatic,
             command::CommandBody,
             core::{Literal, LiteralMode},
             extensions::binary::LiteralOrLiteral8,
             mailbox::Mailbox,
-            response::{Data, Response, Status, StatusKind, Tagged},
+            response::{Data, StatusKind},
         },
     };
     use io_net::NetError;
@@ -581,27 +605,54 @@ mod send {
         assert!(matches!(err, ImapSendError::Net(NetError::Interrupted)));
     }
 
+    /// A tag the host cannot draw fails the command before a byte is
+    /// written, the random error as its source, and keeps the session:
+    /// the next command, its tag drawn, runs.
     #[test]
-    fn status_code_bytes_spell_the_wire_code() {
-        let wire: [&[u8]; 4] = [
-            b"COPYUID 7 1:3 4:6",
-            b"TRYCREATE",
-            b"PERMANENTFLAGS (\\Seen \\*)",
-            b"X-WEIRD \xe9t\xe9",
-        ];
+    fn a_tag_never_drawn_fails_the_command_unwritten() {
+        use io_imap::{client::error::ImapClientError, rfc3501::noop::imap_noop};
+        use io_random::RandomError;
 
-        for code in wire {
-            let mut line = b"a1 NO [".to_vec();
-            line.extend_from_slice(code);
-            line.extend_from_slice(b"] refused\r\n");
+        use crate::scripted::Scripted;
 
-            let (_, response) = ResponseCodec::new().decode(&line).unwrap();
-            let Response::Status(Status::Tagged(Tagged { body, .. })) = response else {
-                panic!("expected a tagged status, got {response:?}");
-            };
+        let mut scripted =
+            Scripted::new(&[Unavailable, Write(b"A1 NOOP\r\n"), Read(b"A1 OK done\r\n")]);
 
-            let status = ImapStatusError::from(body.into_static());
-            assert_eq!(status.code_bytes().as_deref(), Some(code));
+        let err = scripted.pump(imap_noop(IO, HANDLE)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ImapCommandError {
+                    command: "NOOP",
+                    failure: ImapCommandFailure::Send(ImapSendError::Random(
+                        RandomError::Unavailable
+                    )),
+                }
+            ),
+            "{err:?}"
+        );
+
+        let err = ImapClientError::from(err);
+        let mut chain = Vec::new();
+        let mut level: Option<&dyn Error> = Some(&err);
+
+        while let Some(err) = level {
+            chain.push(err.to_string());
+            level = err.source();
         }
+
+        assert_eq!(
+            chain,
+            [
+                "IMAP NOOP failed",
+                "Draw IMAP command tag error",
+                "No secure source of random bytes on the host",
+            ]
+        );
+        assert_eq!(None, err.status());
+        assert!(!err.is_connection_lost(), "{err:?}");
+
+        scripted.pump(imap_noop(IO, HANDLE)).unwrap();
+        assert!(scripted.finish().is_empty());
     }
 }

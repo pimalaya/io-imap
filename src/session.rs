@@ -686,3 +686,55 @@ pub fn default_port(scheme: &str) -> u16 {
         143
     }
 }
+
+#[cfg(all(test, feature = "url"))]
+mod tests {
+    use alloc::string::ToString;
+
+    use url::Url;
+
+    use crate::session::*;
+
+    #[test]
+    fn urls_map_onto_transports() {
+        let url = Url::parse("imap://example.org").unwrap();
+        let expected = ImapSessionTransport::Tcp {
+            host: "example.org".to_string(),
+            port: 143,
+        };
+        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
+
+        let url = Url::parse("imaps://example.org:1993").unwrap();
+        let expected = ImapSessionTransport::Tls {
+            host: "example.org".to_string(),
+            port: 1993,
+        };
+        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
+
+        let url = Url::parse("unix:///run/sirup.sock").unwrap();
+        let expected = ImapSessionTransport::Unix("/run/sirup.sock".to_string());
+        assert_eq!(ImapSessionTransport::from_url(&url).unwrap(), expected);
+
+        let url = Url::parse("http://example.org").unwrap();
+        let err = ImapSessionTransport::from_url(&url).unwrap_err();
+        assert!(matches!(
+            err,
+            ImapSessionOpenError::UrlUnsupportedScheme(_, _)
+        ));
+    }
+
+    #[test]
+    fn url_errors_show_scheme_host_and_port_only() {
+        let url = Url::parse("https://alice:hunter2@example.org:8443/inbox?token=abc").unwrap();
+        let err = ImapSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!(
+            "IMAP URL `https://example.org:8443` has unsupported scheme `https` \
+             (expected `imap`, `imaps` or `unix`)",
+            err.to_string()
+        );
+
+        let url = Url::parse("imap:hunter2").unwrap();
+        let err = ImapSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!("IMAP URL `imap:` has no host", err.to_string());
+    }
+}

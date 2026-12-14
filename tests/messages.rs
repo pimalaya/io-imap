@@ -1430,6 +1430,47 @@ mod fetch_stream {
 
         assert!(matches!(err, ImapMessageFetchStreamError::MissingTagged));
     }
+
+    /// A tag the host cannot draw fails the streamed FETCH before a byte
+    /// is written.
+    #[test]
+    fn a_tag_never_drawn_fails_a_streamed_fetch_unwritten() {
+        use io_random::RandomError;
+
+        let err = fetch_err(&[Unavailable]);
+
+        assert!(
+            matches!(
+                err,
+                ImapMessageFetchStreamError::Random(RandomError::Unavailable)
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A sink failing fails the command with its error as a source, the
+    /// stream left mid-response: the session is lost.
+    #[test]
+    fn a_failing_sink_fails_the_command_with_its_error() {
+        use std::{error::Error, io};
+
+        use io_imap::client::error::ImapClientError;
+
+        let reply = b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nA1 OK done\r\n";
+        let full = NetError::failed(io::Error::other("disk full"));
+        let err = fetch_err(&[UID_FETCH_1, Read(reply), Fail(full)]);
+
+        let mut source = err.source();
+        let mut disk_full = false;
+
+        while let Some(err) = source {
+            disk_full |= err.to_string() == "disk full";
+            source = err.source();
+        }
+
+        assert!(disk_full, "{err:?}");
+        assert!(ImapClientError::from(err).is_connection_lost());
+    }
 }
 
 mod fetch_stream_batch {

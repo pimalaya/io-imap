@@ -61,8 +61,6 @@ hmac = "0.13"
 io-env-std = { version = "0.1", default-features = false }
 io-net-std = { version = "0.1", default-features = false, features = ["rustls-ring"] }
 io-oauth = { version = "0.8", default-features = false, features = ["client", "jwt-bearer", "std"] }
-io-pim = { version = "0.1", features = ["std"] }
-io-process = { version = "0.1", default-features = false }
 io-random-std = { version = "0.1", default-features = false }
 io-sasl = { version = "0.3", default-features = false }
 io-time-std = { version = "0.1", default-features = false }

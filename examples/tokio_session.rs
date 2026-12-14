@@ -23,6 +23,7 @@
 
 use std::{env, error::Error};
 
+use io_free::app_async;
 use io_imap::{
     client::ImapRunAsync,
     session::{ImapSessionOpenOptions, ImapSessionTransport},
@@ -267,7 +268,7 @@ mod random {
     pub type Slot = RandomSlot;
 }
 
-io_free::app_async! {
+app_async! {
     net: crate::net;
     random: crate::random;
 }

@@ -17,7 +17,7 @@ use io_imap::rfc3501::{
     fetch_stream_batch::{ImapMessageBodyEnd, ImapMessageBodyStart},
 };
 use io_net::{NetAnswer, NetError, NetRead, NetWrite};
-use io_random::RandomBytes;
+use io_random::{RandomBytes, RandomError};
 
 use crate::scripted::{HANDLE, draw};
 
@@ -61,6 +61,9 @@ pub enum Step<'a> {
     UploadShort(u32),
     /// The host fails the request asked with this error.
     Fail(NetError),
+    /// The next random draw fails, as on a host with no source of random
+    /// bytes.
+    Unavailable,
 }
 
 /// The bodies the host's sinks got, by UID when one was started.
@@ -82,7 +85,7 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut buffer = ReadBuffer::new(4 * 1024 * 1024, 64 * 1024 * 1024);
     let mut pump = Pump::<ImapStream, _, _>::new(coroutine, &mut buffer);
-    let mut steps = steps.iter().cloned();
+    let mut steps = steps.iter().cloned().peekable();
     let mut bodies: Bodies = Vec::new();
     let mut tags = 0;
 
@@ -93,7 +96,11 @@ pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
         };
 
         if let ImapStreamYield::Random(len) = ask {
-            answer.reply(ImapStreamOutput::Random(Ok(draw(&mut tags, len))));
+            let bytes = match steps.next_if(|step| matches!(step, Step::Unavailable)) {
+                Some(_) => Err(RandomError::Unavailable),
+                None => Ok(draw(&mut tags, len)),
+            };
+            answer.reply(ImapStreamOutput::Random(bytes));
             continue;
         }
 

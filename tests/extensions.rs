@@ -1039,14 +1039,9 @@ mod enable {
 }
 
 mod sort {
-    use core::{num::NonZeroU32, str};
+    use core::num::NonZeroU32;
 
-    use alloc::{
-        format,
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
+    use alloc::{vec, vec::Vec};
 
     use io_free::io::Io;
     use io_imap::{
@@ -1246,149 +1241,6 @@ mod sort {
             panic!("expected ImapCommandFailure::No, got {err:?}");
         };
         assert_eq!(status.code_bytes().as_deref(), Some(&b"UNAVAILABLE"[..]));
-    }
-
-    #[test]
-    fn fallback_sorts_subjects_by_base_subject_ignoring_case() {
-        let ids = sort_fetched(
-            SortKey::Subject,
-            false,
-            &[
-                "(NIL \"Bravo two\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"delta four\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"Echo\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"=?UTF-8?B?Q2Fmw6kgZMOpasOgIHZ1?= charlie\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"[list] alpha (fwd)\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-                "(NIL \"Re: echo thread start\" NIL NIL NIL NIL NIL NIL NIL NIL)",
-            ],
-        );
-
-        assert_eq!(ids, [5, 1, 4, 2, 3, 6].map(nz));
-    }
-
-    /// The third list opens with a group, whose marker carries no host.
-    #[test]
-    fn fallback_sorts_addresses_by_first_mailbox() {
-        let from = |from: &str| format!("(NIL NIL {from} NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::From,
-            false,
-            &[
-                from("((\"Zed\" NIL \"fx\" \"example.org\"))"),
-                from("((\"Ann\" NIL \"Eve\" \"a.example\"))"),
-                from("((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"z.example\")(NIL NIL NIL NIL))"),
-                from("((NIL NIL \"alice\" \"z.example\")(NIL NIL \"aaron\" \"example.org\"))"),
-                from("NIL"),
-            ],
-        );
-
-        assert_eq!(ids, [5, 4, 3, 2, 1].map(nz));
-    }
-
-    #[test]
-    fn fallback_ties_keep_sequence_order_when_reversed() {
-        let from = |from: &str| format!("(NIL NIL (({from})) NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::From,
-            true,
-            &[
-                from("NIL NIL \"alice\" \"example.org\""),
-                from("NIL NIL \"bob\" \"example.org\""),
-                from("NIL NIL \"ALICE\" \"example.net\""),
-                from("NIL NIL \"bob\" \"example.net\""),
-            ],
-        );
-
-        assert_eq!(ids, [2, 4, 1, 3].map(nz));
-    }
-
-    /// The undated 2 and 4 take their internal dates, 2 and 4 Jan.
-    #[test]
-    fn fallback_date_falls_back_to_the_internal_date() {
-        let date = |date: &str| format!("({date} NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::Date,
-            false,
-            &[
-                date("\"Sun, 04 Jan 2026 00:00:00 +0000\""),
-                date("NIL"),
-                date("\"Thu, 01 Jan 2026 00:00:00 +0000\""),
-                date("\"not a date\""),
-            ],
-        );
-
-        assert_eq!(ids, [3, 2, 1, 4].map(nz));
-    }
-
-    /// 3 sorts by its date, not by its internal date, 3 Jan.
-    #[test]
-    fn fallback_date_ignores_a_wrong_weekday() {
-        let date = |date: &str| format!("(\"{date}\" NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
-        let ids = sort_fetched(
-            SortKey::Date,
-            false,
-            &[
-                date("Thu, 01 Jan 2026 08:00:00 +0000"),
-                date("Thu, 01 Jan 2026 12:00:00 +0000"),
-                date("Mon, 01 Jan 2026 06:00:00 +0000"),
-            ],
-        );
-
-        assert_eq!(ids, [3, 1, 2].map(nz));
-    }
-
-    /// Runs the UID fallback over messages whose envelopes are given in
-    /// sequence order, UID `n` and internal date `n` Jan 2026 for the
-    /// `n`th one.
-    fn sort_fetched(key: SortKey, reverse: bool, envelopes: &[impl AsRef<str>]) -> Vec<NonZeroU32> {
-        let ids: Vec<String> = (1..=envelopes.len()).map(|n| n.to_string()).collect();
-        let search_reply = format!("* SEARCH {}\r\nA1 OK SEARCH completed\r\n", ids.join(" "));
-
-        let items = match key {
-            SortKey::Date => "ENVELOPE INTERNALDATE UID",
-            _ => "ENVELOPE UID",
-        };
-        let fetch = format!("A2 UID FETCH 1:{} ({items})\r\n", envelopes.len());
-
-        let mut fetch_reply = String::new();
-        for (i, envelope) in envelopes.iter().enumerate() {
-            let n = i + 1;
-            fetch_reply.push_str(&format!(
-                "* {n} FETCH (UID {n} INTERNALDATE \"{n:02}-Jan-2026 00:00:00 +0000\" \
-                 ENVELOPE {})\r\n",
-                envelope.as_ref()
-            ));
-        }
-        fetch_reply.push_str("A2 OK FETCH completed\r\n");
-
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(search_reply.as_bytes()),
-            Write(fetch.as_bytes()),
-            Read(fetch_reply.as_bytes()),
-        ];
-        let opts = ImapMessageSortOptions {
-            uid: true,
-            fallback: true,
-        };
-        let criteria = Vec1::from(SortCriterion { reverse, key });
-        sort(criteria, opts, &steps).unwrap().data
-    }
-
-    #[test]
-    fn fallback_reverse_flips_order() {
-        let steps = [
-            Write(b"A1 UID SEARCH ALL\r\n"),
-            Read(b"* SEARCH 1 2\r\nA1 OK SEARCH completed\r\n"),
-            Write(b"A2 UID FETCH 1:2 (INTERNALDATE UID)\r\n"),
-            Read(
-                b"* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n\
-                * 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n\
-                A2 OK FETCH completed\r\n",
-            ),
-        ];
-        let ids = fallback(true, &steps).unwrap().data;
-        assert_eq!(vec![nz(1), nz(2)], ids);
     }
 
     #[test]

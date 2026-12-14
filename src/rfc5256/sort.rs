@@ -642,10 +642,26 @@ mod tests {
 
     use core::{cell::Cell, num::NonZeroU32, str};
 
-    use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+    use alloc::{
+        collections::{BTreeMap, BTreeSet},
+        format,
+        string::String,
+        vec,
+        vec::Vec,
+    };
 
     use chrono::DateTime;
-    use imap_codec::imap_types::{core::Vec1, fetch::MessageDataItem};
+    use imap_codec::{
+        ResponseCodec,
+        decode::Decoder,
+        imap_types::{
+            IntoStatic,
+            core::Vec1,
+            extensions::sort::{SortCriterion, SortKey},
+            fetch::MessageDataItem,
+            response::{Data, Response},
+        },
+    };
 
     use crate::rfc5256::sort::*;
 
@@ -767,5 +783,131 @@ mod tests {
 
     fn nz(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).expect("non-zero")
+    }
+
+    /// The messages of the FETCH `lines`, by sequence number.
+    fn fetched(lines: &[String]) -> BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>> {
+        lines
+            .iter()
+            .map(|line| {
+                let (_, response) = ResponseCodec::new()
+                    .decode(line.as_bytes())
+                    .expect("FETCH line");
+                let Response::Data(Data::Fetch { seq, items }) = response else {
+                    panic!("expected a FETCH, got {response:?}");
+                };
+                (seq, items.into_static())
+            })
+            .collect()
+    }
+
+    /// Sorts locally, in UID mode, messages whose envelopes are given in
+    /// sequence order, UID `n` and internal date `n` Jan 2026 for the
+    /// `n`th one.
+    fn sort_fetched(key: SortKey, reverse: bool, envelopes: &[impl AsRef<str>]) -> Vec<NonZeroU32> {
+        let lines: Vec<String> = envelopes
+            .iter()
+            .enumerate()
+            .map(|(i, envelope)| {
+                let n = i + 1;
+                format!(
+                    "* {n} FETCH (UID {n} INTERNALDATE \"{n:02}-Jan-2026 00:00:00 +0000\" \
+                     ENVELOPE {})\r\n",
+                    envelope.as_ref()
+                )
+            })
+            .collect();
+        let searched: BTreeSet<NonZeroU32> = (1..=envelopes.len() as u32).map(nz).collect();
+        let criteria = Vec1::from(SortCriterion { reverse, key });
+
+        local_sort(fetched(&lines), &criteria, true, &searched)
+    }
+
+    #[test]
+    fn fallback_sorts_subjects_by_base_subject_ignoring_case() {
+        let ids = sort_fetched(
+            SortKey::Subject,
+            false,
+            &[
+                "(NIL \"Bravo two\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+                "(NIL \"delta four\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+                "(NIL \"Echo\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+                "(NIL \"=?UTF-8?B?Q2Fmw6kgZMOpasOgIHZ1?= charlie\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+                "(NIL \"[list] alpha (fwd)\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+                "(NIL \"Re: echo thread start\" NIL NIL NIL NIL NIL NIL NIL NIL)",
+            ],
+        );
+
+        assert_eq!(ids, [5, 1, 4, 2, 3, 6].map(nz));
+    }
+
+    /// The third list opens with a group, whose marker carries no host.
+    #[test]
+    fn fallback_sorts_addresses_by_first_mailbox() {
+        let from = |from: &str| format!("(NIL NIL {from} NIL NIL NIL NIL NIL NIL NIL)");
+        let ids = sort_fetched(
+            SortKey::From,
+            false,
+            &[
+                from("((\"Zed\" NIL \"fx\" \"example.org\"))"),
+                from("((\"Ann\" NIL \"Eve\" \"a.example\"))"),
+                from("((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"z.example\")(NIL NIL NIL NIL))"),
+                from("((NIL NIL \"alice\" \"z.example\")(NIL NIL \"aaron\" \"example.org\"))"),
+                from("NIL"),
+            ],
+        );
+
+        assert_eq!(ids, [5, 4, 3, 2, 1].map(nz));
+    }
+
+    #[test]
+    fn fallback_ties_keep_sequence_order_when_reversed() {
+        let from = |from: &str| format!("(NIL NIL (({from})) NIL NIL NIL NIL NIL NIL NIL)");
+        let ids = sort_fetched(
+            SortKey::From,
+            true,
+            &[
+                from("NIL NIL \"alice\" \"example.org\""),
+                from("NIL NIL \"bob\" \"example.org\""),
+                from("NIL NIL \"ALICE\" \"example.net\""),
+                from("NIL NIL \"bob\" \"example.net\""),
+            ],
+        );
+
+        assert_eq!(ids, [2, 4, 1, 3].map(nz));
+    }
+
+    /// The undated 2 and 4 take their internal dates, 2 and 4 Jan.
+    #[test]
+    fn fallback_date_falls_back_to_the_internal_date() {
+        let date = |date: &str| format!("({date} NIL NIL NIL NIL NIL NIL NIL NIL NIL)");
+        let ids = sort_fetched(
+            SortKey::Date,
+            false,
+            &[
+                date("\"Sun, 04 Jan 2026 00:00:00 +0000\""),
+                date("NIL"),
+                date("\"Thu, 01 Jan 2026 00:00:00 +0000\""),
+                date("\"not a date\""),
+            ],
+        );
+
+        assert_eq!(ids, [3, 2, 1, 4].map(nz));
+    }
+
+    #[test]
+    fn fallback_reverse_flips_order() {
+        let lines = [
+            String::from("* 1 FETCH (UID 1 INTERNALDATE \"02-Feb-2021 00:00:00 +0000\")\r\n"),
+            String::from("* 2 FETCH (UID 2 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\")\r\n"),
+        ];
+        let criteria = Vec1::from(SortCriterion {
+            reverse: true,
+            key: SortKey::Arrival,
+        });
+        let searched = BTreeSet::from([nz(1), nz(2)]);
+
+        let ids = local_sort(fetched(&lines), &criteria, true, &searched);
+        assert_eq!(vec![nz(1), nz(2)], ids);
     }
 }

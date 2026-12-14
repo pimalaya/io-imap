@@ -14,9 +14,10 @@
 //! and the SCRAM client nonce a caller left empty.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_imap::client::ImapRun;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     random: io_random_std;
 //! }
@@ -51,7 +52,7 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::{buffer::Handle, vocab::Yields};
+use io_free::{buffer::Handle, io::Io, run_traits, vocab::Yields};
 use io_net::{NetAsk, NetClose};
 use io_sasl::mechanism::Sasl;
 use secrecy::{ExposeSecret, SecretString};
@@ -140,7 +141,40 @@ pub trait ImapRunIo: ImapSessionIo + Yields<NetClose> {}
 
 impl<V: ImapSessionIo + Yields<NetClose>> ImapRunIo for V {}
 
-io_free::run_traits! {
+/// Opens a session as [`ImapRun::imap_session_open`] does: connects, then
+/// starts the session, closing the stream when the start fails.
+async fn imap_client_session_open<V: ImapRunIo>(
+    io: Io<V>,
+    transport: &ImapSessionTransport,
+    sasl: Option<Sasl>,
+    opts: ImapSessionOpenOptions,
+) -> Result<(ImapSession, Vec<Capability<'static>>), ImapClientError> {
+    let handle = imap_session_connect(io, transport, &opts).await?;
+
+    match imap_session_start(io, handle, transport, sasl, opts).await {
+        Ok(data) => {
+            let session = ImapSession {
+                handle,
+                pre_authenticated: data.pre_authenticated,
+                lost: false,
+            };
+
+            Ok((session, data.capability))
+        }
+        Err(err) => {
+            let _ = io.close(handle).await;
+            Err(err.into())
+        }
+    }
+}
+
+/// The length a streamed APPEND announces in its literal, refused with
+/// [`ImapClientError::MessageTooLong`] past what a literal can announce.
+fn imap_append_literal_len(len: usize) -> Result<u32, ImapClientError> {
+    u32::try_from(len).map_err(|_| ImapClientError::MessageTooLong(len))
+}
+
+run_traits! {
     /// The IMAP session and its commands, run blocking on a catalogue.
     ///
     /// The coroutines read with no deadline of their own: the catalogue's
@@ -175,25 +209,7 @@ io_free::run_traits! {
         sasl: Option<Sasl>,
         opts: ImapSessionOpenOptions,
     ) -> Result<(ImapSession, Vec<Capability<'static>>), ImapClientError> {
-        async move {
-            let handle = imap_session_connect(io, transport, &opts).await?;
-
-            match imap_session_start(io, handle, transport, sasl, opts).await {
-                Ok(data) => {
-                    let session = ImapSession {
-                        handle,
-                        pre_authenticated: data.pre_authenticated,
-                        lost: false,
-                    };
-
-                    Ok((session, data.capability))
-                }
-                Err(err) => {
-                    let _ = io.close(handle).await;
-                    Err(err.into())
-                }
-            }
-        }
+        imap_client_session_open(io, transport, sasl, opts)
     }
 
     /// Consumes the greeting and reports the advertised capabilities
@@ -531,7 +547,7 @@ io_free::run_traits! {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The streamed IMAP commands, run blocking on a catalogue whose
     /// [`body`](crate::body) module moves the bodies.
     pub trait ImapBodyRun;
@@ -581,10 +597,7 @@ io_free::run_traits! {
         opts: ImapMessageAppendOptions,
     ) -> Result<ImapMessageAppendOutput, ImapClientError> {
         async move {
-            let Ok(literal_len) = u32::try_from(len) else {
-                return Err(ImapClientError::MessageTooLong(len));
-            };
-
+            let literal_len = imap_append_literal_len(len)?;
             let handle = session.handle;
             let append = imap_message_append_stream(io, handle, mailbox, literal_len, opts);
             session.run(append).await
@@ -592,7 +605,7 @@ io_free::run_traits! {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The IMAP mailbox watch, run blocking on a catalogue whose modules
     /// serve the clock and the [`ImapMailboxWatch`] requests.
     pub trait ImapWatchRun;
@@ -642,4 +655,157 @@ fn qresync_parameters(
         known_uids: None,
         seq_match_data: None,
     }])
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{
+        future::{Future, poll_fn, ready},
+        num::NonZeroU32,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use alloc::string::String;
+
+    use imap_codec::imap_types::mailbox::Mailbox;
+    use io_free::{buffer::Handle, io::Io};
+    use io_random::RandomError;
+
+    use crate::{
+        client::{error::ImapClientError, *},
+        coroutine::Imap,
+        rfc3501::{delete::imap_mailbox_delete, noop::imap_noop},
+        send::ImapCommandError,
+        session::{ImapSessionOpenError, ImapSessionTransport},
+        tests::Hand,
+    };
+
+    const IO: Io<Imap> = Io::new();
+
+    /// The output of `future`, ready at its first poll.
+    fn now<F: Future>(future: F) -> F::Output {
+        let future = pin!(future);
+
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the future is not ready"),
+        }
+    }
+
+    fn transport() -> ImapSessionTransport {
+        ImapSessionTransport::Tcp {
+            host: String::from("imap.example.org"),
+            port: 143,
+        }
+    }
+
+    /// A command failing on its stream loses the session: the commands
+    /// after it are refused unwritten, never answered by the rest of the
+    /// response of the one that failed.
+    #[test]
+    fn a_lost_session_refuses_every_command_unwritten() {
+        let mut session = ImapSession::new(Handle(0));
+        let eof = Hand::new(&[]).pump(imap_noop(IO, Handle(0))).unwrap_err();
+
+        let err = now(session.run(ready(Err::<(), _>(eof)))).unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+        assert!(session.is_lost());
+
+        let unpolled = poll_fn(|_| -> Poll<Result<(), ImapCommandError>> {
+            panic!("a lost session runs no command")
+        });
+        let again = now(session.run(unpolled)).unwrap_err();
+        assert!(
+            matches!(again, ImapClientError::ConnectionLost),
+            "{again:?}"
+        );
+    }
+
+    /// A refusal of the server keeps the session, as a refused QRESYNC
+    /// SELECT does, unwritten.
+    #[test]
+    fn a_refused_command_keeps_the_session() {
+        let mut session = ImapSession::new(Handle(0));
+        let mut hand = Hand::new(&[b"A1 NO [TRYCREATE] refused\r\n"]);
+        let refused = hand
+            .pump(imap_mailbox_delete(IO, Handle(0), Mailbox::Inbox))
+            .unwrap_err();
+
+        let err = now(session.run(ready(Err::<(), _>(refused)))).unwrap_err();
+        assert!(!err.is_connection_lost(), "{err:?}");
+        assert!(!session.is_lost());
+
+        let select = qresync_parameters(NonZeroU32::MIN, 1, &[]);
+        assert!(matches!(select, Err(ImapClientError::QresyncNotSupported)));
+
+        now(session.run(ready(Ok::<(), ImapCommandError>(())))).unwrap();
+        assert!(!session.is_lost());
+    }
+
+    /// A session whose greeting ends it closes the stream it connected,
+    /// which the application never got the handle of.
+    #[test]
+    fn a_session_failing_to_start_closes_its_stream() {
+        let mut hand = Hand::new(&[b"* BYE too busy\r\n"]);
+        let transport = transport();
+        let open = imap_client_session_open(IO, &transport, None, Default::default());
+        let err = hand.pump(open).unwrap_err();
+
+        assert!(matches!(err, ImapClientError::SessionOpen(_)), "{err:?}");
+        assert_eq!(hand.closed, [Handle(0)]);
+    }
+
+    /// A SCRAM nonce the host cannot draw fails the session start before
+    /// AUTHENTICATE is written, and its stream is closed.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_failed_nonce_draw_writes_no_authenticate() {
+        use alloc::vec;
+
+        use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+        use secrecy::SecretString;
+
+        use crate::rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error;
+
+        let greeting = b"* OK [CAPABILITY IMAP4rev1 AUTH=SCRAM-SHA-256 SASL-IR] ready\r\n";
+        let mut hand = Hand::new(&[greeting]);
+        hand.unavailable = true;
+
+        let sasl = Sasl::ScramSha256(SaslScramCreds {
+            username: String::from("alice"),
+            password: SecretString::from("secret"),
+            nonce: Vec::new(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        });
+        let transport = transport();
+        let open = imap_client_session_open(IO, &transport, Some(sasl), Default::default());
+        let err = hand.pump(open).unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ImapClientError::SessionOpen(ImapSessionOpenError::AuthScramSha256(
+                    ImapAuthScramSha256Error::Random(RandomError::Unavailable)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert!(!err.is_connection_lost(), "{err:?}");
+        assert!(hand.written.is_empty());
+        assert_eq!(hand.asked, vec![18]);
+        assert_eq!(hand.closed, [Handle(0)]);
+    }
+
+    /// A streamed message longer than a literal can announce is refused
+    /// before anything is written; any shorter one keeps its length.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_streamed_append_over_u32_fails_before_writing() {
+        let len = u32::MAX as usize + 101;
+        let err = imap_append_literal_len(len).unwrap_err();
+
+        assert!(matches!(err, ImapClientError::MessageTooLong(n) if n == len));
+        assert_eq!(Ok(5), imap_append_literal_len(5).map_err(|_| ()));
+    }
 }

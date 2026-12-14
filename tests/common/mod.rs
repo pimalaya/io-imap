@@ -25,12 +25,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use io_free::{buffer::ReadBuffers, run::Run};
+use io_free::{app, buffer::ReadBuffers, run::Run};
 use io_imap::{
     client::{ImapBodyRun, ImapRun, ImapSession, ImapWatchRun, error::ImapClientError},
     rfc3501::{
-        append::*, copy::*, fetch::*, fetch_stream::*, fetch_stream_batch::*, login::*, search::*,
-        store::*,
+        append::*, authenticate::*, copy::*, fetch::*, fetch_stream::*, fetch_stream_batch::*,
+        login::*, search::*, store::*,
     },
     rfc5256::{sort::*, thread::*},
     rfc6851::r#move::*,
@@ -46,12 +46,12 @@ use io_imap::{
         fetch::{MacroOrMessageDataItemNames, MessageDataItemName},
         flag::{Flag, StoreType},
         mailbox::{ListMailbox, Mailbox},
-        response::Capability,
+        response::{Capability, StatusKind},
         search::SearchKey,
         sequence::{SeqOrUid, SequenceSet},
         status::StatusDataItemName,
     },
-    watch::{ImapMailboxWatchEvent, ImapMailboxWatchOptions},
+    watch::{ImapMailboxWatchEvent, ImapMailboxWatchOptions, ImapMailboxWatchState},
 };
 use io_net::NetAsk;
 use io_net_std::view::NetView;
@@ -169,7 +169,7 @@ pub mod watch {
     pub type Slot = ImapMailboxWatch;
 }
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     random: io_random_std;
@@ -663,6 +663,132 @@ fn client_body(
 
     app.imap_mailbox_expunge(session).expect("EXPUNGE");
     app.imap_mailbox_close(session).expect("CLOSE");
+}
+
+/// Opens a session on `url` with no credentials, then authenticates
+/// with `sasl` through AUTHENTICATE, its initial response sent with the
+/// command or after the server's continuation request as
+/// `initial_request` says, then runs NOOP and LOGOUT.
+///
+/// A mechanism the server does not advertise is skipped.
+pub fn run_authenticate(url: &str, sasl: Sasl, initial_request: bool) {
+    let _ = env_logger::try_init();
+    let url = Url::parse(url).expect("parse IMAP URL");
+    let view = view();
+
+    let (mut app, mut session, capabilities) = open(&view, &url, None).expect("open");
+    let mechanism = sasl.mechanism().as_str();
+    let advertised = capabilities.iter().any(|capability| {
+        let name = capability.to_string();
+        name.eq_ignore_ascii_case(&format!("AUTH={mechanism}"))
+    });
+
+    if !advertised {
+        eprintln!("WARNING: AUTH={mechanism} not advertised, skipped");
+        app.run(|io| io.close(session.handle)).ok();
+        return;
+    }
+
+    let opts = ImapAuthenticateOptions {
+        initial_request,
+        ..Default::default()
+    };
+    app.imap_authenticate(&mut session, sasl, opts)
+        .expect("AUTHENTICATE");
+    app.imap_noop(&mut session).expect("NOOP");
+    app.imap_logout(&mut session).expect("LOGOUT");
+    app.run(|io| io.close(session.handle)).ok();
+}
+
+/// Opens a session on `url` with credentials the server refuses: the
+/// open fails with the server's NO, the connection kept.
+pub fn run_refused(url: &str, sasl: Sasl) {
+    let _ = env_logger::try_init();
+    let url = Url::parse(url).expect("parse IMAP URL");
+    let view = view();
+
+    let Err(err) = open(&view, &url, Some(sasl)) else {
+        panic!("the server took credentials it should refuse");
+    };
+
+    let status = err.status().map(|status| status.kind);
+    assert_eq!(Some(StatusKind::No), status, "{err:?}");
+    assert!(!err.is_connection_lost(), "{err:?}");
+}
+
+/// A watch resumed from the state a previous watch left: a mailbox is
+/// created and watched once, a message is appended while nothing
+/// watches it, then a second watch lent the state emits its addition
+/// at its resync. The mailbox is deleted whichever way the run went.
+pub fn run_watch_resume(url: &str, sasl: Sasl) {
+    let _ = env_logger::try_init();
+    let url = Url::parse(url).expect("parse IMAP URL");
+    let view = view();
+
+    let (app, session, _) = open(&view, &url, Some(sasl.clone())).expect("open");
+    let name = format!("io-imap-test-{}-watched", unique_suffix());
+    let mut state = (app, session);
+
+    state
+        .0
+        .imap_mailbox_create(&mut state.1, mailbox(&name))
+        .expect("CREATE");
+
+    with_cleanup(
+        &mut state,
+        |(app, session)| {
+            let mut known = None;
+            watch_once(&view, &url, &sasl, &name, &mut known);
+            assert!(known.is_some(), "the first watch took no baseline");
+
+            let message = build_message("watched");
+            app.imap_message_append(session, mailbox(&name), &message, Default::default())
+                .expect("APPEND");
+
+            let events = watch_once(&view, &url, &sasl, &name, &mut known);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, ImapMailboxWatchEvent::EnvelopeAdded { .. })),
+                "the resumed watch missed the addition: {events:?}"
+            );
+        },
+        |(app, session)| {
+            purge(app, session, &name, None);
+            let _ = app.imap_logout(session);
+        },
+    );
+}
+
+/// Watches the mailbox `name` once on a session of its own, from
+/// `state`: the watch opens its mailbox, resyncs or takes its baseline,
+/// then ends at its first sleep, which a raised flag interrupts at once.
+/// Gives the events it handed over.
+fn watch_once(
+    view: &Config,
+    url: &Url,
+    sasl: &Sasl,
+    name: &str,
+    state: &mut Option<ImapMailboxWatchState>,
+) -> Vec<ImapMailboxWatchEvent> {
+    let (events_tx, events) = mpsc::channel();
+    let (mut app, mut session, capabilities) =
+        open(view, url, Some(sasl.clone())).expect("open watcher");
+    let stop = Arc::new(AtomicBool::new(true));
+    app.modules.time = TimeHostStd::interruptible(stop, Duration::from_millis(100));
+    app.modules.watch.events = Some(events_tx);
+
+    let opts = ImapMailboxWatchOptions {
+        poll: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    app.imap_mailbox_watch(&mut session, &capabilities, mailbox(name), state, opts)
+        .expect("watch mailbox");
+    let _ = app.imap_logout(&mut session);
+    app.run(|io| io.close(session.handle)).ok();
+
+    drop(app);
+    events.try_iter().collect()
 }
 
 /// Watches the mailbox `name` on a session of its own, on a thread of

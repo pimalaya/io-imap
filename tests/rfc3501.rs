@@ -13,23 +13,13 @@ mod scripted;
 use io_free::io::Io;
 use io_imap::{
     coroutine::Imap,
-    rfc3501::{capability::*, create::*, greeting::*, list::*, noop::*, select::*},
+    rfc3501::{create::*, greeting::*, select::*},
     types::mailbox::Mailbox,
 };
 
 use crate::scripted::{HANDLE, replay};
 
 const IO: Io<Imap> = Io::new();
-
-#[test]
-fn greeting_ok() {
-    let response: &[u8] = b"* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n";
-    let opts = ImapGreetingGetOptions::default();
-    let run = replay(imap_greeting_get(IO, HANDLE, opts), [response]);
-
-    run.output.expect("greeting accepted");
-    assert!(run.written.is_empty());
-}
 
 /// No CRLF: not a complete greeting; the coroutine reaches the end of the
 /// stream on its second read and fails.
@@ -43,40 +33,6 @@ fn greeting_incomplete_rejected() {
         run.output.is_err(),
         "expected error for incomplete greeting"
     );
-}
-
-#[test]
-fn capability_ok() {
-    let response: &[u8] =
-        b"* CAPABILITY IMAP4rev1 LITERAL+ SASL-IR LOGIN-REFERRALS ID ENABLE IDLE AUTH=PLAIN\r\n\
-          A1 OK Capability completed.\r\n";
-    let run = replay(imap_capability_get(IO, HANDLE), [response]);
-
-    let capability = run.output.expect("capability accepted");
-    assert!(!capability.is_empty());
-    assert_eq!(b"A1 CAPABILITY\r\n".as_slice(), run.written);
-}
-
-#[test]
-fn greeting_with_capability_ok() {
-    let response: &[u8] = b"* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR LOGIN-REFERRALS ID ENABLE IDLE AUTH=PLAIN] Dovecot ready.\r\n";
-    let opts = ImapGreetingGetOptions {
-        ensure_capabilities: true,
-    };
-    let run = replay(imap_greeting_get(IO, HANDLE, opts), [response]);
-
-    let ImapGreetingOk { capability, .. } = run.output.expect("greeting accepted");
-    assert!(!capability.is_empty());
-    assert!(run.written.is_empty(), "the greeting carried capabilities");
-}
-
-#[test]
-fn noop_ok() {
-    let response: &[u8] = b"A1 OK NOOP completed.\r\n";
-    let run = replay(imap_noop(IO, HANDLE), [response]);
-
-    run.output.expect("NOOP accepted");
-    assert_eq!(b"A1 NOOP\r\n".as_slice(), run.written);
 }
 
 /// Runs CREATE with a unicode mailbox name and confirms the bytes that hit
@@ -100,32 +56,6 @@ fn create_encodes_mailbox_to_modified_utf7() {
         "raw unicode leaked onto the wire: {wire:?}"
     );
     assert_eq!("A1 CREATE Notes/&BBEEQAQ+BEgENQQ9BEs-\r\n", wire);
-}
-
-/// Feeds a LIST response containing modified-UTF-7 mailbox names and
-/// confirms the returned Mailbox values carry the decoded unicode form.
-#[test]
-fn list_decodes_mailbox_from_modified_utf7() {
-    let reference: Mailbox<'static> = "".to_string().try_into().unwrap();
-    let pattern = "*".try_into().unwrap();
-    let response: &[u8] = b"* LIST () \"/\" \"Notes/&BBEEQAQ+BEgENQQ9BEs-\"\r\n\
-                            A1 OK LIST completed.\r\n";
-    let run = replay(
-        imap_mailbox_list(IO, HANDLE, reference, pattern),
-        [response],
-    );
-
-    let mailboxes = run.output.expect("LIST accepted").data;
-
-    assert_eq!(mailboxes.len(), 1);
-    let (mailbox, _delim, _attrs) = &mailboxes[0];
-    match mailbox {
-        Mailbox::Other(other) => {
-            let bytes: &[u8] = other.inner().as_ref();
-            assert_eq!(std::str::from_utf8(bytes).unwrap(), "Notes/Брошены");
-        }
-        other => panic!("expected Mailbox::Other, got {other:?}"),
-    }
 }
 
 /// SELECT should skip undecodable untagged lines instead of failing
@@ -258,16 +188,15 @@ mod greeting {
 }
 
 mod capability {
-    use alloc::{borrow::ToOwned, vec::Vec};
+    use alloc::vec::Vec;
 
     use io_free::io::Io;
     use io_imap::{
         coroutine::Imap,
         rfc3501::capability::*,
         send::{ImapCommandError, ImapCommandFailure, ImapSendBudget, ImapSendError},
-        types::{auth::AuthMechanism, response::Capability},
+        types::response::Capability,
     };
-    use io_sasl::mechanism::SaslMechanism;
 
     use crate::scripted::{HANDLE, Step, Step::*, script};
 
@@ -346,58 +275,6 @@ mod capability {
             panic!("expected ImapCommandFailure::Bye, got {err:?}");
         };
         assert_eq!(text, "going down");
-    }
-
-    fn auth(name: &str) -> Capability<'static> {
-        Capability::Auth(AuthMechanism::try_from(name.to_owned()).expect("valid mechanism"))
-    }
-
-    /// A perdition-style proxy: no AUTH=, no LOGINDISABLED.
-    #[test]
-    fn bare_capabilities_offer_only_the_login_command() {
-        let caps = [Capability::Imap4Rev1];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [SaslMechanism::Login]
-        ));
-    }
-
-    /// Advertisement order is PLAIN then SCRAM, but SCRAM outranks it and
-    /// LOGIN always trails.
-    #[test]
-    fn advertised_mechanisms_are_ordered_by_preference_with_login_last() {
-        let caps = [Capability::Imap4Rev1, auth("PLAIN"), auth("SCRAM-SHA-256")];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [
-                SaslMechanism::ScramSha256,
-                SaslMechanism::Plain,
-                SaslMechanism::Login,
-            ]
-        ));
-    }
-
-    #[test]
-    fn login_disabled_drops_the_login_command() {
-        let caps = [auth("PLAIN"), Capability::LoginDisabled];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [SaslMechanism::Plain]
-        ));
-    }
-
-    #[test]
-    fn token_and_anonymous_mechanisms_are_recognised() {
-        let caps = [auth("XOAUTH2"), auth("OAUTHBEARER"), auth("ANONYMOUS")];
-        assert!(matches!(
-            available_auth_mechanisms(&caps).as_slice(),
-            [
-                SaslMechanism::OAuthBearer,
-                SaslMechanism::XOAuth2,
-                SaslMechanism::Anonymous,
-                SaslMechanism::Login,
-            ]
-        ));
     }
 }
 
@@ -744,6 +621,23 @@ mod starttls {
         let err = starttls(&[Read(b"")]).unwrap_err();
         assert!(matches!(err, ImapStartTlsError::Eof));
     }
+
+    /// A tag the host cannot draw after the greeting fails STARTTLS
+    /// before a byte is written.
+    #[test]
+    fn a_tag_never_drawn_fails_starttls_unwritten() {
+        use io_random::RandomError;
+
+        let res = starttls(&[Read(b"* OK ready\r\n"), Unavailable]);
+
+        assert!(
+            matches!(
+                res,
+                Err(ImapStartTlsError::Random(RandomError::Unavailable))
+            ),
+            "{res:?}"
+        );
+    }
 }
 
 mod authenticate {
@@ -946,40 +840,6 @@ mod raw {
         let err = raw_with(input, opts, &[Write(input), Read(reply)]).unwrap_err();
 
         assert!(matches!(err, ImapRawError::MessageTooLong), "{err:?}");
-    }
-
-    /// The command itself spans a synchronizing literal; its single tag
-    /// must still be extracted so exactly one completion is awaited.
-    #[test]
-    fn command_with_literal_is_parsed_for_its_tag() {
-        let tags = imap_raw_tags(b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n").unwrap();
-
-        assert_eq!(tags.len(), 1);
-        assert!(tags.contains(b"a1".as_slice()));
-    }
-
-    #[test]
-    fn missing_tag_is_rejected() {
-        let err = raw(b"CAPABILITY\r\n", &[]).unwrap_err();
-        assert!(matches!(err, ImapRawError::MissingTag));
-    }
-
-    #[test]
-    fn duplicate_tag_is_rejected() {
-        let err = raw(b"a1 NOOP\r\na1 NOOP\r\n", &[]).unwrap_err();
-        assert!(matches!(err, ImapRawError::DuplicateTag(tag) if tag == "a1"));
-    }
-
-    #[test]
-    fn unterminated_command_is_rejected() {
-        let err = raw(b"a1 CAPABILITY", &[]).unwrap_err();
-        assert!(matches!(err, ImapRawError::IncompleteCommand));
-    }
-
-    #[test]
-    fn empty_input_is_rejected() {
-        let err = raw(b"", &[]).unwrap_err();
-        assert!(matches!(err, ImapRawError::NoCommand));
     }
 
     #[test]

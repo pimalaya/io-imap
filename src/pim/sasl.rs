@@ -178,3 +178,86 @@ pub(crate) fn imap_pim_auth_refused(err: &ImapSessionOpenError) -> bool {
 
     matches!(command.failure, ImapCommandFailure::No(_))
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use io_free::io::Io;
+    use io_pim::secret::raw::PimSecretRaw;
+    use io_sasl::mechanism::Sasl;
+    use secrecy::SecretString;
+
+    use crate::{coroutine::Imap, pim::sasl::*, session::ImapSessionTransport, tests::Hand};
+
+    const IO: Io<Imap> = Io::new();
+
+    fn transport() -> ImapSessionTransport {
+        ImapSessionTransport::Tcp {
+            host: String::from("imap.example.org"),
+            port: 143,
+        }
+    }
+
+    fn password() -> PimSecretRaw {
+        PimSecretRaw(SecretString::from("s3cret"))
+    }
+
+    #[test]
+    fn a_plain_addition_asks_no_random_bytes() {
+        let sasl = ImapPimSasl::Plain {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: password(),
+        };
+        let mut hand = Hand::new(&[]);
+        let resolved = hand.pump(imap_pim_sasl(IO, &transport(), &sasl));
+
+        assert!(matches!(resolved, Ok(Sasl::Plain(_))), "{resolved:?}");
+        assert!(hand.asked.is_empty());
+    }
+
+    /// The client nonce of a SCRAM exchange is the 18 bytes the host drew,
+    /// in base64.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_scram_nonce_is_the_random_bytes_of_the_host() {
+        let sasl = ImapPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(),
+        };
+        let mut hand = Hand::new(&[]);
+        let resolved = hand.pump(imap_pim_sasl(IO, &transport(), &sasl));
+
+        let Ok(Sasl::ScramSha256(creds)) = resolved else {
+            panic!("expected SCRAM credentials, got {resolved:?}");
+        };
+        assert_eq!(b"AAECAwQFBgcICQoLDA0ODxAR".as_slice(), creds.nonce);
+        assert_eq!(hand.asked, [18]);
+    }
+
+    /// A host without a source of random bytes fails the SCRAM credentials
+    /// before the password is asked.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_scram_addition_fails_on_a_host_without_random_bytes() {
+        use io_pim::error::PimError;
+        use io_random::RandomError;
+
+        let sasl = ImapPimSasl::ScramSha256 {
+            username: String::from("alice"),
+            password: password(),
+        };
+        let mut hand = Hand::new(&[]);
+        hand.unavailable = true;
+
+        let Err(PimError::Failed(err)) = hand.pump(imap_pim_sasl(IO, &transport(), &sasl)) else {
+            panic!("expected a failed resolution");
+        };
+        assert!(matches!(
+            err.downcast_ref::<RandomError>(),
+            Some(RandomError::Unavailable)
+        ));
+        assert_eq!(hand.asked, [18]);
+    }
+}

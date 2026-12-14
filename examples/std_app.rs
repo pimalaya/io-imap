@@ -13,7 +13,7 @@
 
 use std::{env, error::Error, num::NonZeroU32, sync::Arc};
 
-use io_free::run::Run;
+use io_free::{app, run::Run};
 use io_imap::{
     client::{ImapBodyRun, ImapRun},
     rfc3501::fetch_stream::ImapMessageFetchStreamOptions,
@@ -68,7 +68,7 @@ mod body {
     pub type Slot = ImapMessageBody;
 }
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     random: io_random_std;

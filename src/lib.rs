@@ -259,3 +259,6 @@ macro_rules! has_imap_capability {
             .any(|capability| matches!(capability, $crate::types::response::Capability::$($variant)+))
     };
 }
+
+#[cfg(all(test, feature = "client"))]
+mod tests;

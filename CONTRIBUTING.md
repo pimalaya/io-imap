@@ -28,7 +28,7 @@ cargo build                                                  # commands, SCRAM-S
 Besides the unit and doc tests, four ignored end-to-end test files run the full coroutine flow against real servers. The Stalwart one is self-contained: tests/stalwart.sh spawns a pre-provisioned local instance in a container, then:
 
 ```sh
-cargo test --test stalwart -- --ignored
+cargo test --features pim --test stalwart -- --ignored
 ```
 
 The Fastmail, Gmail and Outlook ones need real credentials in the environment; see the doc comment of each test file for the OAuth variants:

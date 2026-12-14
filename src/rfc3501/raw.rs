@@ -321,3 +321,42 @@ fn tag_parse(message: &[u8]) -> Option<Tag<'_>> {
 
     Tag::try_from(&message[..sp]).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc3501::raw::*;
+
+    /// The command itself spans a synchronizing literal; its single tag
+    /// must still be extracted so exactly one completion is awaited.
+    #[test]
+    fn command_with_literal_is_parsed_for_its_tag() {
+        let tags = imap_raw_tags(b"a1 LOGIN {5}\r\nADMIN {5}\r\nsesam\r\n").unwrap();
+
+        assert_eq!(tags.len(), 1);
+        assert!(tags.contains(b"a1".as_slice()));
+    }
+
+    #[test]
+    fn missing_tag_is_rejected() {
+        let err = imap_raw_tags(b"CAPABILITY\r\n").unwrap_err();
+        assert!(matches!(err, ImapRawError::MissingTag));
+    }
+
+    #[test]
+    fn duplicate_tag_is_rejected() {
+        let err = imap_raw_tags(b"a1 NOOP\r\na1 NOOP\r\n").unwrap_err();
+        assert!(matches!(err, ImapRawError::DuplicateTag(tag) if tag == "a1"));
+    }
+
+    #[test]
+    fn unterminated_command_is_rejected() {
+        let err = imap_raw_tags(b"a1 CAPABILITY").unwrap_err();
+        assert!(matches!(err, ImapRawError::IncompleteCommand));
+    }
+
+    #[test]
+    fn empty_input_is_rejected() {
+        let err = imap_raw_tags(b"").unwrap_err();
+        assert!(matches!(err, ImapRawError::NoCommand));
+    }
+}

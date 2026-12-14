@@ -86,6 +86,6 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           extraPullNames: nix-community
       - run: ./tests/stalwart.sh
-      - run: nix develop -c cargo test --test stalwart -- --ignored
+      - run: nix develop -c cargo test --features pim --test stalwart -- --ignored
         env:
           RUST_LOG: debug

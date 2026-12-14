@@ -655,7 +655,6 @@ dependencies = [
  "io-net-std",
  "io-oauth",
  "io-pim",
- "io-process",
  "io-random",
  "io-random-std",
  "io-sasl",

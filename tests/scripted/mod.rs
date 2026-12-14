@@ -1,38 +1,34 @@
-//! # Scripted hosts
+//! # Hand drivers
 //!
-//! Hosts running coroutines with no socket, the random octets of a tag
-//! drawn so that it reads `A1`, `A2` and so on ([`draw`]), any other
-//! random bytes 0, 1, 2 and so on. [`Scripted`] checks each network
-//! request against the next step of a script; [`Host`] answers each read
-//! with the next canned chunk, then with the end of the stream, and
-//! records every write. [`stream`] adds the body requests.
-//!
-//! The test catalogues, [`blocking`] and [`futures`], run the commands of
-//! the extension traits over the scripted modules ([`net`], [`random`],
-//! [`body`], [`watch`], [`time`]).
+//! Drivers resuming a coroutine by hand, with no socket, the random
+//! octets of a tag drawn so that it reads `A1`, `A2` and so on ([`draw`]),
+//! any other random bytes 0, 1, 2 and so on. [`Scripted`] checks each
+//! network request against the next step of a script; [`Host`] answers
+//! each read with the next canned chunk, then with the end of the stream,
+//! and records every write. [`stream`] adds the body requests.
 //!
 //! A canned read larger than the free space of the buffer is handed over in
 //! as many reads as it takes. Each test binary uses only some of it.
+//!
+//! [`futures`], an asynchronous catalogue over the scripted [`net`] and
+//! [`random`] modules, is a fake kept only for tests/client.rs, whose test
+//! waits for the owner's ruling (cairn change two-level-tests, question 4).
 
 #![allow(dead_code)]
 
-pub mod body;
 pub mod net;
 pub mod random;
 pub mod stream;
-pub mod time;
-pub mod watch;
 
 use core::{future::Future, pin::pin};
 
 use std::{collections::VecDeque, io};
 
 use io_free::{
-    buffer::{Handle, HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     pump::{Pump, PumpState},
 };
 use io_imap::{
-    client::ImapSession,
     coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
     send::IMAP_MAX_MESSAGE_LEN,
 };
@@ -41,29 +37,18 @@ use io_net::{
     connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
     tls::NetTlsUpgrade,
 };
+use io_random::RandomError;
 
 /// The handle every scripted connection gets.
 pub const HANDLE: Handle = Handle(0);
 
-/// A blocking catalogue of the scripted modules.
-pub mod blocking {
-    io_free::app! {
-        net: crate::scripted::net;
-        random: crate::scripted::random;
-        body: crate::scripted::body;
-        watch: crate::scripted::watch;
-        time: crate::scripted::time;
-    }
-}
-
-/// An asynchronous catalogue of the scripted modules.
+/// An asynchronous catalogue of the scripted net and random modules.
 pub mod futures {
-    io_free::app_async! {
+    use io_free::app_async;
+
+    app_async! {
         net: crate::scripted::net;
         random: crate::scripted::random;
-        body: crate::scripted::body;
-        watch: crate::scripted::watch;
-        time: crate::scripted::time;
     }
 }
 
@@ -84,6 +69,9 @@ pub enum Step<'a> {
     TlsUpgrade(&'a str, &'a [&'a str]),
     /// The next read, write, connect or upgrade fails with this error.
     Fail(NetError),
+    /// The next random draw fails, as on a host with no source of random
+    /// bytes.
+    Unavailable,
 }
 
 /// What a scripted run gave.
@@ -140,7 +128,14 @@ impl<'a> Scripted<'a> {
                     request: ImapYield::Random(len),
                     answer,
                 } => {
-                    answer.reply(ImapOutput::Random(Ok(draw(tags, len))));
+                    let bytes = match steps.front() {
+                        Some(Step::Unavailable) => {
+                            steps.pop_front();
+                            Err(RandomError::Unavailable)
+                        }
+                        _ => Ok(draw(tags, len)),
+                    };
+                    answer.reply(ImapOutput::Random(bytes));
                     continue;
                 }
                 PumpState::Yielded {
@@ -322,22 +317,6 @@ pub struct Replay<T> {
     pub host: Host,
 }
 
-/// A blocking catalogue answering each read with the next of `reads`, its
-/// buffers sized as [`new_buffer`], and a session on [`HANDLE`].
-pub fn replies<'a>(
-    reads: impl IntoIterator<Item = &'a [u8]>,
-) -> (blocking::App<'static>, ImapSession) {
-    let mut app = blocking::App::new(&());
-    app.buffers = new_buffers();
-    app.modules.net.script(reads);
-    (app, ImapSession::new(HANDLE))
-}
-
-/// The bytes the catalogue read on [`HANDLE`] and left unread.
-pub fn unread(buffers: &mut ReadBuffers) -> Vec<u8> {
-    buffers.view(HANDLE).data().to_vec()
-}
-
 /// Runs `coroutine` against `steps`, then checks every step was asked.
 pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
     run(coroutine, steps).output
@@ -379,11 +358,6 @@ pub fn replay<'a, F: Future>(
 /// A read buffer growing past the largest response a command reads.
 pub fn new_buffer() -> ReadBuffer {
     ReadBuffer::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN)
-}
-
-/// The read buffers of [`new_buffer`], one per stream.
-pub fn new_buffers() -> ReadBuffers {
-    ReadBuffers::new(16 * 1024, 2 * IMAP_MAX_MESSAGE_LEN)
 }
 
 fn describe(ask: NetYield) -> String {

@@ -1,24 +1,53 @@
 //! # Command failures
 //!
-//! How a command fails through a client: the messages of its error,
-//! level by level, the status behind it and whether the connection is
-//! lost.
+//! How a command fails, driven by hand and its error read as a client
+//! reads it: the messages of the error, level by level, the status behind
+//! it and whether the connection is lost.
 
 #![cfg(feature = "client")]
 
 mod scripted;
 
-use std::error::Error;
+use std::{error::Error, future::Future};
 
+use io_free::{buffer::ReadBuffer, io::Io};
 use io_imap::{
-    client::{ImapRun, ImapSession, error::ImapClientError},
+    client::error::ImapClientError,
+    coroutine::Imap,
+    rfc2971::id::imap_server_id,
     rfc3501::{
-        append::ImapMessageAppendOptions,
-        authenticate::{ImapAuthenticateError, ImapAuthenticateOptions},
-        login::{ImapLoginError, ImapLoginOptions},
+        append::{ImapMessageAppendOptions, imap_message_append},
+        authenticate::{ImapAuthenticateError, ImapAuthenticateOptions, imap_authenticate},
+        capability::imap_capability_get,
+        check::imap_mailbox_check,
+        close::imap_mailbox_close,
+        copy::imap_message_copy,
+        create::imap_mailbox_create,
+        delete::imap_mailbox_delete,
+        examine::imap_mailbox_examine,
+        expunge::imap_mailbox_expunge,
+        fetch::imap_message_fetch,
+        list::imap_mailbox_list,
+        login::{ImapLoginError, ImapLoginOptions, imap_login},
+        logout::imap_logout,
+        lsub::imap_mailbox_lsub,
+        noop::imap_noop,
+        rename::imap_mailbox_rename,
+        search::imap_message_search,
+        select::imap_mailbox_select,
+        status::imap_mailbox_status,
+        store::imap_message_store,
+        subscribe::imap_mailbox_subscribe,
+        unsubscribe::imap_mailbox_unsubscribe,
     },
-    rfc4315::appenduid::imap_append_uid,
-    rfc5256::sort::{ImapMessageSortError, ImapMessageSortOptions},
+    rfc3691::unselect::imap_mailbox_unselect,
+    rfc4315::{appenduid::imap_append_uid, expunge_uid::imap_message_expunge_uid},
+    rfc5161::enable::imap_extension_enable,
+    rfc5256::{
+        sort::{ImapMessageSortError, ImapMessageSortOptions, imap_message_sort},
+        thread::imap_message_thread,
+    },
+    rfc6851::r#move::imap_message_move,
     sasl::auth_plain::ImapAuthPlainError,
     types::{
         core::{Literal, Vec1},
@@ -44,11 +73,11 @@ use io_sasl::{
 };
 #[cfg(feature = "scram")]
 use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
-use io_free::run::Run as _;
+use crate::scripted::{HANDLE, Host, new_buffer};
 
-use crate::scripted::{HANDLE, blocking, replies};
+const IO: Io<Imap> = Io::new();
 
 const KEPT: Answers = (None, false);
 
@@ -157,17 +186,30 @@ struct Failure {
     answers: Answers,
 }
 
-/// A scripted catalogue and the session its commands run on.
+/// A host driven by hand and the read buffer every command reads into,
+/// as one stream of a client.
 struct Client {
-    app: blocking::App<'static>,
-    session: ImapSession,
+    host: Host,
+    buffer: ReadBuffer,
 }
 
 impl Client {
     /// Answers each read with the next of `reads`.
     fn new<'a>(reads: impl IntoIterator<Item = &'a [u8]>) -> Self {
-        let (app, session) = replies(reads);
-        Self { app, session }
+        Self {
+            host: Host::new(reads),
+            buffer: new_buffer(),
+        }
+    }
+
+    /// Runs `command` to completion, its error as a client sees it.
+    fn run<F, T, E>(&mut self, command: F) -> Result<T, ImapClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        ImapClientError: From<E>,
+    {
+        let output = self.host.pump(&mut self.buffer, command);
+        output.map_err(ImapClientError::from)
     }
 }
 
@@ -346,137 +388,143 @@ fn scram_sha_256() -> Sasl {
 fn cases() -> Vec<Case> {
     let cases = vec![
         Case::seen("CAPABILITY", |client| {
-            client.app.imap_capability_get(&mut client.session).err()
+            client.run(imap_capability_get(IO, HANDLE)).err()
         }),
-        Case::seen("NOOP", |client| {
-            client.app.imap_noop(&mut client.session).err()
-        }),
+        Case::seen("NOOP", |client| client.run(imap_noop(IO, HANDLE)).err()),
         Case::seen("ID", |client| {
             client
-                .app
-                .imap_server_id(&mut client.session, Default::default())
+                .run(imap_server_id(IO, HANDLE, Default::default()))
                 .err()
         }),
         Case::seen("ENABLE", |client| {
             let capabilities = Vec1::from(CapabilityEnable::CondStore);
             client
-                .app
-                .imap_extension_enable(&mut client.session, capabilities)
+                .run(imap_extension_enable(IO, HANDLE, capabilities))
                 .err()
         }),
         Case::seen("LIST", |client| {
             client
-                .app
-                .imap_mailbox_list(&mut client.session, Mailbox::Inbox, pattern())
+                .run(imap_mailbox_list(IO, HANDLE, Mailbox::Inbox, pattern()))
                 .err()
         }),
         Case::seen("LSUB", |client| {
             client
-                .app
-                .imap_mailbox_lsub(&mut client.session, Mailbox::Inbox, pattern())
+                .run(imap_mailbox_lsub(IO, HANDLE, Mailbox::Inbox, pattern()))
                 .err()
         }),
         Case::seen("STATUS", |client| {
             let items = vec![StatusDataItemName::Messages];
             client
-                .app
-                .imap_mailbox_status(&mut client.session, mailbox(), items)
+                .run(imap_mailbox_status(IO, HANDLE, mailbox(), items))
                 .err()
         }),
         Case::seen("CREATE", |client| {
-            client
-                .app
-                .imap_mailbox_create(&mut client.session, mailbox())
-                .err()
+            client.run(imap_mailbox_create(IO, HANDLE, mailbox())).err()
         }),
         Case::seen("DELETE", |client| {
-            client
-                .app
-                .imap_mailbox_delete(&mut client.session, mailbox())
-                .err()
+            client.run(imap_mailbox_delete(IO, HANDLE, mailbox())).err()
         }),
         Case::seen("RENAME", |client| {
             client
-                .app
-                .imap_mailbox_rename(&mut client.session, mailbox(), Mailbox::Inbox)
+                .run(imap_mailbox_rename(IO, HANDLE, mailbox(), Mailbox::Inbox))
                 .err()
         }),
         Case::seen("SUBSCRIBE", |client| {
             client
-                .app
-                .imap_mailbox_subscribe(&mut client.session, mailbox())
+                .run(imap_mailbox_subscribe(IO, HANDLE, mailbox()))
                 .err()
         }),
         Case::seen("UNSUBSCRIBE", |client| {
             client
-                .app
-                .imap_mailbox_unsubscribe(&mut client.session, mailbox())
+                .run(imap_mailbox_unsubscribe(IO, HANDLE, mailbox()))
                 .err()
         }),
         Case::seen("SELECT", |client| {
             client
-                .app
-                .imap_mailbox_select(&mut client.session, mailbox(), Default::default())
+                .run(imap_mailbox_select(
+                    IO,
+                    HANDLE,
+                    mailbox(),
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("EXAMINE", |client| {
             client
-                .app
-                .imap_mailbox_examine(&mut client.session, mailbox(), Default::default())
+                .run(imap_mailbox_examine(
+                    IO,
+                    HANDLE,
+                    mailbox(),
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("CLOSE", |client| {
-            client.app.imap_mailbox_close(&mut client.session).err()
+            client.run(imap_mailbox_close(IO, HANDLE)).err()
         }),
         Case::seen("UNSELECT", |client| {
-            client.app.imap_mailbox_unselect(&mut client.session).err()
+            client.run(imap_mailbox_unselect(IO, HANDLE)).err()
         }),
         Case::seen("CHECK", |client| {
-            client.app.imap_mailbox_check(&mut client.session).err()
+            client.run(imap_mailbox_check(IO, HANDLE)).err()
         }),
         Case::seen("EXPUNGE", |client| {
-            client.app.imap_mailbox_expunge(&mut client.session).err()
+            client.run(imap_mailbox_expunge(IO, HANDLE)).err()
         }),
         Case::seen("UID EXPUNGE", |client| {
             client
-                .app
-                .imap_message_expunge_uid(&mut client.session, set())
+                .run(imap_message_expunge_uid(IO, HANDLE, set()))
                 .err()
         }),
         Case::seen("FETCH", |client| {
             let items = MacroOrMessageDataItemNames::Macro(Macro::Fast);
             client
-                .app
-                .imap_message_fetch(&mut client.session, set(), items, Default::default())
+                .run(imap_message_fetch(
+                    IO,
+                    HANDLE,
+                    set(),
+                    items,
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("SEARCH", |client| {
             client
-                .app
-                .imap_message_search(&mut client.session, all(), Default::default())
+                .run(imap_message_search(IO, HANDLE, all(), Default::default()))
                 .err()
         }),
         Case::seen("STORE", |client| {
             let flags = vec![Flag::Seen];
-            let stored = client.app.imap_message_store(
-                &mut client.session,
+            let stored = client.run(imap_message_store(
+                IO,
+                HANDLE,
                 set(),
                 StoreType::Add,
                 flags,
                 Default::default(),
-            );
+            ));
             stored.err()
         }),
         Case::seen("COPY", |client| {
             client
-                .app
-                .imap_message_copy(&mut client.session, set(), mailbox(), Default::default())
+                .run(imap_message_copy(
+                    IO,
+                    HANDLE,
+                    set(),
+                    mailbox(),
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("MOVE", |client| {
             client
-                .app
-                .imap_message_move(&mut client.session, set(), mailbox(), Default::default())
+                .run(imap_message_move(
+                    IO,
+                    HANDLE,
+                    set(),
+                    mailbox(),
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("APPEND", |client| {
@@ -485,114 +533,124 @@ fn cases() -> Vec<Case> {
                 ..Default::default()
             };
             client
-                .app
-                .imap_message_append(&mut client.session, mailbox(), b"hello", opts)
+                .run(imap_message_append(IO, HANDLE, mailbox(), b"hello", opts))
                 .err()
         }),
         Case::seen("APPEND", |client| {
             let message = LiteralOrLiteral8::Literal(Literal::unvalidated_non_sync(b"hello"));
-            let append = |io| imap_append_uid(io, HANDLE, mailbox(), message, Default::default());
-            client.app.run(append).map_err(ImapClientError::from).err()
+            client
+                .run(imap_append_uid(
+                    IO,
+                    HANDLE,
+                    mailbox(),
+                    message,
+                    Default::default(),
+                ))
+                .err()
         }),
         Case::seen("SORT", |client| {
             client
-                .app
-                .imap_message_sort(&mut client.session, by_date(), all(), Default::default())
+                .run(imap_message_sort(
+                    IO,
+                    HANDLE,
+                    by_date(),
+                    all(),
+                    Default::default(),
+                ))
                 .err()
         }),
         Case::seen("SEARCH", |client| {
             client
-                .app
-                .imap_message_sort(&mut client.session, by_date(), all(), fallback())
+                .run(imap_message_sort(IO, HANDLE, by_date(), all(), fallback()))
                 .err()
         }),
         Case::second("FETCH", "* SEARCH 1 2\r\nA1 OK done\r\n", &SEEN, |client| {
             client
-                .app
-                .imap_message_sort(&mut client.session, by_date(), all(), fallback())
+                .run(imap_message_sort(IO, HANDLE, by_date(), all(), fallback()))
                 .err()
         }),
         Case::seen("THREAD", |client| {
             let algorithm = ThreadingAlgorithm::References;
-            let threaded = client.app.imap_message_thread(
-                &mut client.session,
+            let threaded = client.run(imap_message_thread(
+                IO,
+                HANDLE,
                 algorithm,
                 all(),
                 Default::default(),
-            );
+            ));
             threaded.err()
         }),
         Case::seen("LOGIN", |client| {
-            let logged = client.app.imap_login(
-                &mut client.session,
+            let logged = client.run(imap_login(
+                IO,
+                HANDLE,
                 "alice",
-                &password(),
+                password().expose_secret(),
                 Default::default(),
-            );
+            ));
             logged.err()
         }),
         Case::second("CAPABILITY", "A1 OK done\r\n", &CHAINED, |client| {
-            let logged = client.app.imap_login(
-                &mut client.session,
+            let logged = client.run(imap_login(
+                IO,
+                HANDLE,
                 "alice",
-                &password(),
+                password().expose_secret(),
                 login_then_capability(),
-            );
+            ));
             logged.err()
         }),
         Case::second("ID", "A1 OK done\r\n", &SEEN, |client| {
-            let logged =
-                client
-                    .app
-                    .imap_login(&mut client.session, "alice", &password(), login_then_id());
+            let logged = client.run(imap_login(
+                IO,
+                HANDLE,
+                "alice",
+                password().expose_secret(),
+                login_then_id(),
+            ));
             logged.err()
         }),
         Case::first("AUTHENTICATE ANONYMOUS", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, anonymous(), inline())
+                .run(imap_authenticate(IO, HANDLE, anonymous(), inline()))
                 .err()
         }),
         Case::first("AUTHENTICATE LOGIN", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, login(), inline())
+                .run(imap_authenticate(IO, HANDLE, login(), inline()))
                 .err()
         }),
         Case::first("AUTHENTICATE PLAIN", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, plain(), inline())
+                .run(imap_authenticate(IO, HANDLE, plain(), inline()))
                 .err()
         }),
         Case::first("AUTHENTICATE OAUTHBEARER", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, oauthbearer(), inline())
+                .run(imap_authenticate(IO, HANDLE, oauthbearer(), inline()))
                 .err()
         }),
         Case::first("AUTHENTICATE XOAUTH2", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, xoauth2(), inline())
+                .run(imap_authenticate(IO, HANDLE, xoauth2(), inline()))
                 .err()
         }),
         Case::second("CAPABILITY", "A1 OK done\r\n", &CHAINED, |client| {
-            let authenticated = client.app.imap_authenticate(
-                &mut client.session,
+            let authenticated = client.run(imap_authenticate(
+                IO,
+                HANDLE,
                 plain(),
                 inline_then_capability(),
-            );
+            ));
             authenticated.err()
         }),
         Case::second("ID", "A1 OK done\r\n", &SEEN, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, plain(), inline_then_id())
+                .run(imap_authenticate(IO, HANDLE, plain(), inline_then_id()))
                 .err()
         }),
         Case::first("LOGOUT", &LOGGED_OUT, |client| {
-            client.app.imap_logout(&mut client.session).err()
+            client.run(imap_logout(IO, HANDLE)).err()
         }),
     ];
 
@@ -600,8 +658,7 @@ fn cases() -> Vec<Case> {
     let cases = {
         let scram = Case::first("AUTHENTICATE SCRAM-SHA-256", &EXCHANGED, |client| {
             client
-                .app
-                .imap_authenticate(&mut client.session, scram_sha_256(), inline())
+                .run(imap_authenticate(IO, HANDLE, scram_sha_256(), inline()))
                 .err()
         });
 
@@ -659,9 +716,13 @@ fn a_chained_id_fails_in_the_command_variant() {
     let replies = || ["A1 OK done\r\n".as_bytes(), b"A2 NO refused\r\n"];
 
     let mut client = Client::new(replies());
-    let logged = client
-        .app
-        .imap_login(&mut client.session, "alice", &password(), login_then_id());
+    let logged = client.run(imap_login(
+        IO,
+        HANDLE,
+        "alice",
+        password().expose_secret(),
+        login_then_id(),
+    ));
     let err = logged.expect_err("ID after LOGIN");
 
     assert!(
@@ -670,10 +731,7 @@ fn a_chained_id_fails_in_the_command_variant() {
     );
 
     let mut client = Client::new(replies());
-    let authenticated =
-        client
-            .app
-            .imap_authenticate(&mut client.session, plain(), inline_then_id());
+    let authenticated = client.run(imap_authenticate(IO, HANDLE, plain(), inline_then_id()));
     let err = authenticated.expect_err("ID after AUTHENTICATE");
 
     assert!(
@@ -692,9 +750,7 @@ fn a_chained_id_fails_in_the_command_variant() {
 #[test]
 fn a_refused_fallback_search_is_the_search_step_of_the_sort() {
     let mut client = Client::new(["A1 NO [CANNOT] refused\r\n".as_bytes()]);
-    let sorted = client
-        .app
-        .imap_message_sort(&mut client.session, by_date(), all(), fallback());
+    let sorted = client.run(imap_message_sort(IO, HANDLE, by_date(), all(), fallback()));
     let err = sorted.expect_err("SEARCH of the fallback");
 
     assert!(

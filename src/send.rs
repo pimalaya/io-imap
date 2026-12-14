@@ -1456,4 +1456,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn status_code_bytes_spell_the_wire_code() {
+        use imap_codec::{
+            ResponseCodec,
+            decode::Decoder,
+            imap_types::{
+                IntoStatic,
+                response::{Response, Status, Tagged},
+            },
+        };
+
+        let wire: [&[u8]; 4] = [
+            b"COPYUID 7 1:3 4:6",
+            b"TRYCREATE",
+            b"PERMANENTFLAGS (\\Seen \\*)",
+            b"X-WEIRD \xe9t\xe9",
+        ];
+
+        for code in wire {
+            let mut line = b"a1 NO [".to_vec();
+            line.extend_from_slice(code);
+            line.extend_from_slice(b"] refused\r\n");
+
+            let (_, response) = ResponseCodec::new().decode(&line).unwrap();
+            let Response::Status(Status::Tagged(Tagged { body, .. })) = response else {
+                panic!("expected a tagged status, got {response:?}");
+            };
+
+            let status = ImapStatusError::from(body.into_static());
+            assert_eq!(status.code_bytes().as_deref(), Some(code));
+        }
+    }
 }

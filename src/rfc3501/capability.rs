@@ -226,3 +226,65 @@ pub fn available_auth_mechanisms(capabilities: &[Capability]) -> Vec<SaslMechani
 
     mechanisms
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::ToOwned;
+
+    use imap_codec::imap_types::{auth::AuthMechanism, response::Capability};
+    use io_sasl::mechanism::SaslMechanism;
+
+    use crate::rfc3501::capability::*;
+
+    fn auth(name: &str) -> Capability<'static> {
+        Capability::Auth(AuthMechanism::try_from(name.to_owned()).expect("valid mechanism"))
+    }
+
+    /// A perdition-style proxy: no AUTH=, no LOGINDISABLED.
+    #[test]
+    fn bare_capabilities_offer_only_the_login_command() {
+        let caps = [Capability::Imap4Rev1];
+        assert!(matches!(
+            available_auth_mechanisms(&caps).as_slice(),
+            [SaslMechanism::Login]
+        ));
+    }
+
+    /// Advertisement order is PLAIN then SCRAM, but SCRAM outranks it and
+    /// LOGIN always trails.
+    #[test]
+    fn advertised_mechanisms_are_ordered_by_preference_with_login_last() {
+        let caps = [Capability::Imap4Rev1, auth("PLAIN"), auth("SCRAM-SHA-256")];
+        assert!(matches!(
+            available_auth_mechanisms(&caps).as_slice(),
+            [
+                SaslMechanism::ScramSha256,
+                SaslMechanism::Plain,
+                SaslMechanism::Login,
+            ]
+        ));
+    }
+
+    #[test]
+    fn login_disabled_drops_the_login_command() {
+        let caps = [auth("PLAIN"), Capability::LoginDisabled];
+        assert!(matches!(
+            available_auth_mechanisms(&caps).as_slice(),
+            [SaslMechanism::Plain]
+        ));
+    }
+
+    #[test]
+    fn token_and_anonymous_mechanisms_are_recognised() {
+        let caps = [auth("XOAUTH2"), auth("OAUTHBEARER"), auth("ANONYMOUS")];
+        assert!(matches!(
+            available_auth_mechanisms(&caps).as_slice(),
+            [
+                SaslMechanism::OAuthBearer,
+                SaslMechanism::XOAuth2,
+                SaslMechanism::Anonymous,
+                SaslMechanism::Login,
+            ]
+        ));
+    }
+}
