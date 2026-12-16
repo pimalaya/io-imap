@@ -1,10 +1,10 @@
 //! # PIM
 //!
 //! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
-//! mailboxes and the envelopes of an account, adds a message to a mailbox,
-//! copies, moves and deletes messages and writes their flags, over the
-//! session it keeps between calls, its credentials resolved through
-//! io-pim's secret when the session opens.
+//! mailboxes and the envelopes of an account, reads a message and adds one
+//! to a mailbox, copies, moves and deletes messages and writes their
+//! flags, over the session it keeps between calls, its credentials
+//! resolved through io-pim's secret when the session opens.
 
 use core::{num::NonZeroU32, str};
 
@@ -41,8 +41,8 @@ use io_pim::{
             pim_mailbox_level, pim_mailbox_resolve, pim_mailbox_role,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, pim_messages_found,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_messages_found,
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
     },
@@ -61,7 +61,7 @@ use crate::{
         copy::{ImapMessageCopyOptions, imap_message_copy},
         create::imap_mailbox_create,
         delete::imap_mailbox_delete,
-        fetch::imap_message_fetch,
+        fetch::{ImapMessageFetchOptions, imap_message_fetch},
         list::imap_mailbox_list,
         login::ImapLoginError,
         rename::imap_mailbox_rename,
@@ -512,6 +512,86 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
             total,
             errors,
         })
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageGet<V> for ImapPimBackend {
+    /// `SELECT`s the mailbox, a role other than the inbox read off the
+    /// listing, then `UID FETCH`es the flags and `BODY[]`, peeking unless
+    /// `seen`, the server then marking it seen. A line that does not decode
+    /// makes it unreadable, no line not found.
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let set = uids(&[id])?;
+        let session = self.session(io).await?;
+        select(io, session, &mailbox).await?;
+
+        let names = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+            MessageDataItemName::Flags,
+            MessageDataItemName::BodyExt {
+                section: None,
+                partial: None,
+                peek: !seen,
+            },
+        ]);
+        let opts = ImapMessageFetchOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let fetch = imap_message_fetch(io, session.handle, set, names, opts);
+        let output = session.run(fetch).await.map_err(failed)?;
+        let unreadable = !output.skipped.is_empty() || !output.partial.is_empty();
+        let data = output.into_data("FETCH");
+        let found = !data.is_empty();
+        let (mut raw, mut flags) = (None, Vec::new());
+
+        for item in data.into_values().flat_map(Vec1::into_inner) {
+            match item {
+                MessageDataItem::BodyExt { data, .. } if raw.is_none() => {
+                    raw = data.0.map(|data| data.as_ref().to_vec());
+                }
+                MessageDataItem::Flags(fetched) => {
+                    flags = Vec::from_iter(fetched.into_iter().filter_map(|flag| match flag {
+                        FlagFetch::Flag(flag) => Some(PimFlag::from_raw(flag.to_string())),
+                        FlagFetch::Recent => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        if seen {
+            flags.push(PimFlag::from_iana(PimFlagIana::Seen));
+        }
+
+        let (code, text) = match raw {
+            Some(raw) => {
+                let flags = pim_flags(flags);
+                return Ok(PimMessage { raw, flags });
+            }
+            None if unreadable => (
+                PimErrorCode::MessageUnreadable,
+                format!(
+                    "Cannot read message `{id}` of mailbox `{mailbox}`: its FETCH response does \
+                    not decode"
+                ),
+            ),
+            None if !found => (
+                PimErrorCode::MessageNotFound,
+                format!("Message `{id}` not found in mailbox `{mailbox}`"),
+            ),
+            None => (
+                PimErrorCode::Backend,
+                String::from("FETCH returned no body for the requested message"),
+            ),
+        };
+        Err(PimError::new(code, text))
     }
 }
 
