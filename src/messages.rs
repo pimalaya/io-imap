@@ -1,11 +1,9 @@
 //! # Messages
 //!
-//! The command orders that act on the messages of a mailbox, spanning
-//! several RFC modules: [`add`] (APPEND, then APPENDUID or a search by
-//! `Message-ID`), [`store`] the keyword a flag stores as, and
-//! [`imap_messages_window`] the sequence set of one page of a mailbox.
+//! What acts on the messages of a mailbox across several RFC modules:
+//! [`store`] the keyword a flag stores as, and [`imap_messages_window`]
+//! the sequence set of one page of a mailbox.
 
-pub mod add;
 pub mod store;
 
 use alloc::{format, string::String};

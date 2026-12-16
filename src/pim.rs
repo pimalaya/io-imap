@@ -17,7 +17,7 @@ use alloc::{
 
 use imap_codec::imap_types::{
     body::{BodyStructure, SpecificFields},
-    core::{IString, Vec1},
+    core::{AString, IString, Vec1},
     envelope::Address,
     fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
     flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreType},
@@ -55,9 +55,9 @@ use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
 use crate::{
     client::{ImapRunIo, ImapSession, error::ImapClientError},
     mailboxes::{imap_mailboxes_code_missing, imap_mailboxes_names, imap_mailboxes_same},
-    messages::{add::imap_message_add, imap_messages_window, store::imap_messages_keyword},
+    messages::{imap_messages_window, store::imap_messages_keyword},
     rfc3501::{
-        append::ImapMessageAppendOptions,
+        append::{ImapMessageAppendOptions, imap_message_append},
         copy::{ImapMessageCopyOptions, imap_message_copy},
         create::imap_mailbox_create,
         delete::imap_mailbox_delete,
@@ -186,8 +186,59 @@ impl ImapPimBackend {
         let listed = self.mailbox_list(io, false).await?.mailboxes;
         let listed = listed
             .iter()
-            .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role));
+            .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role.clone()));
         Ok(pim_mailbox_resolve(mailbox, listed)?.unwrap_or_else(|| mailbox.to_string()))
+    }
+
+    /// [`PimMessageAdd`] of the copy of a message just sent, a failed UID
+    /// lookup leaving its id unknown.
+    pub async fn message_file<V: ImapRunIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[PimFlag],
+    ) -> Result<Option<String>> {
+        self.append(io, mailbox, message, flags, false).await
+    }
+
+    /// `APPEND`s the message with `flags` to the mailbox, a role other
+    /// than the inbox read off the listing; its id the UID `APPENDUID`
+    /// names, else the highest a search on its `Message-ID` finds, a
+    /// failed search failing the addition when `strict`. A refused
+    /// `APPEND` reads as a refused `SELECT`.
+    async fn append<V: ImapRunIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[PimFlag],
+        strict: bool,
+    ) -> Result<Option<String>> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let target = parse_mailbox(&mailbox)?;
+        let opts = ImapMessageAppendOptions {
+            flags: flags.iter().map(flag).collect(),
+            ..Default::default()
+        };
+
+        let append = imap_message_append(io, session.handle, target, message, opts);
+        let appenduid = match session.run(append).await {
+            Ok((_, appenduid)) => appenduid,
+            Err(err) => return Err(refused(io, session, &mailbox, err).await),
+        };
+        if let Some((_, uid)) = appenduid {
+            return Ok(Some(uid.to_string()));
+        }
+
+        match appended(io, session, &mailbox, message).await {
+            Err(err) if !strict => {
+                debug!("copy filed, its UID lookup failed: {err}");
+                Ok(None)
+            }
+            found => found,
+        }
     }
 }
 
@@ -201,10 +252,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
         let reference = ImapMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
         let pattern = ListMailbox::try_from("*").map_err(|e| backend(e.to_string()))?;
         let list = imap_mailbox_list(io, session.handle, reference, pattern);
-        let listing = session.run(list).await.map_err(|err| {
-            let code = refusal_code(&err, PimErrorCode::Backend);
-            PimError::new(code, err.to_string())
-        })?;
+        let listing = session.run(list).await.map_err(failed)?;
 
         let undecoded = |_| {
             let text = "Cannot decode a line of the LIST response";
@@ -239,14 +287,16 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
                 let status = imap_mailbox_status(io, session.handle, mailbox, names);
                 match session.run(status).await {
                     Err(err) => {
-                        if err.status().is_none() {
-                            return Err(backend(err.to_string()));
-                        }
-                        let code = match refusal_code(&err, PimErrorCode::MailboxUnreadable) {
-                            PimErrorCode::MailboxNotFound => PimErrorCode::MailboxNotFound,
+                        let Some(status) = err.status() else {
+                            return Err(failed(err));
+                        };
+                        let code = match status.code.as_ref() {
+                            Some(code) if imap_mailboxes_code_missing(code) => {
+                                PimErrorCode::MailboxNotFound
+                            }
                             _ => PimErrorCode::MailboxUnreadable,
                         };
-                        let err = backend(err.to_string()).wrap(code, "Cannot count the messages");
+                        let err = PimError::wrapped(code, "Cannot count the messages", &err);
                         errors.push((Some(id.clone()), err));
                     }
                     Ok(status) if status.data.is_empty() && !status.skipped.is_empty() => {
@@ -349,11 +399,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend 
             return Err(pim_mailbox_duplicate(&path, Some(&err)));
         }
 
-        let code = match refusal_code(&err, PimErrorCode::Backend) {
-            PimErrorCode::MailboxNotFound => PimErrorCode::Backend,
-            code => code,
-        };
-        Err(PimError::caused(code, &err))
+        Err(failed(err))
     }
 }
 
@@ -596,10 +642,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageGet<V> for ImapPimBackend {
 }
 
 impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
-    /// `APPEND`s the message with `flags` to the mailbox, a role other
-    /// than the inbox read off the listing; its id the UID `APPENDUID`
-    /// names, else the one a search on its `Message-ID` finds. A refused
-    /// `APPEND` reads as a refused `SELECT`.
+    /// `APPEND`s the message, a failed UID lookup failing the addition.
     async fn message_add(
         &mut self,
         io: Io<V>,
@@ -607,21 +650,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
         message: &[u8],
         flags: &[PimFlag],
     ) -> Result<Option<String>> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
-        let target = parse_mailbox(&mailbox)?;
-        let ids = MimeCst::parse(message).root.header::<MESSAGE_ID>();
-        let id = ids.and_then(|ids| ids.into_iter().next());
-        let id = id.filter(|id| !id.is_empty());
-        let opts = ImapMessageAppendOptions {
-            flags: flags.iter().map(flag).collect(),
-            ..Default::default()
-        };
-
-        match imap_message_add(io, session, target, message, id.as_deref(), opts).await {
-            Ok(uid) => Ok(uid.map(|uid| uid.to_string())),
-            Err(err) => Err(refused(io, session, &mailbox, err).await),
-        }
+        self.append(io, mailbox, message, flags, true).await
     }
 }
 
@@ -658,8 +687,10 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
             });
             if !kept {
                 let name = match flag.iana {
-                    Some(iana) => format!("`flags.{}` (`{keyword}`)", iana.name()),
-                    None => format!("`{keyword}`"),
+                    Some(iana @ (PimFlagIana::Junk | PimFlagIana::Important)) => {
+                        format!("`flags.{}` (`{keyword}`)", iana.name())
+                    }
+                    _ => format!("`{keyword}`"),
                 };
                 let text = format!(
                     "Mailbox `{mailbox}` cannot keep {name}: its PERMANENTFLAGS list neither \
@@ -782,7 +813,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageTrash<V> for ImapPimBackend {
     /// several are.
     async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
         let listed = self.mailbox_list(io, false).await?.mailboxes;
-        let listed = listed.iter().map(|m| (m.id.as_str(), m.role));
+        let listed = listed.iter().map(|m| (m.id.as_str(), m.role.clone()));
         pim_mailbox_role(PimMailboxRole::Trash, listed)
     }
 
@@ -936,6 +967,45 @@ async fn store<V: ImapRunIo>(
     Ok(uids)
 }
 
+/// The UID of `message`, just appended to `mailbox` without `APPENDUID`:
+/// the highest a `UID SEARCH HEADER Message-ID` of its bracketed id finds
+/// once `mailbox` is selected (a refusal read as in [`refused`]), `None`
+/// without a `Message-ID` or a match.
+async fn appended<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    mailbox: &str,
+    message: &[u8],
+) -> Result<Option<String>> {
+    let ids = MimeCst::parse(message).root.header::<MESSAGE_ID>();
+    let id = ids.and_then(|ids| ids.into_iter().next());
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        debug!("no APPENDUID and no Message-ID to search, appended UID unknown");
+        return Ok(None);
+    };
+
+    select(io, session, mailbox).await?;
+
+    let astring = |text: String| {
+        let invalid = |_| backend(format!("Invalid IMAP search pattern `{text}`"));
+        AString::try_from(text.clone()).map_err(invalid)
+    };
+    let key = SearchKey::Header(astring("Message-ID".into())?, astring(format!("<{id}>"))?);
+    let opts = ImapMessageSearchOptions { uid: true };
+    let search = imap_message_search(io, session.handle, Vec1::from(key), opts);
+    let uids = session
+        .run(search)
+        .await
+        .map_err(failed)?
+        .into_data("SEARCH");
+
+    let uid = uids.into_iter().max().map(|uid| uid.to_string());
+    if uid.is_none() {
+        debug!("no APPENDUID and no match for {id}, appended UID unknown");
+    }
+    Ok(uid)
+}
+
 /// The UIDs of `set` the selected mailbox holds, by a `UID SEARCH UID`.
 async fn present<V: ImapRunIo>(
     io: Io<V>,
@@ -1012,28 +1082,18 @@ async fn delimiter<V: ImapRunIo>(io: Io<V>, session: &mut ImapSession) -> Result
     Ok(delimiter.map(|delimiter| delimiter.inner()))
 }
 
-/// A command that failed, coded as [`refusal_code`] codes it, its causes
-/// kept.
+/// A command that failed, its causes kept: `permission-denied` on
+/// `NOPERM`, `quota-exceeded` on `OVERQUOTA` (RFC 5530 section 3), else
+/// `backend`.
 fn failed(err: ImapClientError) -> PimError {
-    PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err)
-}
-
-/// The code of a command the server refused, by the response code it
-/// gave, `otherwise` without one: `mailbox-not-found` on `TRYCREATE` or
-/// `NONEXISTENT`, `permission-denied` on `NOPERM`, `quota-exceeded` on
-/// `OVERQUOTA`, `busy` on `INUSE` (RFC 5530 section 3).
-fn refusal_code(err: &ImapClientError, otherwise: PimErrorCode) -> PimErrorCode {
-    match err.status().and_then(|status| status.code.as_ref()) {
-        Some(code) if imap_mailboxes_code_missing(code) => PimErrorCode::MailboxNotFound,
+    let code = match err.status().and_then(|status| status.code.as_ref()) {
         Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"NOPERM") => {
             PimErrorCode::PermissionDenied
         }
-        Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"INUSE") => {
-            PimErrorCode::Busy
-        }
         Some(Code::OverQuota) => PimErrorCode::QuotaExceeded,
-        _ => otherwise,
-    }
+        _ => PimErrorCode::Backend,
+    };
+    PimError::caused(code, &err)
 }
 
 /// The envelope of one `FETCH` row, its id the UID, else the sequence
