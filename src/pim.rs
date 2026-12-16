@@ -712,12 +712,15 @@ fn failed(err: ImapClientError) -> PimError {
 /// The code of a command the server refused, by the response code it
 /// gave, `otherwise` without one: `mailbox-not-found` on `TRYCREATE` or
 /// `NONEXISTENT`, `permission-denied` on `NOPERM`, `quota-exceeded` on
-/// `OVERQUOTA` (RFC 5530 section 3).
+/// `OVERQUOTA`, `busy` on `INUSE` (RFC 5530 section 3).
 fn refusal_code(err: &ImapClientError, otherwise: PimErrorCode) -> PimErrorCode {
     match err.status().and_then(|status| status.code.as_ref()) {
         Some(code) if imap_mailboxes_code_missing(code) => PimErrorCode::MailboxNotFound,
         Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"NOPERM") => {
             PimErrorCode::PermissionDenied
+        }
+        Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"INUSE") => {
+            PimErrorCode::Busy
         }
         Some(Code::OverQuota) => PimErrorCode::QuotaExceeded,
         _ => otherwise,
