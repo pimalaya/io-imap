@@ -1,7 +1,8 @@
 //! # PIM
 //!
 //! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
-//! mailboxes and the envelopes of an account, reads a message and adds one
+//! mailboxes and the envelopes of an account, searches them, reads a
+//! message and adds one
 //! to a mailbox, copies, moves and deletes messages and writes their
 //! flags, over the session it keeps between calls, its credentials
 //! resolved through io-pim's secret when the session opens.
@@ -9,16 +10,21 @@
 use core::{num::NonZeroU32, str};
 
 use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use imap_codec::imap_types::{
     body::{BodyStructure, SpecificFields},
-    core::{AString, IString, Vec1},
+    core::{AString, Atom, IString, Vec1},
+    datetime::NaiveDate as ImapNaiveDate,
     envelope::Address,
+    extensions::sort::{SortCriterion, SortKey},
     fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
     flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreType},
     mailbox::{ListMailbox, Mailbox as ImapMailbox},
@@ -45,6 +51,10 @@ use io_pim::{
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_messages_found,
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
+        search::{
+            PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
+            pim_search_unsupported,
+        },
     },
     sasl::PimSasl,
 };
@@ -71,6 +81,7 @@ use crate::{
         store::{ImapMessageStoreOptions, imap_message_store},
     },
     rfc4315::expunge_uid::imap_message_expunge_uid,
+    rfc5256::sort::{ImapMessageSortOptions, imap_message_sort},
     rfc6851::r#move::{ImapMessageMoveOptions, imap_message_move},
     rfc7628::auth_oauthbearer::ImapAuthOauthbearerError,
     rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error,
@@ -78,7 +89,7 @@ use crate::{
         auth_login::ImapAuthLoginError, auth_plain::ImapAuthPlainError,
         auth_xoauth2::ImapAuthXoauth2Error,
     },
-    send::ImapCommandFailure,
+    send::{ImapCommandFailure, ImapCommandOutput},
     session::{
         ImapSessionOpenError, ImapSessionOpenOptions, ImapSessionTransport, imap_session_connect,
         imap_session_start,
@@ -95,6 +106,9 @@ pub struct ImapPimConfig {
     pub session: ImapSessionOpenOptions,
     /// How the session authenticates.
     pub sasl: Option<PimSasl>,
+    /// Whether a search sorts client-side (RFC 5256), decided off the
+    /// server's capabilities when unset.
+    pub sort_fallback: Option<bool>,
 }
 
 /// The IMAP backend: its configuration and the session it keeps between
@@ -503,59 +517,103 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
         let more = size.is_some_and(|size| u64::from(page) * u64::from(size) < count);
         let invalid = |_| backend(format!("Invalid IMAP sequence-set window `{window}`"));
         let set = SequenceSet::try_from(window.as_str()).map_err(invalid)?;
-        let mut names = vec![
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::Envelope,
-            MessageDataItemName::Rfc822Size,
-        ];
-        if attachment {
-            names.push(MessageDataItemName::BodyStructure);
-        }
-
-        let names = MacroOrMessageDataItemNames::MessageDataItemNames(names);
+        let names = item_names(attachment);
         let fetch = imap_message_fetch(io, session.handle, set, names, Default::default());
         let output = session.run(fetch).await.map_err(failed)?;
-        let (partial, skipped) = (output.partial.clone(), output.skipped.len());
-        let mut data = output.into_data("FETCH");
-
-        for line in partial {
-            let uid = line.uid.or_else(|| {
-                let items = data.get(&line.seq)?;
-                items.as_ref().iter().find_map(|item| match item {
-                    MessageDataItem::Uid(uid) => Some(*uid),
-                    _ => None,
-                })
-            });
-            if uid.is_none() {
-                data.remove(&line.seq);
-            }
-            let names = Vec::from_iter(line.failed.iter().map(|item| item.name.as_str()));
-            let text = format!("Cannot decode {} of the FETCH response", names.join(", "));
-            let err = PimError::new(PimErrorCode::MessageUnreadable, text);
-            errors.push((uid.map(|uid| uid.to_string()), err));
-        }
-
-        for _ in 0..skipped {
-            let text = "Cannot decode a line of the FETCH response";
-            errors.push((None, PimError::new(PimErrorCode::MessageUnreadable, text)));
-        }
+        let data = fetched(output, &mut errors);
 
         let envelopes = data.into_iter().rev();
         let envelopes = envelopes.map(|(seq, items)| envelope(seq.get(), items.into_inner()));
         let envelopes = Vec::from_iter(envelopes);
-        errors.sort_by_key(|(id, _)| {
-            let id = id.as_deref();
-            let place = envelopes
-                .iter()
-                .position(|envelope| Some(envelope.id.as_str()) == id);
-            place.unwrap_or(usize::MAX)
-        });
+        sort_errors(
+            &mut errors,
+            envelopes.iter().map(|envelope| envelope.id.as_str()),
+        );
 
         Ok(PimEnvelopes {
             envelopes,
             more,
             total,
+            errors,
+        })
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for ImapPimBackend {
+    /// `SELECT`s the mailbox as [`PimEnvelopeList`] does, nothing found
+    /// when empty, then `UID SORT`s it under the search's keys, `REVERSE
+    /// DATE` without an order, sorted client-side (RFC 5256) when the
+    /// configuration says so, else on iCloud or a server without `SORT`.
+    /// An instant on the chain of `and` from the root is searched by its
+    /// band of days, then checked against the fetched dates, a message id
+    /// there against the fetched envelopes. The page is `UID FETCH`ed and
+    /// kept in the sort's order, no total. `NOT` reaches single keys only:
+    /// iCloud reads `NOT OR a b` as all and refuses `NOT (a b)`.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let fallback = self.config.sort_fallback;
+        let session = self.session(io).await?;
+        if select(io, session, &mailbox).await?.exists.unwrap_or(0) == 0 {
+            return Ok(PimEnvelopes::default());
+        }
+
+        let criteria = search_keys(search.filter)?;
+        let order = Vec1::from(sort_criterion(search.sort));
+        let fallback = fallback.unwrap_or_else(|| sort_fallback(&session.capability));
+        let opts = ImapMessageSortOptions {
+            uid: true,
+            fallback,
+        };
+        let sort = imap_message_sort(io, session.handle, order, criteria.clone(), opts);
+        let mut uids = session.run(sort).await.map_err(failed)?.into_data("SORT");
+        let instants = root_instants(search.filter);
+        if !instants.is_empty() {
+            let outside = outside_instants(io, session, &criteria, &instants).await?;
+            uids.retain(|uid| !outside.contains(uid));
+        }
+
+        let (uids, more) = page_uids(uids, page, size);
+        if uids.is_empty() {
+            return Ok(PimEnvelopes::default());
+        }
+
+        let order = Vec::from_iter(uids.iter().map(|uid| uid.to_string()));
+        let opts = ImapMessageFetchOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let names = item_names(attachment);
+        let fetch = imap_message_fetch(io, session.handle, uid_set(uids)?, names, opts);
+        let output = session.run(fetch).await.map_err(failed)?;
+        let mut errors = Vec::new();
+        let data = fetched(output, &mut errors);
+
+        let mut by_uid = BTreeMap::new();
+        for (seq, items) in data {
+            let envelope = envelope(seq.get(), items.into_inner());
+            by_uid.insert(envelope.id.clone(), envelope);
+        }
+        let ids = root_message_ids(search.filter);
+        let envelopes = order.iter().filter_map(|uid| by_uid.remove(uid));
+        let envelopes = envelopes.filter(|envelope| {
+            let id = envelope.message_id.as_deref();
+            ids.iter().all(|wanted| id == Some(*wanted))
+        });
+        let envelopes = Vec::from_iter(envelopes);
+        sort_errors(&mut errors, order.iter().map(String::as_str));
+
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total: None,
             errors,
         })
     }
@@ -1206,4 +1264,388 @@ fn latin(bytes: &[u8]) -> String {
 /// A failure the server gave no reason for, under `backend`.
 fn backend(text: String) -> PimError {
     PimError::new(PimErrorCode::Backend, text)
+}
+
+/// The items an envelope fetches, `BODYSTRUCTURE` only with `attachment`.
+fn item_names(attachment: bool) -> MacroOrMessageDataItemNames<'static> {
+    let mut names = vec![
+        MessageDataItemName::Uid,
+        MessageDataItemName::Flags,
+        MessageDataItemName::Envelope,
+        MessageDataItemName::Rfc822Size,
+    ];
+    if attachment {
+        names.push(MessageDataItemName::BodyStructure);
+    }
+    MacroOrMessageDataItemNames::MessageDataItemNames(names)
+}
+
+/// The messages of a `FETCH` answer, by sequence number.
+type FetchData = BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>;
+
+/// The messages a `FETCH` answered, an item error pushed for each line
+/// that did not decode whole: a line decoded in part keeps its message
+/// unless no UID names it, a line skipped whole names no message.
+fn fetched(
+    output: ImapCommandOutput<FetchData>,
+    errors: &mut Vec<(Option<String>, PimError)>,
+) -> FetchData {
+    let (partial, skipped) = (output.partial.clone(), output.skipped.len());
+    let mut data = output.into_data("FETCH");
+
+    for line in partial {
+        let uid = line.uid.or_else(|| {
+            let items = data.get(&line.seq)?;
+            items.as_ref().iter().find_map(|item| match item {
+                MessageDataItem::Uid(uid) => Some(*uid),
+                _ => None,
+            })
+        });
+        if uid.is_none() {
+            data.remove(&line.seq);
+        }
+        let names = Vec::from_iter(line.failed.iter().map(|item| item.name.as_str()));
+        let text = format!("Cannot decode {} of the FETCH response", names.join(", "));
+        let err = PimError::new(PimErrorCode::MessageUnreadable, text);
+        errors.push((uid.map(|uid| uid.to_string()), err));
+    }
+
+    for _ in 0..skipped {
+        let text = "Cannot decode a line of the FETCH response";
+        errors.push((None, PimError::new(PimErrorCode::MessageUnreadable, text)));
+    }
+
+    data
+}
+
+/// Sorts item errors in the order of `ids`, an error naming none last.
+fn sort_errors<'a>(
+    errors: &mut [(Option<String>, PimError)],
+    ids: impl Iterator<Item = &'a str> + Clone,
+) {
+    errors.sort_by_key(|(id, _)| {
+        let id = id.as_deref();
+        let place = ids.clone().position(|listed| Some(listed) == id);
+        place.unwrap_or(usize::MAX)
+    });
+}
+
+/// Whether to sort client-side when the configuration does not say: the
+/// server lacks `SORT`, or is iCloud, whose `SORT` ignores its keys and
+/// `REVERSE`, told by its `X-APPLE-REMOTE-LINKS` capability.
+fn sort_fallback(capabilities: &[Capability<'_>]) -> bool {
+    let icloud = capabilities.iter().any(|capability| {
+        matches!(capability, Capability::Other(_))
+            && capability
+                .to_string()
+                .eq_ignore_ascii_case("X-APPLE-REMOTE-LINKS")
+    });
+
+    icloud || !crate::has_imap_capability!(capabilities, Sort(_))
+}
+
+/// The `SORT` criterion of an order, `REVERSE DATE` without one.
+fn sort_criterion(sort: Option<&PimSearchSort>) -> SortCriterion {
+    let Some(sort) = sort else {
+        return SortCriterion {
+            reverse: true,
+            key: SortKey::Date,
+        };
+    };
+
+    let key = match sort.key {
+        PimSearchSortKey::Date => SortKey::Date,
+        PimSearchSortKey::From => SortKey::From,
+        PimSearchSortKey::Subject => SortKey::Subject,
+    };
+    SortCriterion {
+        reverse: sort.descending,
+        key,
+    }
+}
+
+/// The `SEARCH` keys of a filter, `ALL` without one, a root `and` sent as
+/// the list of its keys.
+fn search_keys(filter: Option<&PimSearchFilter>) -> Result<Vec1<SearchKey<'static>>> {
+    let Some(filter) = filter else {
+        return Ok(Vec1::from(SearchKey::All));
+    };
+
+    match search_key(filter, false, true)? {
+        SearchKey::And(keys) => Ok(keys),
+        key => Ok(Vec1::from(key)),
+    }
+}
+
+/// The search key of `filter` or of its negation, pushed down to single
+/// keys; an instant is searched by its [`InstantBand`] when `root`, on
+/// the chain of `and` from the root, else refused.
+fn search_key(filter: &PimSearchFilter, negated: bool, root: bool) -> Result<SearchKey<'static>> {
+    use PimSearchFilter as Q;
+
+    let or = |left, right| Ok(SearchKey::Or(Box::new(left), Box::new(right)));
+    let key = match filter {
+        Q::Not(inner) => return search_key(inner, !negated, false),
+        Q::And(left, right) if !negated => {
+            let left = search_key(left, false, root)?;
+            return and_key(left, search_key(right, false, root)?);
+        }
+        Q::And(left, right) => {
+            return or(
+                search_key(left, true, false)?,
+                search_key(right, true, false)?,
+            );
+        }
+        Q::Or(left, right) if !negated => {
+            return or(
+                search_key(left, false, false)?,
+                search_key(right, false, false)?,
+            );
+        }
+        Q::Or(left, right) => {
+            let left = search_key(left, true, false)?;
+            return and_key(left, search_key(right, true, false)?);
+        }
+        Q::AfterInstant(_) | Q::BeforeInstant(_) if !root => {
+            let reason = "IMAP searches days alone, so an instant holds on the chain of `and` from the root alone";
+            return Err(pim_search_unsupported(filter, reason));
+        }
+        Q::AfterInstant(instant) => {
+            SearchKey::SentSince(imap_date(InstantBand::of(instant).first)?)
+        }
+        Q::BeforeInstant(instant) => {
+            SearchKey::SentBefore(imap_date(InstantBand::of(instant).end)?)
+        }
+        Q::Address(pattern) => return address_key(&pattern.text, negated),
+        Q::Date(date) => SearchKey::SentOn(imap_date(*date)?),
+        Q::AfterDate(date) => SearchKey::SentSince(imap_date(date.succ_opt().unwrap_or(*date))?),
+        Q::BeforeDate(date) => SearchKey::SentBefore(imap_date(*date)?),
+        Q::From(pattern) => SearchKey::From(astring(&pattern.text)?),
+        Q::To(pattern) => SearchKey::To(astring(&pattern.text)?),
+        Q::Cc(pattern) => SearchKey::Cc(astring(&pattern.text)?),
+        Q::Bcc(pattern) => SearchKey::Bcc(astring(&pattern.text)?),
+        Q::Subject(pattern) => SearchKey::Subject(astring(&pattern.text)?),
+        Q::Body(pattern) => SearchKey::Body(astring(&pattern.text)?),
+        Q::Text(pattern) => SearchKey::Text(astring(&pattern.text)?),
+        Q::MessageId(id) => SearchKey::Header(astring("Message-ID")?, astring(&format!("<{id}>"))?),
+        Q::Attachment => {
+            let reason = "IMAP SEARCH has no key for attachments";
+            return Err(pim_search_unsupported(filter, reason));
+        }
+        Q::Flag(flag) => flag_key(flag)?,
+    };
+
+    match negated {
+        true => Ok(SearchKey::Not(Box::new(key))),
+        false => Ok(key),
+    }
+}
+
+/// Two keys under `AND`, a side that is an `AND` already giving its keys
+/// rather than a nested list.
+fn and_key(left: SearchKey<'static>, right: SearchKey<'static>) -> Result<SearchKey<'static>> {
+    let mut keys = Vec::new();
+    for key in [left, right] {
+        match key {
+            SearchKey::And(inner) => keys.extend(inner.into_inner()),
+            key => keys.push(key),
+        }
+    }
+    and_keys(keys)
+}
+
+/// Keys under `AND`.
+fn and_keys(keys: Vec<SearchKey<'static>>) -> Result<SearchKey<'static>> {
+    let keys = Vec1::try_from(keys).map_err(|_| backend(String::from("Empty IMAP search")))?;
+    Ok(SearchKey::And(keys))
+}
+
+/// The `address` clause: an `OR` of `FROM`, `TO`, `CC` and `BCC`, or
+/// negated, the four negated keys under `AND`.
+fn address_key(pattern: &str, negated: bool) -> Result<SearchKey<'static>> {
+    let [from, to, cc, bcc] = [
+        SearchKey::From(astring(pattern)?),
+        SearchKey::To(astring(pattern)?),
+        SearchKey::Cc(astring(pattern)?),
+        SearchKey::Bcc(astring(pattern)?),
+    ];
+
+    if negated {
+        let keys = [from, to, cc, bcc].map(|key| SearchKey::Not(Box::new(key)));
+        return and_keys(Vec::from(keys));
+    }
+
+    let cc_or_bcc = SearchKey::Or(Box::new(cc), Box::new(bcc));
+    let to_or_rest = SearchKey::Or(Box::new(to), Box::new(cc_or_bcc));
+    Ok(SearchKey::Or(Box::new(from), Box::new(to_or_rest)))
+}
+
+/// The key of a flag, a keyword of the IANA registry going by its
+/// canonical spelling: `flag junk` searches `$Junk`.
+fn flag_key(flag: &PimFlag) -> Result<SearchKey<'static>> {
+    let raw = match flag.iana {
+        Some(PimFlagIana::Seen) => return Ok(SearchKey::Seen),
+        Some(PimFlagIana::Answered) => return Ok(SearchKey::Answered),
+        Some(PimFlagIana::Flagged) => return Ok(SearchKey::Flagged),
+        Some(PimFlagIana::Draft) => return Ok(SearchKey::Draft),
+        Some(PimFlagIana::Deleted) => return Ok(SearchKey::Deleted),
+        Some(iana) => PimFlag::from_iana(iana).raw,
+        None => flag.raw.clone(),
+    };
+
+    let invalid = |_| backend(format!("Invalid IMAP keyword `{raw}`"));
+    Ok(SearchKey::Keyword(
+        Atom::try_from(raw.clone()).map_err(invalid)?,
+    ))
+}
+
+/// A search pattern as an IMAP astring.
+fn astring(pattern: &str) -> Result<AString<'static>> {
+    let invalid = |_| backend(format!("Invalid IMAP search pattern `{pattern}`"));
+    AString::try_from(String::from(pattern)).map_err(invalid)
+}
+
+/// A date as the IMAP date a search key takes.
+fn imap_date(date: NaiveDate) -> Result<ImapNaiveDate> {
+    let invalid = |_| backend(format!("Invalid IMAP date `{date}`"));
+    ImapNaiveDate::try_from(date).map_err(invalid)
+}
+
+/// The days whose messages may be sent on either side of an instant, a
+/// `Date:` day being in its own offset (UTC-12:00 to UTC+14:00): from the
+/// day before the instant's UTC day to, excluded, the second day after.
+struct InstantBand {
+    /// The first day of the band.
+    first: NaiveDate,
+    /// The day after its last.
+    end: NaiveDate,
+}
+
+impl InstantBand {
+    fn of(instant: &DateTime<FixedOffset>) -> Self {
+        let day = instant.naive_utc().date();
+        Self {
+            first: day.pred_opt().unwrap_or(day),
+            end: day.succ_opt().and_then(|day| day.succ_opt()).unwrap_or(day),
+        }
+    }
+}
+
+/// The instants on the chain of `and` from the root, which a message of
+/// their band is checked against once its date is fetched.
+fn root_instants(filter: Option<&PimSearchFilter>) -> Vec<&PimSearchFilter> {
+    match filter {
+        Some(PimSearchFilter::And(left, right)) => {
+            let mut instants = root_instants(Some(left));
+            instants.extend(root_instants(Some(right)));
+            instants
+        }
+        Some(instant @ (PimSearchFilter::AfterInstant(_) | PimSearchFilter::BeforeInstant(_))) => {
+            vec![instant]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The message ids on the chain of `and` from the root, which a fetched
+/// envelope is checked against.
+fn root_message_ids(filter: Option<&PimSearchFilter>) -> Vec<&str> {
+    match filter {
+        Some(PimSearchFilter::And(left, right)) => {
+            let mut ids = root_message_ids(Some(left));
+            ids.extend(root_message_ids(Some(right)));
+            ids
+        }
+        Some(PimSearchFilter::MessageId(id)) => vec![id.as_str()],
+        _ => Vec::new(),
+    }
+}
+
+/// The UIDs under `criteria` an instant does not hold: those of each
+/// [`InstantBand`], `UID SEARCH`ed then their `ENVELOPE` `UID FETCH`ed 255
+/// at a time, dated on its wrong side, or undated.
+async fn outside_instants<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    criteria: &Vec1<SearchKey<'static>>,
+    instants: &[&PimSearchFilter],
+) -> Result<BTreeSet<NonZeroU32>> {
+    let mut banded = BTreeSet::new();
+
+    for instant in instants {
+        let (PimSearchFilter::AfterInstant(at) | PimSearchFilter::BeforeInstant(at)) = instant
+        else {
+            continue;
+        };
+        let band = InstantBand::of(at);
+        let mut keys = criteria.as_ref().to_vec();
+        keys.push(SearchKey::SentSince(imap_date(band.first)?));
+        keys.push(SearchKey::SentBefore(imap_date(band.end)?));
+        let keys = Vec1::try_from(keys).map_err(|_| backend(String::from("Empty IMAP search")))?;
+        let opts = ImapMessageSearchOptions { uid: true };
+        let found = imap_message_search(io, session.handle, keys, opts);
+        banded.extend(
+            session
+                .run(found)
+                .await
+                .map_err(failed)?
+                .into_data("SEARCH"),
+        );
+    }
+
+    let banded = Vec::from_iter(banded);
+    let mut outside = BTreeSet::new();
+
+    for chunk in banded.chunks(255) {
+        let names = vec![MessageDataItemName::Uid, MessageDataItemName::Envelope];
+        let names = MacroOrMessageDataItemNames::MessageDataItemNames(names);
+        let opts = ImapMessageFetchOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let fetch = imap_message_fetch(io, session.handle, uid_set(chunk.to_vec())?, names, opts);
+        let output = session.run(fetch).await.map_err(failed)?.into_data("FETCH");
+
+        for (seq, items) in output {
+            let envelope = envelope(seq.get(), items.into_inner());
+            let Ok(uid) = envelope.id.parse() else {
+                continue;
+            };
+            let holds = instants
+                .iter()
+                .all(|instant| match (instant, envelope.date) {
+                    (PimSearchFilter::AfterInstant(at), Some(date)) => date > *at,
+                    (PimSearchFilter::BeforeInstant(at), Some(date)) => date < *at,
+                    _ => false,
+                });
+            if !holds {
+                outside.insert(uid);
+            }
+        }
+    }
+
+    Ok(outside)
+}
+
+/// Page `page`, from 1, of `size` of the sorted UIDs in their order, a
+/// UID listed twice kept at its first place (Fastmail can answer a `SORT`
+/// under `OR` and `NOT` with one UID twice); and whether a page follows.
+fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZeroU32>, bool) {
+    let mut seen = BTreeSet::new();
+    let uids = Vec::from_iter(uids.into_iter().filter(|uid| seen.insert(*uid)));
+    let total = uids.len();
+    let more = size
+        .filter(|size| *size > 0)
+        .is_some_and(|size| u64::from(page.max(1)) * u64::from(size) < total as u64);
+    let start = (page.max(1) as usize - 1).saturating_mul(size.unwrap_or(0) as usize);
+
+    if start >= total {
+        return (Vec::new(), more);
+    }
+
+    let end = match size {
+        Some(size) => start.saturating_add(size as usize).min(total),
+        None => total,
+    };
+    (uids[start..end].to_vec(), more)
 }
