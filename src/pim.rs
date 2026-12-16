@@ -112,7 +112,7 @@ pub struct ImapPimConfig {
 }
 
 /// The IMAP backend: its configuration and the session it keeps between
-/// calls.
+/// calls, on which a caller may also run any IMAP command.
 pub struct ImapPimBackend {
     /// The account.
     pub config: ImapPimConfig,
@@ -567,7 +567,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for ImapPimBackend
 
         let criteria = search_keys(search.filter)?;
         let order = Vec1::from(sort_criterion(search.sort));
-        let fallback = fallback.unwrap_or_else(|| sort_fallback(&session.capability));
+        let fallback = imap_pim_sort_fallback(fallback, &session.capability);
         let opts = ImapMessageSortOptions {
             uid: true,
             fallback,
@@ -1330,10 +1330,14 @@ fn sort_errors<'a>(
     });
 }
 
-/// Whether to sort client-side when the configuration does not say: the
-/// server lacks `SORT`, or is iCloud, whose `SORT` ignores its keys and
+/// Whether to sort client-side (RFC 5256): as `configured`, else when the
+/// server lacks `SORT` or is iCloud, whose `SORT` ignores its keys and
 /// `REVERSE`, told by its `X-APPLE-REMOTE-LINKS` capability.
-fn sort_fallback(capabilities: &[Capability<'_>]) -> bool {
+pub fn imap_pim_sort_fallback(configured: Option<bool>, capabilities: &[Capability<'_>]) -> bool {
+    if let Some(configured) = configured {
+        return configured;
+    }
+
     let icloud = capabilities.iter().any(|capability| {
         matches!(capability, Capability::Other(_))
             && capability
@@ -1964,16 +1968,17 @@ mod tests {
         assert_eq!((uids(&[5, 3, 9, 1]), false), page_uids(sorted, 2, None));
     }
 
-    /// iCloud's `SORT` ignores its keys and `REVERSE`.
+    /// iCloud's `SORT` ignores its keys and `REVERSE`; the configuration
+    /// decides over the capabilities.
     #[test]
     fn a_search_sorts_client_side_without_sort_or_on_icloud() {
         let capabilities = |names: &[&'static str]| backend(names).session.unwrap().capability;
-        assert!(sort_fallback(&capabilities(&["IMAP4REV1"])));
-        assert!(!sort_fallback(&capabilities(&["SORT"])));
-        assert!(sort_fallback(&capabilities(&[
-            "SORT",
-            "X-APPLE-REMOTE-LINKS"
-        ])));
+        let icloud = capabilities(&["SORT", "X-APPLE-REMOTE-LINKS"]);
+        assert!(imap_pim_sort_fallback(None, &capabilities(&["IMAP4REV1"])));
+        assert!(!imap_pim_sort_fallback(None, &capabilities(&["SORT"])));
+        assert!(imap_pim_sort_fallback(None, &icloud));
+        assert!(!imap_pim_sort_fallback(Some(false), &icloud));
+        assert!(imap_pim_sort_fallback(Some(true), &capabilities(&["SORT"])));
     }
 
     /// As v3's refusal code: `NOPERM` and `OVERQUOTA` alone are coded.
