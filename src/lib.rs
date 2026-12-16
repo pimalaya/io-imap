@@ -17,8 +17,9 @@
 //! an application runs on its io-free catalogue ([`client`]); the `server`
 //! feature adds the I/O-free server side: the `server` module holds a
 //! session framing, checking and answering what a client sends, the
-//! mailbox store left to the caller. The types and the codec re-exports
-//! are always compiled.
+//! mailbox store left to the caller; the `pim` feature binds the client
+//! to io-pim's contract ([`pim`]). The types and the codec re-exports are
+//! always compiled.
 //!
 //! ## Layout: one module per RFC
 //!
@@ -176,6 +177,12 @@ pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod coroutine;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod mailboxes;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod messages;
 #[cfg(feature = "pim")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
 pub mod pim;

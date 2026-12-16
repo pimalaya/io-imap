@@ -42,7 +42,7 @@ use imap_codec::{
 use io_free::{buffer::Handle, io::Io};
 use io_net::{NetAsk, NetError};
 use io_random::RandomError;
-use log::{debug, trace};
+use log::{debug, trace, warn};
 
 use crate::coroutine::{ImapIo, imap_tag_next};
 
@@ -271,6 +271,44 @@ pub struct ImapCommandOutput<T> {
     /// The FETCH responses recovered in part, naming the items missing
     /// from the data.
     pub partial: Vec<ImapFetchPartial>,
+}
+
+impl<T> ImapCommandOutput<T> {
+    /// The result of `command`, warning of the server's alerts (their
+    /// control and bidi characters replaced with U+FFFD) and of the lines
+    /// left out of it.
+    pub fn into_data(self, command: &str) -> T {
+        for alert in &self.alerts {
+            let alert: String = alert
+                .chars()
+                .map(|c| {
+                    let bidi = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+
+                    match c.is_control() || bidi {
+                        true => char::REPLACEMENT_CHARACTER,
+                        false => c,
+                    }
+                })
+                .collect();
+            warn!("server sent an alert: {alert}");
+        }
+
+        if !self.skipped.is_empty() {
+            let count = self.skipped.len();
+            warn!(
+                "skipped {count} unreadable line(s) of the {command} response, the result may be incomplete"
+            );
+        }
+
+        if !self.partial.is_empty() {
+            let count = self.partial.len();
+            warn!(
+                "decoded {count} line(s) of the {command} response in part, the result may be incomplete"
+            );
+        }
+
+        self.data
+    }
 }
 
 /// A FETCH response whose items decoded only in part.

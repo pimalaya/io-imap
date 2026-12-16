@@ -1,133 +1,598 @@
-//! # io-pim backend
+//! # PIM
 //!
-//! IMAP as an io-pim backend serving `mail.message.add`. [`ImapPimBackend`]
-//! keeps its session between additions, or adds on one the application
-//! opened and lends it, and resolves its credentials through an io-pim
-//! secret source when it opens one.
-//!
-//! [`sasl`] holds the credentials, [`message_add`] APPENDs, the private
-//! session module opens and closes. The vocabulary carries every request:
-//! the network, the random octets of the tags and of the SCRAM nonce, and
-//! what the secret source asks.
+//! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
+//! mailboxes and the envelopes of an account and adds a message to a
+//! mailbox, over the session it keeps between calls, its credentials
+//! resolved through io-pim's secret when the session opens.
 
-pub mod message_add;
-pub mod sasl;
-mod session;
+use core::{mem, str};
 
-use core::fmt;
-
-use io_free::{
-    buffer::Handle,
-    io::Io,
-    vocab::{Vocab, Yields},
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
 };
-use io_net::NetClose;
-use io_pim::{pim_impl, secret::PimSecret};
-use io_random::RandomIo;
+
+use chrono::{DateTime, FixedOffset};
+use imap_codec::imap_types::{
+    body::{BodyStructure, SpecificFields},
+    core::IString,
+    envelope::Address,
+    fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
+    flag::{Flag, FlagFetch, FlagNameAttribute},
+    mailbox::{ListMailbox, Mailbox as ImapMailbox},
+    response::{Code, StatusKind},
+    sequence::SequenceSet,
+    status::{StatusDataItem, StatusDataItemName},
+};
+use io_free::{io::Io, vocab::Yields};
+use io_net::NetAsk;
+use io_pim::{
+    error::{PimError, PimErrorCode, Result},
+    mail::{
+        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
+        flag::{PimFlag, PimFlagIana, pim_flags},
+        header::{pim_header_decode, pim_message_id},
+        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        message::PimMessageAdd,
+        part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
+    },
+    sasl::PimSasl,
+};
+use io_process::ProcessExec;
+use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
 
 use crate::{
-    coroutine::ImapSessionIo,
-    pim::{
-        message_add::imap_pim_message_add,
-        sasl::ImapPimSasl,
-        session::{ImapPimSession, imap_pim_close},
+    client::{ImapRunIo, ImapSession, error::ImapClientError},
+    mailboxes::{imap_mailboxes_code_missing, imap_mailboxes_names, imap_mailboxes_same},
+    messages::{add::imap_message_add, imap_messages_window, store::imap_messages_keyword},
+    rfc3501::{
+        append::ImapMessageAppendOptions, fetch::imap_message_fetch, list::imap_mailbox_list,
+        login::ImapLoginError, select::imap_mailbox_select, status::imap_mailbox_status,
     },
-    session::{ImapSessionOpenOptions, ImapSessionTransport},
+    rfc7628::auth_oauthbearer::ImapAuthOauthbearerError,
+    rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error,
+    sasl::{
+        auth_login::ImapAuthLoginError, auth_plain::ImapAuthPlainError,
+        auth_xoauth2::ImapAuthXoauth2Error,
+    },
+    send::ImapCommandFailure,
+    session::{
+        ImapSessionOpenError, ImapSessionOpenOptions, ImapSessionTransport, imap_session_connect,
+        imap_session_start,
+    },
 };
 
-/// What the backend asks: a session, its close, the bytes of a SCRAM nonce.
-pub trait ImapPimVocab: ImapSessionIo + Yields<NetClose> + RandomIo {}
-
-impl<V: ImapSessionIo + Yields<NetClose> + RandomIo> ImapPimVocab for V {}
-
-/// An IMAP server as an io-pim backend, its secrets resolved through `S`.
-pub struct ImapPimBackend<S, V> {
-    /// How to reach and authenticate to the server.
-    pub config: ImapPimConfig<S>,
-    session: Option<ImapPimSession>,
-    io: Io<V>,
-}
-
-impl<S, V: Vocab> ImapPimBackend<S, V> {
-    /// A backend opening its session when it first adds a message.
-    pub fn new(config: ImapPimConfig<S>) -> Self {
-        Self {
-            config,
-            session: None,
-            io: Io::new(),
-        }
-    }
-
-    /// A backend adding on `handle`, an authenticated session the
-    /// application opened on the same host, so a send and its copy need no
-    /// second login.
-    ///
-    /// The application keeps the session alive and ends it: the backend
-    /// checks it with no `NOOP` and its [`close`](io_pim::pim::Pim::close)
-    /// leaves it open. A lent session failing other than by a refusal is
-    /// dropped, not closed, and the next addition opens a session of the
-    /// backend's own from `config`.
-    pub fn with_session(config: ImapPimConfig<S>, handle: Handle) -> Self {
-        Self {
-            config,
-            session: Some(ImapPimSession { handle, lent: true }),
-            io: Io::new(),
-        }
-    }
-}
-
-impl<S, V> fmt::Debug for ImapPimBackend<S, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ImapPimBackend")
-            .field("transport", &self.config.transport)
-            .field("session", &self.session)
-            .finish_non_exhaustive()
-    }
-}
-
-pim_impl! {
-    impl[S, V] for ImapPimBackend<S, V> where [S: PimSecret<V>, V: ImapPimVocab] {
-        mail_message_add => imap_pim_message_add,
-    }
-    close => imap_pim_close
-}
-
-/// How to reach and authenticate to an IMAP server.
-#[derive(Clone, Debug)]
-pub struct ImapPimConfig<S> {
-    /// Where the server listens.
+/// The IMAP account: where to connect, the session options (STARTTLS,
+/// SASL-IR, ALPN, the ID sent once signed in) and the SASL mechanism,
+/// skipped over a local socket.
+pub struct ImapPimConfig {
+    /// Where to connect.
     pub transport: ImapSessionTransport,
-    /// The STARTTLS, SASL-IR, ID and ALPN options of the session.
+    /// How the session opens.
     pub session: ImapSessionOpenOptions,
-    /// How to authenticate, if at all: `None`, a local socket (a proxy
-    /// such as sirup) or a server greeting with PREAUTH skips it.
-    pub sasl: Option<ImapPimSasl<S>>,
+    /// How the session authenticates.
+    pub sasl: Option<PimSasl>,
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::string::String;
+/// The IMAP backend: its configuration and the session it keeps between
+/// calls.
+pub struct ImapPimBackend {
+    /// The account.
+    pub config: ImapPimConfig,
+    /// The session kept between calls.
+    pub session: Option<ImapSession>,
+}
 
-    use io_pim::{capability::MAIL_MESSAGE_ADD, pim::Pim, secret::raw::PimSecretRaw};
+impl ImapPimBackend {
+    /// The kept session unless a failure lost it, else a new one, the lost
+    /// one closed. A start failing closes its stream, and forgets the
+    /// secret the server refused.
+    pub async fn session<V: ImapRunIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+    ) -> Result<&mut ImapSession> {
+        match self.session.take() {
+            Some(kept) if !kept.is_lost() => return Ok(self.session.insert(kept)),
+            Some(lost) => {
+                let _ = io.close(lost.handle).await;
+            }
+            None => {}
+        }
 
-    use crate::{
-        coroutine::Imap,
-        pim::{ImapPimBackend, ImapPimConfig},
-        session::ImapSessionTransport,
+        let (transport, opts) = (&self.config.transport, &self.config.session);
+        let sasl = match (transport, &self.config.sasl) {
+            (ImapSessionTransport::Unix(_), _) | (_, None) => None,
+            (
+                ImapSessionTransport::Tcp { host, port } | ImapSessionTransport::Tls { host, port },
+                Some(sasl),
+            ) => Some(sasl.creds(io, host, *port).await?),
+        };
+
+        let session = |err: ImapSessionOpenError| PimError::caused(PimErrorCode::Session, &err);
+        let handle = imap_session_connect(io, transport, opts)
+            .await
+            .map_err(session)?;
+
+        if let Err(err) = imap_session_start(io, handle, transport, sasl, opts.clone()).await {
+            let _ = io.close(handle).await;
+
+            let refused = match &err {
+                ImapSessionOpenError::Login(ImapLoginError::Command(err))
+                | ImapSessionOpenError::AuthLogin(ImapAuthLoginError::Command(err))
+                | ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(err))
+                | ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::Command(err))
+                | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::Command(err))
+                | ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::Command(err)) => {
+                    matches!(err.failure, ImapCommandFailure::No(_))
+                }
+                ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::NoWithError {
+                    ..
+                })
+                | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::NoWithError { .. }) => {
+                    true
+                }
+                _ => false,
+            };
+
+            if refused && let Some(user) = self.config.sasl.as_ref().and_then(PimSasl::user) {
+                user.secret.forget();
+            }
+
+            return Err(session(err));
+        }
+
+        Ok(self.session.insert(ImapSession::new(handle)))
+    }
+
+    /// The mailbox a name stands for: a role other than the inbox read
+    /// off the listing (the mailbox of that id, else the one carrying the
+    /// role, else the name as is), any other name as is.
+    async fn resolve<V: ImapRunIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+    ) -> Result<String> {
+        let role = match PimMailboxRole::known(mailbox) {
+            Some(role) if role != PimMailboxRole::Inbox => role,
+            _ => return Ok(mailbox.to_string()),
+        };
+
+        let listed = self.mailbox_list(io, false).await?.mailboxes;
+        if listed.iter().any(|listed| listed.id == mailbox) {
+            return Ok(mailbox.to_string());
+        }
+
+        let ids = listed
+            .into_iter()
+            .filter(|listed| listed.role == Some(role));
+        match Vec::from_iter(ids.map(|listed| listed.id)).as_slice() {
+            [] => Ok(mailbox.to_string()),
+            [id] => Ok(id.clone()),
+            ids => Err(backend(format!(
+                "Several mailboxes carry the `{role}` role ({}): pass the mailbox id, or set \
+                `mailbox.alias.{role}` in your configuration",
+                ids.join(", "),
+                role = role.name(),
+            ))),
+        }
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
+    /// `LIST "" "*"` without the `\Noselect` rows, `INBOX` named `Inbox`,
+    /// the role the first known special-use attribute but `\Subscribed`;
+    /// with `counts`, a `STATUS (MESSAGES UNSEEN)` per mailbox. A line
+    /// that does not decode or a refused `STATUS` is an item error.
+    async fn mailbox_list(&mut self, io: Io<V>, counts: bool) -> Result<PimMailboxes> {
+        let session = self.session(io).await?;
+        let reference = ImapMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
+        let pattern = ListMailbox::try_from("*").map_err(|e| backend(e.to_string()))?;
+        let list = imap_mailbox_list(io, session.handle, reference, pattern);
+        let listing = session.run(list).await.map_err(|err| {
+            let code = refusal_code(&err, PimErrorCode::Backend);
+            PimError::new(code, err.to_string())
+        })?;
+
+        let undecoded = |_| {
+            let text = "Cannot decode a line of the LIST response";
+            (None, PimError::new(PimErrorCode::MailboxUnreadable, text))
+        };
+        let mut errors = Vec::from_iter(listing.skipped.iter().map(undecoded));
+        let mut mailboxes = Vec::new();
+
+        for (mailbox, _, attrs) in listing.data {
+            if attrs.contains(&FlagNameAttribute::Noselect) {
+                continue;
+            }
+
+            let (id, role) = match &mailbox {
+                ImapMailbox::Inbox => (String::from("Inbox"), Some(PimMailboxRole::Inbox)),
+                ImapMailbox::Other(other) => {
+                    let id = String::from_utf8_lossy(other.inner().as_ref()).into();
+                    let role = attrs.iter().find_map(|attr| {
+                        match PimMailboxRole::known(&attr.to_string())? {
+                            PimMailboxRole::Subscribed => None,
+                            role => Some(role),
+                        }
+                    });
+                    (id, role)
+                }
+            };
+
+            let (mut total, mut unread) = (None, None);
+
+            if counts {
+                let names = vec![StatusDataItemName::Messages, StatusDataItemName::Unseen];
+                let status = imap_mailbox_status(io, session.handle, mailbox, names);
+                match session.run(status).await {
+                    Err(err) => {
+                        if err.status().is_none() {
+                            return Err(backend(err.to_string()));
+                        }
+                        let code = match refusal_code(&err, PimErrorCode::MailboxUnreadable) {
+                            PimErrorCode::MailboxNotFound => PimErrorCode::MailboxNotFound,
+                            _ => PimErrorCode::MailboxUnreadable,
+                        };
+                        let text = String::from("Cannot count the messages");
+                        let sources = vec![err.to_string()];
+                        errors.push((
+                            Some(id.clone()),
+                            PimError {
+                                code,
+                                text,
+                                sources,
+                            },
+                        ));
+                    }
+                    Ok(status) if status.data.is_empty() && !status.skipped.is_empty() => {
+                        let text = "Cannot decode the STATUS response";
+                        let err = PimError::new(PimErrorCode::MailboxUnreadable, text);
+                        errors.push((Some(id.clone()), err));
+                    }
+                    Ok(status) => {
+                        for item in status.data {
+                            match item {
+                                StatusDataItem::Messages(n) => total = Some(n.into()),
+                                StatusDataItem::Unseen(n) => unread = Some(n.into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            let name = id.clone();
+            mailboxes.push(PimMailbox {
+                id,
+                name,
+                role,
+                total,
+                unread,
+            });
+        }
+
+        Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
+    /// `SELECT`s the mailbox, a role other than the inbox read off the
+    /// listing, then `FETCH`es the page counted back from its `EXISTS`,
+    /// the most recent first, `BODYSTRUCTURE` only with `attachment`. A
+    /// `FETCH` line that does not decode, whole or in part, is an item
+    /// error, in the order of the envelopes.
+    async fn envelope_list(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        page: u32,
+        size: Option<u32>,
+        attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
+        let selected = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
+        let select = imap_mailbox_select(io, session.handle, selected, Default::default());
+        let exists = match session.run(select).await {
+            Ok(selected) => selected.into_data("SELECT").exists,
+            Err(err) => return Err(refused(io, session, &mailbox, err).await),
+        };
+
+        let total = exists.map(u64::from);
+        let (envelopes, mut errors) = (Vec::new(), Vec::new());
+        let Some(window) = imap_messages_window(exists.unwrap_or(0), Some(page), size) else {
+            let more = false;
+            return Ok(PimEnvelopes {
+                envelopes,
+                more,
+                total,
+                errors,
+            });
+        };
+
+        let count = total.unwrap_or(0);
+        let more = size.is_some_and(|size| u64::from(page) * u64::from(size) < count);
+        let invalid = |_| backend(format!("Invalid IMAP sequence-set window `{window}`"));
+        let set = SequenceSet::try_from(window.as_str()).map_err(invalid)?;
+        let mut names = vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Flags,
+            MessageDataItemName::Envelope,
+            MessageDataItemName::Rfc822Size,
+        ];
+        if attachment {
+            names.push(MessageDataItemName::BodyStructure);
+        }
+
+        let names = MacroOrMessageDataItemNames::MessageDataItemNames(names);
+        let fetch = imap_message_fetch(io, session.handle, set, names, Default::default());
+        let output = session.run(fetch).await;
+        let output = output
+            .map_err(|err| PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err))?;
+        let (partial, skipped) = (output.partial.clone(), output.skipped.len());
+        let mut data = output.into_data("FETCH");
+
+        for line in partial {
+            let uid = line.uid.or_else(|| {
+                let items = data.get(&line.seq)?;
+                items.as_ref().iter().find_map(|item| match item {
+                    MessageDataItem::Uid(uid) => Some(*uid),
+                    _ => None,
+                })
+            });
+            if uid.is_none() {
+                data.remove(&line.seq);
+            }
+            let names = Vec::from_iter(line.failed.iter().map(|item| item.name.as_str()));
+            let text = format!("Cannot decode {} of the FETCH response", names.join(", "));
+            let err = PimError::new(PimErrorCode::MessageUnreadable, text);
+            errors.push((uid.map(|uid| uid.to_string()), err));
+        }
+
+        for _ in 0..skipped {
+            let text = "Cannot decode a line of the FETCH response";
+            errors.push((None, PimError::new(PimErrorCode::MessageUnreadable, text)));
+        }
+
+        let envelopes = data.into_iter().rev();
+        let envelopes = envelopes.map(|(seq, items)| envelope(seq.get(), items.into_inner()));
+        let envelopes = Vec::from_iter(envelopes);
+        errors.sort_by_key(|(id, _)| {
+            let id = id.as_deref();
+            let place = envelopes
+                .iter()
+                .position(|envelope| Some(envelope.id.as_str()) == id);
+            place.unwrap_or(usize::MAX)
+        });
+
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total,
+            errors,
+        })
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
+    /// `APPEND`s the message with `flags` to the mailbox, a role other
+    /// than the inbox read off the listing; its id the UID `APPENDUID`
+    /// names, else the one a search on its `Message-ID` finds. A refused
+    /// `APPEND` reads as a refused `SELECT`.
+    async fn message_add(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[PimFlag],
+    ) -> Result<Option<String>> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
+        let target = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
+        let ids = MimeCst::parse(message).root.header::<MESSAGE_ID>();
+        let id = ids.and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
+        let flags = flags.iter().map(|flag| match flag.iana {
+            Some(PimFlagIana::Seen) => Flag::Seen,
+            Some(PimFlagIana::Answered) => Flag::Answered,
+            Some(PimFlagIana::Flagged) => Flag::Flagged,
+            Some(PimFlagIana::Draft) => Flag::Draft,
+            Some(PimFlagIana::Deleted) => Flag::Deleted,
+            _ => imap_messages_keyword(&flag.raw),
+        });
+        let opts = ImapMessageAppendOptions {
+            flags: flags.collect(),
+            ..Default::default()
+        };
+
+        match imap_message_add(io, session, target, message, id.as_deref(), opts).await {
+            Ok(uid) => Ok(uid.map(|uid| uid.to_string())),
+            Err(err) => Err(refused(io, session, &mailbox, err).await),
+        }
+    }
+}
+
+/// A refused `SELECT` or `APPEND`: `mailbox-not-found` on `NONEXISTENT` or
+/// `TRYCREATE`, or on a plain `NO` for a mailbox the server does not
+/// list, the refusal kept as the first cause.
+async fn refused<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    mailbox: &str,
+    err: ImapClientError,
+) -> PimError {
+    let missing = match err.status() {
+        Some(status) if status.kind == StatusKind::No => match &status.code {
+            Some(code) => imap_mailboxes_code_missing(code),
+            None => imap_mailboxes_names(io, session).await.is_ok_and(|rows| {
+                !rows
+                    .iter()
+                    .any(|(listed, _)| imap_mailboxes_same(listed, mailbox))
+            }),
+        },
+        _ => false,
     };
 
-    #[test]
-    fn the_backend_states_message_add_only() {
-        let config = ImapPimConfig::<PimSecretRaw> {
-            transport: ImapSessionTransport::Tcp {
-                host: String::from("imap.example.org"),
-                port: 143,
-            },
-            session: Default::default(),
-            sasl: None,
-        };
-        let backend = ImapPimBackend::<_, Imap>::new(config);
-
-        assert_eq!(backend.capabilities(), [MAIL_MESSAGE_ADD]);
+    if !missing {
+        return PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err);
     }
+
+    let mut err = PimError::caused(PimErrorCode::MailboxNotFound, &err);
+    let text = mem::replace(&mut err.text, format!("IMAP mailbox `{mailbox}` not found"));
+    err.sources.insert(0, text);
+    err
+}
+
+/// The code of a command the server refused, by the response code it
+/// gave, `otherwise` without one: `mailbox-not-found` on `TRYCREATE` or
+/// `NONEXISTENT`, `permission-denied` on `NOPERM`, `quota-exceeded` on
+/// `OVERQUOTA` (RFC 5530 section 3).
+fn refusal_code(err: &ImapClientError, otherwise: PimErrorCode) -> PimErrorCode {
+    match err.status().and_then(|status| status.code.as_ref()) {
+        Some(code) if imap_mailboxes_code_missing(code) => PimErrorCode::MailboxNotFound,
+        Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"NOPERM") => {
+            PimErrorCode::PermissionDenied
+        }
+        Some(Code::OverQuota) => PimErrorCode::QuotaExceeded,
+        _ => otherwise,
+    }
+}
+
+/// The envelope of one `FETCH` row, its id the UID, else the sequence
+/// number `seq`; its header strings decoded as a message's are.
+fn envelope(seq: u32, items: Vec<MessageDataItem<'static>>) -> PimEnvelope {
+    let mut envelope = PimEnvelope {
+        id: seq.to_string(),
+        ..Default::default()
+    };
+
+    for item in items {
+        match item {
+            MessageDataItem::Uid(uid) => envelope.id = uid.to_string(),
+            MessageDataItem::Flags(flags) => {
+                let flags = flags.into_iter().filter_map(|flag| match flag {
+                    FlagFetch::Flag(flag) => Some(PimFlag::from_raw(flag.to_string())),
+                    FlagFetch::Recent => None,
+                });
+                envelope.flags = pim_flags(flags);
+            }
+            MessageDataItem::Envelope(env) => {
+                let subject = env.subject.into_option();
+                envelope.subject = subject.map(|subject| pim_header_decode(subject.as_ref()));
+                let date = env.date.into_option();
+                envelope.date = date.and_then(|date| rfc2822(&latin(date.as_ref())));
+                let id = env.message_id.into_option();
+                envelope.message_id = id.and_then(|id| pim_message_id(&latin(id.as_ref())));
+                let ids = env.in_reply_to.into_option();
+                envelope.in_reply_to =
+                    ids.map_or_else(Vec::new, |ids| message_ids(&latin(ids.as_ref())));
+                envelope.from = addresses(&env.from);
+                envelope.to = addresses(&env.to);
+            }
+            MessageDataItem::Rfc822Size(size) => envelope.size = Some(size.into()),
+            MessageDataItem::BodyStructure(body) => {
+                envelope.has_attachment = Some(has_attachment(&body, false));
+            }
+            _ => {}
+        }
+    }
+
+    envelope
+}
+
+/// The addresses of an `ENVELOPE` list, the markers of a group (a `NIL`
+/// host, RFC 3501 section 7.4.2) left out; a name decoded as a header is.
+fn addresses(list: &[Address<'_>]) -> Vec<PimAddress> {
+    let part = |part: &Option<IString>| {
+        let part = part
+            .as_ref()
+            .map(|part| String::from_utf8_lossy(part.as_ref()));
+        part.unwrap_or_default().into_owned()
+    };
+    let addresses = list.iter().filter(|address| address.host.0.is_some());
+    let addresses = addresses.map(|address| {
+        let name = address.name.0.as_ref();
+        let name = name.map(|name| pim_header_decode(name.as_ref()));
+        let (mailbox, host) = (part(&address.mailbox.0), part(&address.host.0));
+        let email = match !mailbox.is_empty() && !host.is_empty() {
+            true => format!("{mailbox}@{host}"),
+            false => mailbox,
+        };
+        let name = name.filter(|name| !name.is_empty());
+        PimAddress { name, email }
+    });
+    addresses.collect()
+}
+
+/// Whether a part of a body structure, or one under it, marks the message
+/// as holding an attachment.
+fn has_attachment(body: &BodyStructure<'_>, protocol: bool) -> bool {
+    let (body, extension) = match body {
+        BodyStructure::Single {
+            body,
+            extension_data,
+        } => (body, extension_data),
+        BodyStructure::Multi {
+            bodies, subtype, ..
+        } => {
+            let mut parts = bodies.as_ref().iter().enumerate();
+            return parts.any(|(index, body)| {
+                let protocol = pim_part_is_protocol(subtype.as_ref(), index + 1);
+                has_attachment(body, protocol)
+            });
+        }
+    };
+
+    let mime = match &body.specific {
+        SpecificFields::Basic { r#type, subtype } => {
+            pim_media_type(r#type.as_ref(), subtype.as_ref())
+        }
+        SpecificFields::Message { .. } => String::from("message/rfc822"),
+        SpecificFields::Text { .. } => String::from("text/plain"),
+    };
+    let extension = extension.as_ref().and_then(|ext| ext.tail.as_ref());
+    let disposition = extension.and_then(|tail| tail.disposition.as_ref());
+    let disposition = disposition.map(|(kind, _)| kind.as_ref());
+    let content_id = body.basic.id.0.is_some();
+    pim_part_marks_attachment(&mime, disposition, content_id, protocol)
+}
+
+/// An RFC 2822 date, read again without its day of week when chrono
+/// refuses it, as many senders get it wrong.
+fn rfc2822(raw: &str) -> Option<DateTime<FixedOffset>> {
+    let raw = raw.trim();
+    let bare = match raw.split_once(", ") {
+        Some((day, rest)) if day.len() == 3 && day.bytes().all(|b| b.is_ascii_alphabetic()) => rest,
+        _ => raw,
+    };
+    let date = DateTime::parse_from_rfc2822(raw);
+    date.or_else(|_| DateTime::parse_from_rfc2822(bare)).ok()
+}
+
+/// The bare ids of an `In-Reply-To:` value, read off the angle brackets,
+/// else split on blanks.
+fn message_ids(raw: &str) -> Vec<String> {
+    match raw.contains('<') {
+        true => {
+            let ids = raw.split('<').filter_map(|rest| rest.split_once('>'));
+            ids.filter_map(|(id, _)| pim_message_id(id)).collect()
+        }
+        false => raw.split_whitespace().filter_map(pim_message_id).collect(),
+    }
+}
+
+/// Bytes as UTF-8, else as Latin-1.
+fn latin(bytes: &[u8]) -> String {
+    match str::from_utf8(bytes) {
+        Ok(text) => String::from(text),
+        Err(_) => bytes.iter().map(|byte| char::from(*byte)).collect(),
+    }
+}
+
+/// A failure the server gave no reason for, under `backend`.
+fn backend(text: String) -> PimError {
+    PimError::new(PimErrorCode::Backend, text)
 }
