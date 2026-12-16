@@ -1649,3 +1649,581 @@ fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZer
     };
     (uids[start..end].to_vec(), more)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, pin::pin};
+
+    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+
+    use chrono::{DateTime, NaiveDate};
+    use imap_codec::imap_types::{core::Atom, response::Capability};
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::{
+        error::{PimError, Result},
+        mail::{
+            flag::{PimFlag, PimFlagAdd},
+            mailbox::{PimMailboxCreate, PimMailboxDelete, PimMailboxList},
+            message::{
+                PimDeletion, PimMessageAdd, PimMessageDelete, PimMessageGet, PimMessageMove,
+            },
+            search::{
+                PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
+                PimSearchText,
+            },
+        },
+    };
+    use io_process::ProcessExec;
+    use io_random::RandomBytes;
+
+    use crate::{
+        client::ImapSession,
+        coroutine::IMAP_TAG_LEN,
+        pim::*,
+        session::{ImapSessionOpenOptions, ImapSessionTransport},
+    };
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group io_net::net_group),
+            Random(RandomBytes),
+            Process(ProcessExec),
+        }
+    }
+
+    const IO: Io<Hand> = Io::new();
+
+    /// Runs `coroutine` over [`Hand`], each read answered with the next of
+    /// `reads`, the tags drawn `A1`, `A2` and so on: its output and the
+    /// lines it wrote.
+    fn hand<F: Future>(reads: &[&str], coroutine: F) -> (F::Output, Vec<String>) {
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter().map(|read| read.as_bytes()));
+        let (mut written, mut tags) = (Vec::new(), 0u64);
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                HandYield::Random(len) => {
+                    assert_eq!(IMAP_TAG_LEN, len, "a binding draws tags only");
+                    tags += 1;
+                    answer.reply(HandOutput::Random(Ok(tags.to_be_bytes().to_vec())));
+                }
+                HandYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                HandYield::Net(NetYield::Read(params)) => {
+                    let chunk = reads.pop_front().unwrap_or_default();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(params.handle, chunk.len());
+                }
+                _ => panic!("a kept session asks no other request"),
+            }
+        };
+
+        assert!(reads.is_empty(), "{} reads never asked", reads.len());
+        let written = String::from_utf8(written).unwrap();
+        let lines = written.split_terminator("\r\n").map(String::from);
+        (output, lines.collect())
+    }
+
+    /// A backend over a kept session advertising `capabilities`, sorting
+    /// on the server.
+    fn backend(capabilities: &[&'static str]) -> ImapPimBackend {
+        let mut session = ImapSession::new(Handle(0));
+        session.capability = Vec::from_iter(capabilities.iter().map(|name| match *name {
+            "MOVE" => Capability::Move,
+            "UIDPLUS" => Capability::UidPlus,
+            "SORT" => Capability::Sort(None),
+            name => Capability::from(Atom::try_from(name).unwrap()),
+        }));
+        let transport = ImapSessionTransport::Tcp {
+            host: String::from("localhost"),
+            port: 143,
+        };
+        let config = ImapPimConfig {
+            transport,
+            session: ImapSessionOpenOptions::default(),
+            sasl: None,
+            sort_fallback: Some(false),
+        };
+        ImapPimBackend {
+            config,
+            session: Some(session),
+        }
+    }
+
+    const SELECTED: &str = "* 3 EXISTS\r\nA1 OK [READ-WRITE] SELECT completed\r\n";
+
+    fn word(text: &str) -> PimSearchText {
+        let text = String::from(text);
+        PimSearchText {
+            text,
+            phrase: false,
+            prefix: false,
+        }
+    }
+
+    fn day(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+    }
+
+    fn and(left: PimSearchFilter, right: PimSearchFilter) -> PimSearchFilter {
+        PimSearchFilter::And(Box::new(left), Box::new(right))
+    }
+
+    fn not(inner: PimSearchFilter) -> PimSearchFilter {
+        PimSearchFilter::Not(Box::new(inner))
+    }
+
+    /// The lines a search of INBOX writes, its `SORT` answering nothing,
+    /// `extra` answering what follows.
+    fn search(
+        filter: Option<&PimSearchFilter>,
+        sort: Option<&PimSearchSort>,
+        extra: &[&str],
+    ) -> (Result<PimEnvelopes>, Vec<String>) {
+        let mut backend = backend(&["SORT"]);
+        let search = PimSearch { filter, sort };
+        let mut reads = vec![SELECTED, "* SORT\r\nA2 OK SORT completed\r\n"];
+        reads.extend(extra);
+        hand(
+            &reads,
+            backend.envelope_search(IO, "INBOX", &search, 1, Some(10), false),
+        )
+    }
+
+    fn sort_line(filter: Option<&PimSearchFilter>, sort: Option<&PimSearchSort>) -> String {
+        let (searched, lines) = search(filter, sort, &[]);
+        assert!(searched.unwrap().envelopes.is_empty());
+        assert_eq!(vec!["A1 SELECT INBOX"], lines[..1]);
+        lines[1].clone()
+    }
+
+    #[test]
+    fn a_search_without_filter_nor_order_sorts_all_by_reverse_date() {
+        assert_eq!(
+            "A2 UID SORT (REVERSE DATE) UTF-8 ALL",
+            sort_line(None, None)
+        );
+        let sort = PimSearchSort {
+            key: PimSearchSortKey::Subject,
+            descending: false,
+        };
+        assert_eq!(
+            "A2 UID SORT (SUBJECT) UTF-8 ALL",
+            sort_line(None, Some(&sort))
+        );
+    }
+
+    /// iCloud reads `NOT OR a b` as all and refuses `NOT (a b)`.
+    #[test]
+    fn a_negation_reaches_single_keys_alone() {
+        use PimSearchFilter as Q;
+
+        let both = |left, right| and(Q::From(word(left)), Q::Subject(word(right)));
+        let either = Q::Or(Box::new(Q::From(word("a"))), Box::new(Q::To(word("b"))));
+        let line = sort_line(Some(&not(both("a", "b"))), None);
+        assert_eq!(
+            "A2 UID SORT (REVERSE DATE) UTF-8 OR NOT FROM a NOT SUBJECT b",
+            line
+        );
+        let line = sort_line(Some(&not(either)), None);
+        assert_eq!("A2 UID SORT (REVERSE DATE) UTF-8 NOT FROM a NOT TO b", line);
+    }
+
+    #[test]
+    fn an_address_searches_the_four_address_fields() {
+        let address = PimSearchFilter::Address(word("bob"));
+        let line = sort_line(Some(&address), None);
+        let keys = "OR FROM bob OR TO bob OR CC bob BCC bob";
+        assert_eq!(
+            alloc::format!("A2 UID SORT (REVERSE DATE) UTF-8 {keys}"),
+            line
+        );
+        let line = sort_line(Some(&not(PimSearchFilter::Address(word("bob")))), None);
+        let keys = "NOT FROM bob NOT TO bob NOT CC bob NOT BCC bob";
+        assert_eq!(
+            alloc::format!("A2 UID SORT (REVERSE DATE) UTF-8 {keys}"),
+            line
+        );
+    }
+
+    /// A day after reads from the next one; a registered keyword by its
+    /// canonical spelling; a message id bracketed.
+    #[test]
+    fn dates_flags_and_message_ids_lower_to_their_keys() {
+        use PimSearchFilter as Q;
+
+        let filter = and(
+            and(Q::AfterDate(day(24)), Q::BeforeDate(day(24))),
+            and(
+                and(Q::Date(day(24)), Q::Flag(PimFlag::from_raw("junk"))),
+                and(
+                    Q::Flag(PimFlag::from_raw("\\seen")),
+                    Q::MessageId("a@b".into()),
+                ),
+            ),
+        );
+        let keys = "SENTSINCE \"25-Nov-2026\" SENTBEFORE \"24-Nov-2026\" SENTON \
+            \"24-Nov-2026\" KEYWORD $Junk SEEN HEADER Message-ID <a@b>";
+        let line = sort_line(Some(&filter), None);
+        assert_eq!(
+            alloc::format!("A2 UID SORT (REVERSE DATE) UTF-8 {keys}"),
+            line
+        );
+    }
+
+    /// An instant on the chain of `and` from the root is searched by its
+    /// band of days, then rechecked on the fetched dates.
+    #[test]
+    fn a_root_instant_searches_its_band_of_days() {
+        let at = DateTime::parse_from_rfc3339("2026-11-24T23:30:00-02:00").unwrap();
+        let filter = PimSearchFilter::AfterInstant(at);
+        let band = "* SEARCH\r\nA3 OK SEARCH completed\r\n";
+        let (searched, lines) = search(Some(&filter), None, &[band]);
+        assert!(searched.unwrap().envelopes.is_empty());
+        let sort = "A2 UID SORT (REVERSE DATE) UTF-8 SENTSINCE \"24-Nov-2026\"";
+        let band = "A3 UID SEARCH SENTSINCE \"24-Nov-2026\" SENTSINCE \"24-Nov-2026\" \
+            SENTBEFORE \"27-Nov-2026\"";
+        assert_eq!(vec!["A1 SELECT INBOX", sort, band], lines);
+    }
+
+    #[test]
+    fn an_instant_under_or_and_an_attachment_are_refused() {
+        use PimSearchFilter as Q;
+
+        let at = DateTime::parse_from_rfc3339("2026-11-24T10:00:00Z").unwrap();
+        let either = Q::Or(Box::new(Q::BeforeInstant(at)), Box::new(Q::From(word("a"))));
+        let refused = |filter: &PimSearchFilter| {
+            let mut backend = backend(&["SORT"]);
+            let search = PimSearch {
+                filter: Some(filter),
+                sort: None,
+            };
+            let run = backend.envelope_search(IO, "INBOX", &search, 1, None, false);
+            let (searched, lines) = hand(&[SELECTED], run);
+            assert_eq!(vec!["A1 SELECT INBOX"], lines);
+            let Err(err) = searched else {
+                panic!("searched");
+            };
+            (err.code.name(), err.text)
+        };
+
+        let reason = "IMAP searches days alone, so an instant holds on the chain of `and` \
+            from the root alone";
+        let text = alloc::format!("Cannot search `date:..2026-11-24T10:00:00+00:00`: {reason}");
+        assert_eq!(("search-unsupported", text), refused(&either));
+        let text =
+            String::from("Cannot search `has:attachment`: IMAP SEARCH has no key for attachments");
+        assert_eq!(("search-unsupported", text), refused(&Q::Attachment));
+    }
+
+    #[test]
+    fn an_empty_mailbox_is_not_sorted() {
+        let mut backend = backend(&["SORT"]);
+        let search = PimSearch {
+            filter: None,
+            sort: None,
+        };
+        let selected = "* 0 EXISTS\r\nA1 OK SELECT completed\r\n";
+        let run = backend.envelope_search(IO, "INBOX", &search, 1, None, false);
+        let (searched, lines) = hand(&[selected], run);
+        assert!(searched.unwrap().envelopes.is_empty());
+        assert_eq!(vec!["A1 SELECT INBOX"], lines);
+    }
+
+    /// Fastmail can answer a `SORT` under `OR` and `NOT` with one UID
+    /// twice.
+    #[test]
+    fn a_page_of_uids_keeps_each_once_at_its_first_place() {
+        let uids =
+            |uids: &[u32]| Vec::from_iter(uids.iter().map(|uid| NonZeroU32::new(*uid).unwrap()));
+        let sorted = uids(&[5, 3, 5, 9, 3, 1]);
+        assert_eq!((uids(&[5, 3]), true), page_uids(sorted.clone(), 1, Some(2)));
+        assert_eq!((uids(&[5, 3]), true), page_uids(sorted.clone(), 0, Some(2)));
+        assert_eq!(
+            (uids(&[9, 1]), false),
+            page_uids(sorted.clone(), 2, Some(2))
+        );
+        assert_eq!((uids(&[]), false), page_uids(sorted.clone(), 3, Some(2)));
+        assert_eq!((uids(&[5, 3, 9, 1]), false), page_uids(sorted, 2, None));
+    }
+
+    /// iCloud's `SORT` ignores its keys and `REVERSE`.
+    #[test]
+    fn a_search_sorts_client_side_without_sort_or_on_icloud() {
+        let capabilities = |names: &[&'static str]| backend(names).session.unwrap().capability;
+        assert!(sort_fallback(&capabilities(&["IMAP4REV1"])));
+        assert!(!sort_fallback(&capabilities(&["SORT"])));
+        assert!(sort_fallback(&capabilities(&[
+            "SORT",
+            "X-APPLE-REMOTE-LINKS"
+        ])));
+    }
+
+    /// As v3's refusal code: `NOPERM` and `OVERQUOTA` alone are coded.
+    #[test]
+    fn noperm_and_overquota_are_coded_inuse_is_not() {
+        let list = |refusal: &str| {
+            let mut backend = backend(&[]);
+            let answer = alloc::format!("A1 NO [{refusal}] refused\r\n");
+            let (listed, _) = hand(&[&answer], backend.mailbox_list(IO, false));
+            let Err(err) = listed else {
+                panic!("listed");
+            };
+            err.code.name()
+        };
+        assert_eq!("permission-denied", list("NOPERM"));
+        assert_eq!("quota-exceeded", list("OVERQUOTA"));
+        assert_eq!("backend", list("INUSE"));
+    }
+
+    fn get(reads: &[&str], mailbox: &str) -> (PimError, Vec<String>) {
+        let mut backend = backend(&[]);
+        let (got, lines) = hand(reads, backend.message_get(IO, mailbox, "7", false));
+        let Err(err) = got else {
+            panic!("read");
+        };
+        (err, lines)
+    }
+
+    #[test]
+    fn a_select_refused_on_a_missing_mailbox_is_not_found() {
+        for code in ["NONEXISTENT", "TRYCREATE"] {
+            let answer = alloc::format!("A1 NO [{code}] no such mailbox\r\n");
+            let (err, _) = get(&[&answer], "Nope");
+            assert_eq!("mailbox-not-found", err.code.name());
+            assert_eq!("IMAP mailbox `Nope` not found", err.text);
+            assert_eq!(1, err.sources.len());
+        }
+
+        let listed = "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Work\r\nA2 OK LIST done\r\n";
+        let (err, lines) = get(&["A1 NO refused\r\n", listed], "Nope");
+        assert_eq!("mailbox-not-found", err.code.name());
+        assert_eq!(vec!["A1 SELECT Nope", "A2 LIST \"\" \"*\""], lines);
+        let (err, _) = get(&["A1 NO refused\r\n", listed], "Work");
+        assert_eq!("backend", err.code.name());
+    }
+
+    #[test]
+    fn a_uid_the_mailbox_does_not_hold_is_not_found() {
+        let (err, lines) = get(&[SELECTED, "A2 OK FETCH completed\r\n"], "INBOX");
+        assert_eq!("message-not-found", err.code.name());
+        assert_eq!("Message `7` not found in mailbox `INBOX`", err.text);
+        assert_eq!("A2 UID FETCH 7 (FLAGS BODY.PEEK[])", lines[1]);
+    }
+
+    #[test]
+    fn a_keyword_the_mailbox_cannot_keep_is_refused_before_any_write() {
+        let selected = "* 3 EXISTS\r\n* OK [PERMANENTFLAGS (\\Seen $Junk)] kept\r\n\
+            A1 OK SELECT completed\r\n";
+        let add = |flag: &str| {
+            let mut backend = backend(&[]);
+            let flags = [PimFlag::from_raw(flag)];
+            let run = backend.flag_add(IO, "INBOX", &["1"], &flags);
+            let (added, lines) = hand(&[selected], run);
+            assert_eq!(1, lines.len());
+            let Err(err) = added else {
+                panic!("added");
+            };
+            (err.code.name(), err.text)
+        };
+
+        let text = "Mailbox `INBOX` cannot keep `flags.important` (`$Important`): its \
+            PERMANENTFLAGS list neither it nor `\\*`";
+        assert_eq!(("unsupported", String::from(text)), add("$Important"));
+        let text = "Mailbox `INBOX` cannot keep `Work`: its PERMANENTFLAGS list neither it \
+            nor `\\*`";
+        assert_eq!(("unsupported", String::from(text)), add("Work"));
+    }
+
+    const DELIMITER: &str = "* LIST (\\Noselect) \"/\" \"\"\r\nA1 OK LIST done\r\n";
+
+    #[test]
+    fn a_creation_refused_as_existing_is_a_duplicate() {
+        let mut backend = backend(&[]);
+        let exists = "A2 NO [ALREADYEXISTS] Mailbox exists\r\n";
+        let run = backend.mailbox_create(IO, "Work", None);
+        let (created, lines) = hand(&[DELIMITER, exists], run);
+        assert_eq!(vec!["A1 LIST \"\" \"\"", "A2 CREATE Work"], lines);
+        let err = created.unwrap_err();
+        assert_eq!("mailbox-duplicate", err.code.name());
+        assert_eq!("Cannot create mailbox `Work`: it exists already", err.text);
+
+        let run = backend.mailbox_create(IO, "A/B", None);
+        let (created, lines) = hand(&[DELIMITER], run);
+        assert_eq!(1, lines.len());
+        let text = "Mailbox name `A/B` must not hold `/`, the hierarchy delimiter: it names \
+            one level of the hierarchy";
+        assert_eq!(text, created.unwrap_err().text);
+    }
+
+    #[test]
+    fn a_creation_under_a_missing_parent_is_not_found() {
+        let mut backend = backend(&[]);
+        let names = "* LIST () \"/\" INBOX\r\nA2 OK LIST done\r\n";
+        let run = backend.mailbox_create(IO, "Sub", Some("Nope"));
+        let (created, lines) = hand(&[DELIMITER, names], run);
+        assert_eq!(2, lines.len());
+        let err = created.unwrap_err();
+        assert_eq!("mailbox-not-found", err.code.name());
+        assert_eq!("IMAP mailbox `Nope` not found", err.text);
+    }
+
+    #[test]
+    fn a_deletion_refused_names_the_children() {
+        let mut backend = backend(&[]);
+        let names = "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Work\r\n\
+            * LIST () \"/\" Work/A\r\n";
+        let reads = [
+            "A1 NO Mailbox has children\r\n",
+            "* LIST (\\Noselect) \"/\" \"\"\r\nA2 OK LIST done\r\n",
+            &alloc::format!("{names}A3 OK LIST done\r\n"),
+            &alloc::format!("{names}A4 OK LIST done\r\n"),
+        ];
+        let (deleted, lines) = hand(&reads, backend.mailbox_delete(IO, "Work"));
+        assert_eq!("A1 DELETE Work", lines[0]);
+        let err = deleted.unwrap_err();
+        assert_eq!("backend", err.code.name());
+        let text = "Cannot delete IMAP mailbox `Work`: it holds `Work/A`; delete them first";
+        assert_eq!(text, err.text);
+    }
+
+    const MESSAGE: &[u8] = b"Message-ID: <m@x>\r\nSubject: s\r\n\r\nbody\r\n";
+
+    #[test]
+    fn an_addition_takes_the_appenduid_else_the_highest_uid_found() {
+        let mut backend = backend(&[]);
+        let appended = "+ go\r\nA1 OK [APPENDUID 9 42] APPEND completed\r\n";
+        let (added, lines) = hand(&[appended], backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        assert_eq!(Some(String::from("42")), added.unwrap());
+        assert!(lines[0].starts_with("A1 APPEND INBOX "), "{lines:?}");
+
+        let reads = [
+            "+ go\r\nA1 OK APPEND completed\r\n",
+            "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
+            "* SEARCH 4 12 7\r\nA3 OK SEARCH completed\r\n",
+        ];
+        let (added, lines) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        assert_eq!(Some(String::from("12")), added.unwrap());
+        assert_eq!(
+            "A3 UID SEARCH HEADER Message-ID <m@x>",
+            lines[lines.len() - 1]
+        );
+    }
+
+    /// imap-codec reads no `APPENDUID` naming UID 0, in v3 as here: the
+    /// UID is searched, so v3-bugs.md's "trusts `APPENDUID 0`" does not
+    /// happen on this path.
+    #[test]
+    fn an_appenduid_naming_uid_0_is_not_read_and_the_uid_is_searched() {
+        let mut backend = backend(&[]);
+        let reads = [
+            "+ go\r\nA1 OK [APPENDUID 9 0] APPEND completed\r\n",
+            "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
+            "* SEARCH 5\r\nA3 OK SEARCH completed\r\n",
+        ];
+        let (added, lines) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        assert_eq!("A2 SELECT INBOX", lines[lines.len() - 2]);
+        assert_eq!(Some(String::from("5")), added.unwrap());
+    }
+
+    /// v3 bug kept: the message is stored, yet the addition fails, so a
+    /// retry stores it twice; the copy of a sent message stays lenient.
+    #[test]
+    fn an_addition_whose_uid_lookup_fails_fails_but_a_filed_copy_does_not() {
+        let reads = [
+            "+ go\r\nA1 OK APPEND completed\r\n",
+            "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
+            "A3 NO SEARCH failed\r\n",
+        ];
+        let mut backend = backend(&[]);
+        let (added, _) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        assert_eq!("backend", added.unwrap_err().code.name());
+
+        let mut backend = self::backend(&[]);
+        let (filed, _) = hand(&reads, backend.message_file(IO, "INBOX", MESSAGE, &[]));
+        assert_eq!(None, filed.unwrap());
+    }
+
+    #[test]
+    fn a_move_onto_its_own_mailbox_moves_nothing() {
+        let mut backend = backend(&["MOVE"]);
+        let present = "* SEARCH 1\r\nA2 OK SEARCH completed\r\n";
+        let run = backend.message_move(IO, "INBOX", "INBOX", &["1", "2"]);
+        let (moved, lines) = hand(&[SELECTED, present], run);
+        assert_eq!(vec!["A1 SELECT INBOX", "A2 UID SEARCH UID 1:2"], lines);
+        let moved = moved.unwrap();
+        assert_eq!(1, moved.count);
+        let missing = Vec::from_iter(
+            moved
+                .errors
+                .iter()
+                .map(|(id, e)| (id.clone(), e.code.name())),
+        );
+        assert_eq!(
+            vec![(Some(String::from("2")), "message-not-found")],
+            missing
+        );
+    }
+
+    #[test]
+    fn a_move_without_move_copies_flags_and_expunges_with_uidplus() {
+        let mut backend = backend(&["UIDPLUS"]);
+        let reads = [
+            SELECTED,
+            "A2 OK [COPYUID 9 1:2 10:11] COPY completed\r\n",
+            "* 1 FETCH (UID 1 FLAGS (\\Deleted))\r\n* 2 FETCH (UID 2 FLAGS (\\Deleted))\r\n\
+            A3 OK STORE completed\r\n",
+            "A4 OK EXPUNGE completed\r\n",
+        ];
+        let run = backend.message_move(IO, "INBOX", "Work", &["1", "2"]);
+        let (moved, lines) = hand(&reads, run);
+        let expected = [
+            "A1 SELECT INBOX",
+            "A2 UID COPY 1:2 Work",
+            "A3 UID STORE 1:2 +FLAGS (\\Deleted)",
+            "A4 UID EXPUNGE 1:2",
+        ];
+        assert_eq!(expected.as_slice(), lines);
+        assert_eq!(2, moved.unwrap().count);
+    }
+
+    /// Without UIDPLUS the messages stay flagged, an expunge owing.
+    #[test]
+    fn a_deletion_in_the_trash_removes_with_uidplus_else_flags() {
+        let reads = [
+            SELECTED,
+            "* 1 FETCH (UID 4 FLAGS (\\Deleted))\r\nA2 OK STORE completed\r\n",
+            "A3 OK EXPUNGE completed\r\n",
+        ];
+        let mut backend = backend(&["UIDPLUS"]);
+        let run = backend.message_delete(IO, "Bin", &["4"], Some("Bin"));
+        let (deleted, lines) = hand(&reads, run);
+        assert_eq!("A3 UID EXPUNGE 4", lines[2]);
+        let deleted = deleted.unwrap().unwrap();
+        assert_eq!((PimDeletion::Removed, 1), (deleted.deletion, deleted.count));
+
+        let mut backend = self::backend(&[]);
+        let run = backend.message_delete(IO, "Bin", &["4"], Some("Bin"));
+        let (deleted, lines) = hand(&reads[..2], run);
+        assert_eq!(2, lines.len());
+        let deleted = deleted.unwrap().unwrap();
+        assert_eq!((PimDeletion::Flagged, 1), (deleted.deletion, deleted.count));
+    }
+}
