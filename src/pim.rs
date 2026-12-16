@@ -1,11 +1,12 @@
 //! # PIM
 //!
 //! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
-//! mailboxes and the envelopes of an account and adds a message to a
-//! mailbox, over the session it keeps between calls, its credentials
-//! resolved through io-pim's secret when the session opens.
+//! mailboxes and the envelopes of an account, adds a message to a mailbox
+//! and writes the flags of messages, over the session it keeps between
+//! calls, its credentials resolved through io-pim's secret when the
+//! session opens.
 
-use core::str;
+use core::{num::NonZeroU32, str};
 
 use alloc::{
     format,
@@ -16,12 +17,13 @@ use alloc::{
 
 use imap_codec::imap_types::{
     body::{BodyStructure, SpecificFields},
-    core::IString,
+    core::{IString, Vec1},
     envelope::Address,
     fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
-    flag::{Flag, FlagFetch, FlagNameAttribute},
+    flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreType},
     mailbox::{ListMailbox, Mailbox as ImapMailbox},
     response::{Code, StatusKind},
+    search::SearchKey,
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
@@ -31,14 +33,14 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
-        flag::{PimFlag, PimFlagIana, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_header_decode, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level, pim_mailbox_resolve,
         },
-        message::PimMessageAdd,
+        message::{PimMessageAdd, pim_message_missing},
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
     },
     sasl::PimSasl,
@@ -51,9 +53,17 @@ use crate::{
     mailboxes::{imap_mailboxes_code_missing, imap_mailboxes_names, imap_mailboxes_same},
     messages::{add::imap_message_add, imap_messages_window, store::imap_messages_keyword},
     rfc3501::{
-        append::ImapMessageAppendOptions, create::imap_mailbox_create, delete::imap_mailbox_delete,
-        fetch::imap_message_fetch, list::imap_mailbox_list, login::ImapLoginError,
-        rename::imap_mailbox_rename, select::imap_mailbox_select, status::imap_mailbox_status,
+        append::ImapMessageAppendOptions,
+        create::imap_mailbox_create,
+        delete::imap_mailbox_delete,
+        fetch::imap_message_fetch,
+        list::imap_mailbox_list,
+        login::ImapLoginError,
+        rename::imap_mailbox_rename,
+        search::{ImapMessageSearchOptions, imap_message_search},
+        select::imap_mailbox_select,
+        status::imap_mailbox_status,
+        store::{ImapMessageStoreOptions, imap_message_store},
     },
     rfc7628::auth_oauthbearer::ImapAuthOauthbearerError,
     rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error,
@@ -525,16 +535,8 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
         let target = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
         let ids = MimeCst::parse(message).root.header::<MESSAGE_ID>();
         let id = ids.and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
-        let flags = flags.iter().map(|flag| match flag.iana {
-            Some(PimFlagIana::Seen) => Flag::Seen,
-            Some(PimFlagIana::Answered) => Flag::Answered,
-            Some(PimFlagIana::Flagged) => Flag::Flagged,
-            Some(PimFlagIana::Draft) => Flag::Draft,
-            Some(PimFlagIana::Deleted) => Flag::Deleted,
-            _ => imap_messages_keyword(&flag.raw),
-        });
         let opts = ImapMessageAppendOptions {
-            flags: flags.collect(),
+            flags: flags.iter().map(flag).collect(),
             ..Default::default()
         };
 
@@ -542,6 +544,117 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
             Ok(uid) => Ok(uid.map(|uid| uid.to_string())),
             Err(err) => Err(refused(io, session, &mailbox, err).await),
         }
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
+    /// `UID STORE`s `flags` on the UIDs of the mailbox, a role other than
+    /// the inbox read off the listing, once `SELECT` showed it keeps every
+    /// keyword: listed in `PERMANENTFLAGS` or under `\*` (RFC 3501 section
+    /// 7.1). A UID neither echoed back nor found by a `UID SEARCH` is not
+    /// found. A refused `SELECT` reads as in [`refused`].
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let mut uids = Vec::with_capacity(ids.len());
+        for id in ids {
+            let uid = id.parse::<NonZeroU32>();
+            uids.push(uid.map_err(|_| backend(format!("Invalid message UID `{id}`")))?);
+        }
+        let set = SequenceSet::try_from(uids.clone());
+        let set = set.map_err(|_| backend(String::from("Invalid UID set")))?;
+
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
+        let selected = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
+        let select = imap_mailbox_select(io, session.handle, selected, Default::default());
+        let permanent = match session.run(select).await {
+            Ok(selected) => selected.into_data("SELECT").permanent_flags,
+            Err(err) => return Err(refused(io, session, &mailbox, err).await),
+        };
+
+        let imap_flags = Vec::from_iter(flags.iter().map(flag));
+        let permanent = permanent.filter(|perms| !perms.contains(&FlagPerm::Asterisk));
+        for (flag, imap_flag) in flags.iter().zip(&imap_flags) {
+            let (Some(perms), Flag::Keyword(keyword)) = (&permanent, imap_flag) else {
+                continue;
+            };
+            let kept = perms.iter().any(|perm| match perm {
+                FlagPerm::Flag(Flag::Keyword(other)) => {
+                    other.as_ref().eq_ignore_ascii_case(keyword.as_ref())
+                }
+                _ => false,
+            });
+            if !kept {
+                let name = match flag.iana {
+                    Some(iana) => format!("`flags.{}` (`{keyword}`)", iana.name()),
+                    None => format!("`{keyword}`"),
+                };
+                let text = format!(
+                    "Mailbox `{mailbox}` cannot keep {name}: its PERMANENTFLAGS list neither \
+                    it nor `\\*`"
+                );
+                return Err(PimError::new(PimErrorCode::Unsupported, text));
+            }
+        }
+
+        let kind = match op {
+            PimFlagOp::Add => StoreType::Add,
+            PimFlagOp::Remove => StoreType::Remove,
+            PimFlagOp::Set => StoreType::Replace,
+        };
+        let opts = ImapMessageStoreOptions { uid: true };
+        let store = imap_message_store(io, session.handle, set.clone(), kind, imap_flags, opts);
+        let echoes = session.run(store).await.map_err(failed)?.into_data("STORE");
+        let echoes = echoes.into_values().flat_map(Vec1::into_inner);
+        let mut found = Vec::from_iter(echoes.filter_map(|item| match item {
+            MessageDataItem::Uid(uid) => Some(uid),
+            _ => None,
+        }));
+
+        if found.len() < ids.len() {
+            let criteria = Vec1::from(SearchKey::Uid(set));
+            let opts = ImapMessageSearchOptions { uid: true };
+            let search = imap_message_search(io, session.handle, criteria, opts);
+            found.extend(
+                session
+                    .run(search)
+                    .await
+                    .map_err(failed)?
+                    .into_data("SEARCH"),
+            );
+        }
+
+        let mut flagged = PimFlagged {
+            count: 0,
+            errors: Vec::new(),
+        };
+        for (id, uid) in ids.iter().zip(uids) {
+            match found.contains(&uid) {
+                true => flagged.count += 1,
+                false => flagged.errors.push(pim_message_missing(id)),
+            }
+        }
+        Ok(flagged)
+    }
+}
+
+/// The IMAP flag of a flag: a system flag, else its keyword as
+/// [`imap_messages_keyword`] makes it.
+fn flag(flag: &PimFlag) -> Flag<'static> {
+    match flag.iana {
+        Some(PimFlagIana::Seen) => Flag::Seen,
+        Some(PimFlagIana::Answered) => Flag::Answered,
+        Some(PimFlagIana::Flagged) => Flag::Flagged,
+        Some(PimFlagIana::Draft) => Flag::Draft,
+        Some(PimFlagIana::Deleted) => Flag::Deleted,
+        _ => imap_messages_keyword(&flag.raw),
     }
 }
 
