@@ -34,7 +34,10 @@ use io_pim::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, pim_flags},
         header::{pim_header_decode, pim_message_id},
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+        },
         message::PimMessageAdd,
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
     },
@@ -48,8 +51,9 @@ use crate::{
     mailboxes::{imap_mailboxes_code_missing, imap_mailboxes_names, imap_mailboxes_same},
     messages::{add::imap_message_add, imap_messages_window, store::imap_messages_keyword},
     rfc3501::{
-        append::ImapMessageAppendOptions, fetch::imap_message_fetch, list::imap_mailbox_list,
-        login::ImapLoginError, select::imap_mailbox_select, status::imap_mailbox_status,
+        append::ImapMessageAppendOptions, create::imap_mailbox_create, delete::imap_mailbox_delete,
+        fetch::imap_message_fetch, list::imap_mailbox_list, login::ImapLoginError,
+        rename::imap_mailbox_rename, select::imap_mailbox_select, status::imap_mailbox_status,
     },
     rfc7628::auth_oauthbearer::ImapAuthOauthbearerError,
     rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error,
@@ -277,6 +281,168 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
     }
 }
 
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend {
+    /// `CREATE`s `name` at the top or under `parent`, a role other than the
+    /// inbox read off the listing, joined by the server's delimiter;
+    /// `mailbox-duplicate` on `ALREADYEXISTS` (RFC 5530 section 3) or on an
+    /// uncoded refusal of a mailbox the server lists.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        let parent = match parent {
+            Some(parent) => Some(self.resolve(io, parent).await?),
+            None => None,
+        };
+        let session = self.session(io).await?;
+        let delimiter = delimiter(io, session).await?;
+        if let Some(delimiter) = delimiter {
+            pim_mailbox_level(name, delimiter)?;
+        }
+
+        let path = match (parent, delimiter) {
+            (None, _) => name.to_string(),
+            (Some(parent), None) => {
+                let text = format!(
+                    "IMAP mailbox `{parent}` holds no other: the server keeps no hierarchy"
+                );
+                return Err(backend(text));
+            }
+            (Some(parent), Some(delimiter)) => {
+                let rows = imap_mailboxes_names(io, session).await.map_err(failed)?;
+                let mut rows = rows.into_iter();
+                match rows.find(|(listed, _)| imap_mailboxes_same(listed, &parent)) {
+                    Some((listed, true)) => format!("{listed}{delimiter}{name}"),
+                    Some((listed, false)) => {
+                        let text =
+                            format!("IMAP mailbox `{listed}` can hold no other (\\Noinferiors)");
+                        return Err(backend(text));
+                    }
+                    None => {
+                        let text = format!("IMAP mailbox `{parent}` not found");
+                        return Err(PimError::new(PimErrorCode::MailboxNotFound, text));
+                    }
+                }
+            }
+        };
+
+        let invalid = |_| backend(format!("Invalid IMAP mailbox `{path}`"));
+        let mailbox = ImapMailbox::try_from(path.clone()).map_err(invalid)?;
+        let create = imap_mailbox_create(io, session.handle, mailbox);
+        let Err(err) = session.run(create).await else {
+            return Ok((Some(path.clone()), path));
+        };
+
+        let status = err.status();
+        let exists = matches!(
+            status.and_then(|status| status.code.as_ref()),
+            Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"ALREADYEXISTS")
+        );
+        let plain = status.is_some_and(|s| s.kind == StatusKind::No && s.code.is_none());
+        let listed = !exists
+            && plain
+            && imap_mailboxes_names(io, session).await.is_ok_and(|rows| {
+                rows.iter()
+                    .any(|(listed, _)| imap_mailboxes_same(listed, &path))
+            });
+
+        if exists || listed {
+            let text = format!("Cannot create mailbox `{path}`: it exists already");
+            return Err(PimError::wrapped(
+                PimErrorCode::MailboxDuplicate,
+                text,
+                &err,
+            ));
+        }
+
+        let code = match refusal_code(&err, PimErrorCode::Backend) {
+            PimErrorCode::MailboxNotFound => PimErrorCode::Backend,
+            code => code,
+        };
+        Err(PimError::caused(code, &err))
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxRename<V> for ImapPimBackend {
+    /// `RENAME`s the mailbox, a role other than the inbox read off the
+    /// listing, its last level replaced by `name` along the server's
+    /// delimiter. A refusal reads as a refused `SELECT`.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let path = match delimiter(io, session).await? {
+            Some(delimiter) => {
+                pim_mailbox_level(name, delimiter)?;
+                match mailbox.rsplit_once(delimiter) {
+                    Some((parent, _)) => format!("{parent}{delimiter}{name}"),
+                    None => name.to_string(),
+                }
+            }
+            None => name.to_string(),
+        };
+
+        let invalid = |name: &str| backend(format!("Invalid IMAP mailbox `{name}`"));
+        let from = ImapMailbox::try_from(mailbox.clone()).map_err(|_| invalid(&mailbox))?;
+        let to = ImapMailbox::try_from(path.clone()).map_err(|_| invalid(&path))?;
+        let rename = imap_mailbox_rename(io, session.handle, from, to);
+
+        match session.run(rename).await {
+            Ok(()) => Ok((Some(path.clone()), path)),
+            Err(err) => Err(refused(io, session, &mailbox, err).await),
+        }
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend {
+    /// `DELETE`s the mailbox, a role other than the inbox read off the
+    /// listing. A refusal reads as a refused `SELECT`, else a `NO` on a
+    /// server keeping a hierarchy names the mailboxes it holds.
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
+        let target = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
+        let delete = imap_mailbox_delete(io, session.handle, target);
+        let Err(err) = session.run(delete).await else {
+            return Ok(mailbox);
+        };
+
+        let no = err
+            .status()
+            .is_some_and(|status| status.kind == StatusKind::No);
+        let delimiter = delimiter(io, session).await.ok().flatten();
+        let err = refused(io, session, &mailbox, err).await;
+        let delimiter = match delimiter {
+            Some(delimiter) if no && !matches!(err.code, PimErrorCode::MailboxNotFound) => {
+                delimiter
+            }
+            _ => return Err(err),
+        };
+
+        let Ok(names) = imap_mailboxes_names(io, session).await else {
+            return Err(err);
+        };
+        let prefix = format!("{mailbox}{delimiter}");
+        let children = names.into_iter().map(|(name, _)| name);
+        let children = Vec::from_iter(children.filter(|name| name.starts_with(&prefix)));
+        if children.is_empty() {
+            return Err(err);
+        }
+
+        Err(backend(format!(
+            "Cannot delete IMAP mailbox `{mailbox}`: it holds `{}`; delete them first",
+            children.join("`, `")
+        )))
+    }
+}
+
 impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
     /// `SELECT`s the mailbox, a role other than the inbox read off the
     /// listing, then `FETCH`es the page counted back from its `EXISTS`,
@@ -444,6 +610,27 @@ async fn refused<V: ImapRunIo>(
     let text = mem::replace(&mut err.text, format!("IMAP mailbox `{mailbox}` not found"));
     err.sources.insert(0, text);
     err
+}
+
+/// The server's hierarchy delimiter, `None` for a flat namespace, read off
+/// `LIST "" ""` so no mailbox name goes out as a pattern (RFC 3501 section
+/// 6.3.8).
+async fn delimiter<V: ImapRunIo>(io: Io<V>, session: &mut ImapSession) -> Result<Option<char>> {
+    let reference = ImapMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
+    let pattern = ListMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
+    let list = imap_mailbox_list(io, session.handle, reference, pattern);
+    let rows = session.run(list).await.map_err(failed)?.into_data("LIST");
+    let delimiter = rows
+        .into_iter()
+        .next()
+        .and_then(|(_, delimiter, _)| delimiter);
+    Ok(delimiter.map(|delimiter| delimiter.inner()))
+}
+
+/// A command that failed, coded as [`refusal_code`] codes it, its causes
+/// kept.
+fn failed(err: ImapClientError) -> PimError {
+    PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err)
 }
 
 /// The code of a command the server refused, by the response code it
