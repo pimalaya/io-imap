@@ -5,7 +5,7 @@
 //! mailbox, over the session it keeps between calls, its credentials
 //! resolved through io-pim's secret when the session opens.
 
-use core::{mem, str};
+use core::str;
 
 use alloc::{
     format,
@@ -14,7 +14,6 @@ use alloc::{
     vec::Vec,
 };
 
-use chrono::{DateTime, FixedOffset};
 use imap_codec::imap_types::{
     body::{BodyStructure, SpecificFields},
     core::IString,
@@ -33,10 +32,11 @@ use io_pim::{
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, pim_flags},
-        header::{pim_header_decode, pim_message_id},
+        header::{pim_date, pim_header_decode, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
+            pim_mailbox_level, pim_mailbox_resolve,
         },
         message::PimMessageAdd,
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
@@ -158,29 +158,16 @@ impl ImapPimBackend {
         io: Io<V>,
         mailbox: &str,
     ) -> Result<String> {
-        let role = match PimMailboxRole::known(mailbox) {
-            Some(role) if role != PimMailboxRole::Inbox => role,
-            _ => return Ok(mailbox.to_string()),
-        };
-
-        let listed = self.mailbox_list(io, false).await?.mailboxes;
-        if listed.iter().any(|listed| listed.id == mailbox) {
+        let role = PimMailboxRole::known(mailbox);
+        if role.is_none_or(|role| role == PimMailboxRole::Inbox) {
             return Ok(mailbox.to_string());
         }
 
-        let ids = listed
-            .into_iter()
-            .filter(|listed| listed.role == Some(role));
-        match Vec::from_iter(ids.map(|listed| listed.id)).as_slice() {
-            [] => Ok(mailbox.to_string()),
-            [id] => Ok(id.clone()),
-            ids => Err(backend(format!(
-                "Several mailboxes carry the `{role}` role ({}): pass the mailbox id, or set \
-                `mailbox.alias.{role}` in your configuration",
-                ids.join(", "),
-                role = role.name(),
-            ))),
-        }
+        let listed = self.mailbox_list(io, false).await?.mailboxes;
+        let listed = listed
+            .iter()
+            .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role));
+        Ok(pim_mailbox_resolve(mailbox, listed)?.unwrap_or_else(|| mailbox.to_string()))
     }
 }
 
@@ -239,16 +226,8 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
                             PimErrorCode::MailboxNotFound => PimErrorCode::MailboxNotFound,
                             _ => PimErrorCode::MailboxUnreadable,
                         };
-                        let text = String::from("Cannot count the messages");
-                        let sources = vec![err.to_string()];
-                        errors.push((
-                            Some(id.clone()),
-                            PimError {
-                                code,
-                                text,
-                                sources,
-                            },
-                        ));
+                        let err = backend(err.to_string()).wrap(code, "Cannot count the messages");
+                        errors.push((Some(id.clone()), err));
                     }
                     Ok(status) if status.data.is_empty() && !status.skipped.is_empty() => {
                         let text = "Cannot decode the STATUS response";
@@ -349,12 +328,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend 
             });
 
         if exists || listed {
-            let text = format!("Cannot create mailbox `{path}`: it exists already");
-            return Err(PimError::wrapped(
-                PimErrorCode::MailboxDuplicate,
-                text,
-                &err,
-            ));
+            return Err(pim_mailbox_duplicate(&path, Some(&err)));
         }
 
         let code = match refusal_code(&err, PimErrorCode::Backend) {
@@ -414,16 +388,12 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend 
             return Ok(mailbox);
         };
 
-        let no = err
-            .status()
-            .is_some_and(|status| status.kind == StatusKind::No);
+        let no = err.status().is_some_and(|s| s.kind == StatusKind::No);
         let delimiter = delimiter(io, session).await.ok().flatten();
         let err = refused(io, session, &mailbox, err).await;
-        let delimiter = match delimiter {
-            Some(delimiter) if no && !matches!(err.code, PimErrorCode::MailboxNotFound) => {
-                delimiter
-            }
-            _ => return Err(err),
+        let found = !matches!(err.code, PimErrorCode::MailboxNotFound);
+        let (Some(delimiter), true) = (delimiter, no && found) else {
+            return Err(err);
         };
 
         let Ok(names) = imap_mailboxes_names(io, session).await else {
@@ -432,14 +402,10 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend 
         let prefix = format!("{mailbox}{delimiter}");
         let children = names.into_iter().map(|(name, _)| name);
         let children = Vec::from_iter(children.filter(|name| name.starts_with(&prefix)));
-        if children.is_empty() {
-            return Err(err);
+        match children.is_empty() {
+            true => Err(err),
+            false => Err(pim_mailbox_holds("IMAP mailbox", &mailbox, &children)),
         }
-
-        Err(backend(format!(
-            "Cannot delete IMAP mailbox `{mailbox}`: it holds `{}`; delete them first",
-            children.join("`, `")
-        )))
     }
 }
 
@@ -495,9 +461,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
 
         let names = MacroOrMessageDataItemNames::MessageDataItemNames(names);
         let fetch = imap_message_fetch(io, session.handle, set, names, Default::default());
-        let output = session.run(fetch).await;
-        let output = output
-            .map_err(|err| PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err))?;
+        let output = session.run(fetch).await.map_err(failed)?;
         let (partial, skipped) = (output.partial.clone(), output.skipped.len());
         let mut data = output.into_data("FETCH");
 
@@ -602,14 +566,13 @@ async fn refused<V: ImapRunIo>(
         _ => false,
     };
 
-    if !missing {
-        return PimError::caused(refusal_code(&err, PimErrorCode::Backend), &err);
+    match missing {
+        true => {
+            let text = format!("IMAP mailbox `{mailbox}` not found");
+            PimError::wrapped(PimErrorCode::MailboxNotFound, text, &err)
+        }
+        false => failed(err),
     }
-
-    let mut err = PimError::caused(PimErrorCode::MailboxNotFound, &err);
-    let text = mem::replace(&mut err.text, format!("IMAP mailbox `{mailbox}` not found"));
-    err.sources.insert(0, text);
-    err
 }
 
 /// The server's hierarchy delimiter, `None` for a flat namespace, read off
@@ -670,12 +633,12 @@ fn envelope(seq: u32, items: Vec<MessageDataItem<'static>>) -> PimEnvelope {
                 let subject = env.subject.into_option();
                 envelope.subject = subject.map(|subject| pim_header_decode(subject.as_ref()));
                 let date = env.date.into_option();
-                envelope.date = date.and_then(|date| rfc2822(&latin(date.as_ref())));
+                envelope.date = date.and_then(|date| pim_date(&latin(date.as_ref())));
                 let id = env.message_id.into_option();
                 envelope.message_id = id.and_then(|id| pim_message_id(&latin(id.as_ref())));
                 let ids = env.in_reply_to.into_option();
                 envelope.in_reply_to =
-                    ids.map_or_else(Vec::new, |ids| message_ids(&latin(ids.as_ref())));
+                    ids.map_or_else(Vec::new, |ids| pim_message_ids(&latin(ids.as_ref())));
                 envelope.from = addresses(&env.from);
                 envelope.to = addresses(&env.to);
             }
@@ -745,30 +708,6 @@ fn has_attachment(body: &BodyStructure<'_>, protocol: bool) -> bool {
     let disposition = disposition.map(|(kind, _)| kind.as_ref());
     let content_id = body.basic.id.0.is_some();
     pim_part_marks_attachment(&mime, disposition, content_id, protocol)
-}
-
-/// An RFC 2822 date, read again without its day of week when chrono
-/// refuses it, as many senders get it wrong.
-fn rfc2822(raw: &str) -> Option<DateTime<FixedOffset>> {
-    let raw = raw.trim();
-    let bare = match raw.split_once(", ") {
-        Some((day, rest)) if day.len() == 3 && day.bytes().all(|b| b.is_ascii_alphabetic()) => rest,
-        _ => raw,
-    };
-    let date = DateTime::parse_from_rfc2822(raw);
-    date.or_else(|_| DateTime::parse_from_rfc2822(bare)).ok()
-}
-
-/// The bare ids of an `In-Reply-To:` value, read off the angle brackets,
-/// else split on blanks.
-fn message_ids(raw: &str) -> Vec<String> {
-    match raw.contains('<') {
-        true => {
-            let ids = raw.split('<').filter_map(|rest| rest.split_once('>'));
-            ids.filter_map(|(id, _)| pim_message_id(id)).collect()
-        }
-        false => raw.split_whitespace().filter_map(pim_message_id).collect(),
-    }
 }
 
 /// Bytes as UTF-8, else as Latin-1.
