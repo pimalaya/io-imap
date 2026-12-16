@@ -1,10 +1,10 @@
 //! # PIM
 //!
 //! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
-//! mailboxes and the envelopes of an account, adds a message to a mailbox
-//! and writes the flags of messages, over the session it keeps between
-//! calls, its credentials resolved through io-pim's secret when the
-//! session opens.
+//! mailboxes and the envelopes of an account, adds a message to a mailbox,
+//! copies, moves and deletes messages and writes their flags, over the
+//! session it keeps between calls, its credentials resolved through
+//! io-pim's secret when the session opens.
 
 use core::{num::NonZeroU32, str};
 
@@ -22,7 +22,7 @@ use imap_codec::imap_types::{
     fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
     flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm, StoreType},
     mailbox::{ListMailbox, Mailbox as ImapMailbox},
-    response::{Code, StatusKind},
+    response::{Capability, Code, StatusKind},
     search::SearchKey,
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
@@ -38,14 +38,18 @@ use io_pim::{
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
-            pim_mailbox_level, pim_mailbox_resolve,
+            pim_mailbox_level, pim_mailbox_resolve, pim_mailbox_role,
         },
-        message::{PimMessageAdd, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, pim_messages_found,
+        },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
     },
     sasl::PimSasl,
 };
 use io_process::ProcessExec;
+use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
 
 use crate::{
@@ -54,6 +58,7 @@ use crate::{
     messages::{add::imap_message_add, imap_messages_window, store::imap_messages_keyword},
     rfc3501::{
         append::ImapMessageAppendOptions,
+        copy::{ImapMessageCopyOptions, imap_message_copy},
         create::imap_mailbox_create,
         delete::imap_mailbox_delete,
         fetch::imap_message_fetch,
@@ -61,10 +66,12 @@ use crate::{
         login::ImapLoginError,
         rename::imap_mailbox_rename,
         search::{ImapMessageSearchOptions, imap_message_search},
-        select::imap_mailbox_select,
+        select::{ImapMailboxSelectData, imap_mailbox_select},
         status::imap_mailbox_status,
         store::{ImapMessageStoreOptions, imap_message_store},
     },
+    rfc4315::expunge_uid::imap_message_expunge_uid,
+    rfc6851::r#move::{ImapMessageMoveOptions, imap_message_move},
     rfc7628::auth_oauthbearer::ImapAuthOauthbearerError,
     rfc7677::auth_scram_sha_256::ImapAuthScramSha256Error,
     sasl::{
@@ -129,35 +136,38 @@ impl ImapPimBackend {
             .await
             .map_err(session)?;
 
-        if let Err(err) = imap_session_start(io, handle, transport, sasl, opts.clone()).await {
-            let _ = io.close(handle).await;
-
-            let refused = match &err {
-                ImapSessionOpenError::Login(ImapLoginError::Command(err))
-                | ImapSessionOpenError::AuthLogin(ImapAuthLoginError::Command(err))
-                | ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(err))
-                | ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::Command(err))
-                | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::Command(err))
-                | ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::Command(err)) => {
-                    matches!(err.failure, ImapCommandFailure::No(_))
-                }
-                ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::NoWithError {
-                    ..
-                })
-                | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::NoWithError { .. }) => {
-                    true
-                }
-                _ => false,
-            };
-
-            if refused && let Some(user) = self.config.sasl.as_ref().and_then(PimSasl::user) {
-                user.secret.forget();
+        let started = imap_session_start(io, handle, transport, sasl, opts.clone()).await;
+        let err = match started {
+            Ok(data) => {
+                let mut session = ImapSession::new(handle);
+                session.capability = data.capability;
+                return Ok(self.session.insert(session));
             }
+            Err(err) => err,
+        };
 
-            return Err(session(err));
+        let _ = io.close(handle).await;
+        let refused = match &err {
+            ImapSessionOpenError::Login(ImapLoginError::Command(err))
+            | ImapSessionOpenError::AuthLogin(ImapAuthLoginError::Command(err))
+            | ImapSessionOpenError::AuthPlain(ImapAuthPlainError::Command(err))
+            | ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::Command(err))
+            | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::Command(err))
+            | ImapSessionOpenError::AuthScramSha256(ImapAuthScramSha256Error::Command(err)) => {
+                matches!(err.failure, ImapCommandFailure::No(_))
+            }
+            ImapSessionOpenError::AuthOauthbearer(ImapAuthOauthbearerError::NoWithError {
+                ..
+            })
+            | ImapSessionOpenError::AuthXoauth2(ImapAuthXoauth2Error::NoWithError { .. }) => true,
+            _ => false,
+        };
+
+        if refused && let Some(user) = self.config.sasl.as_ref().and_then(PimSasl::user) {
+            user.secret.forget();
         }
 
-        Ok(self.session.insert(ImapSession::new(handle)))
+        Err(session(err))
     }
 
     /// The mailbox a name stands for: a role other than the inbox read
@@ -317,9 +327,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend 
             }
         };
 
-        let invalid = |_| backend(format!("Invalid IMAP mailbox `{path}`"));
-        let mailbox = ImapMailbox::try_from(path.clone()).map_err(invalid)?;
-        let create = imap_mailbox_create(io, session.handle, mailbox);
+        let create = imap_mailbox_create(io, session.handle, parse_mailbox(&path)?);
         let Err(err) = session.run(create).await else {
             return Ok((Some(path.clone()), path));
         };
@@ -372,9 +380,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxRename<V> for ImapPimBackend 
             None => name.to_string(),
         };
 
-        let invalid = |name: &str| backend(format!("Invalid IMAP mailbox `{name}`"));
-        let from = ImapMailbox::try_from(mailbox.clone()).map_err(|_| invalid(&mailbox))?;
-        let to = ImapMailbox::try_from(path.clone()).map_err(|_| invalid(&path))?;
+        let (from, to) = (parse_mailbox(&mailbox)?, parse_mailbox(&path)?);
         let rename = imap_mailbox_rename(io, session.handle, from, to);
 
         match session.run(rename).await {
@@ -391,9 +397,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend 
     async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
         let mailbox = self.resolve(io, mailbox).await?;
         let session = self.session(io).await?;
-        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
-        let target = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
-        let delete = imap_mailbox_delete(io, session.handle, target);
+        let delete = imap_mailbox_delete(io, session.handle, parse_mailbox(&mailbox)?);
         let Err(err) = session.run(delete).await else {
             return Ok(mailbox);
         };
@@ -435,13 +439,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
     ) -> Result<PimEnvelopes> {
         let mailbox = self.resolve(io, mailbox).await?;
         let session = self.session(io).await?;
-        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
-        let selected = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
-        let select = imap_mailbox_select(io, session.handle, selected, Default::default());
-        let exists = match session.run(select).await {
-            Ok(selected) => selected.into_data("SELECT").exists,
-            Err(err) => return Err(refused(io, session, &mailbox, err).await),
-        };
+        let exists = select(io, session, &mailbox).await?.exists;
 
         let total = exists.map(u64::from);
         let (envelopes, mut errors) = (Vec::new(), Vec::new());
@@ -531,10 +529,10 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
     ) -> Result<Option<String>> {
         let mailbox = self.resolve(io, mailbox).await?;
         let session = self.session(io).await?;
-        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
-        let target = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
+        let target = parse_mailbox(&mailbox)?;
         let ids = MimeCst::parse(message).root.header::<MESSAGE_ID>();
-        let id = ids.and_then(|ids| ids.into_iter().find(|id| !id.is_empty()));
+        let id = ids.and_then(|ids| ids.into_iter().next());
+        let id = id.filter(|id| !id.is_empty());
         let opts = ImapMessageAppendOptions {
             flags: flags.iter().map(flag).collect(),
             ..Default::default()
@@ -561,23 +559,10 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
         flags: &[PimFlag],
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
-        let mut uids = Vec::with_capacity(ids.len());
-        for id in ids {
-            let uid = id.parse::<NonZeroU32>();
-            uids.push(uid.map_err(|_| backend(format!("Invalid message UID `{id}`")))?);
-        }
-        let set = SequenceSet::try_from(uids.clone());
-        let set = set.map_err(|_| backend(String::from("Invalid UID set")))?;
-
         let mailbox = self.resolve(io, mailbox).await?;
+        let set = uids(ids)?;
         let session = self.session(io).await?;
-        let invalid = |_| backend(format!("Invalid IMAP mailbox `{mailbox}`"));
-        let selected = ImapMailbox::try_from(mailbox.clone()).map_err(invalid)?;
-        let select = imap_mailbox_select(io, session.handle, selected, Default::default());
-        let permanent = match session.run(select).await {
-            Ok(selected) => selected.into_data("SELECT").permanent_flags,
-            Err(err) => return Err(refused(io, session, &mailbox, err).await),
-        };
+        let permanent = select(io, session, &mailbox).await?.permanent_flags;
 
         let imap_flags = Vec::from_iter(flags.iter().map(flag));
         let permanent = permanent.filter(|perms| !perms.contains(&FlagPerm::Asterisk));
@@ -609,39 +594,154 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
             PimFlagOp::Remove => StoreType::Remove,
             PimFlagOp::Set => StoreType::Replace,
         };
-        let opts = ImapMessageStoreOptions { uid: true };
-        let store = imap_message_store(io, session.handle, set.clone(), kind, imap_flags, opts);
-        let echoes = session.run(store).await.map_err(failed)?.into_data("STORE");
-        let echoes = echoes.into_values().flat_map(Vec1::into_inner);
-        let mut found = Vec::from_iter(echoes.filter_map(|item| match item {
-            MessageDataItem::Uid(uid) => Some(uid),
-            _ => None,
-        }));
+        let found = store(io, session, set, kind, imap_flags, ids.len()).await?;
+        let done = reached(ids, &found);
+        let (count, errors) = (done.count, done.errors);
+        Ok(PimFlagged { count, errors })
+    }
+}
 
-        if found.len() < ids.len() {
-            let criteria = Vec1::from(SearchKey::Uid(set));
-            let opts = ImapMessageSearchOptions { uid: true };
-            let search = imap_message_search(io, session.handle, criteria, opts);
-            found.extend(
-                session
-                    .run(search)
-                    .await
-                    .map_err(failed)?
-                    .into_data("SEARCH"),
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageCopy<V> for ImapPimBackend {
+    /// `UID COPY`s the UIDs from the mailbox `from` to `to`, each a role
+    /// other than the inbox read off the listing; a UID neither `COPYUID`
+    /// (RFC 4315 section 3) nor a `UID SEARCH` names is not found. A
+    /// refused `SELECT` or `COPY` reads as in [`refused`].
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let (from, to) = (self.resolve(io, from).await?, self.resolve(io, to).await?);
+        let target = parse_mailbox(&to)?;
+        let set = uids(ids)?;
+        let session = self.session(io).await?;
+        select(io, session, &from).await?;
+
+        let copied = copy(io, session, set, target, &to, ids.len()).await?;
+        Ok(reached(ids, &copied))
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageMove<V> for ImapPimBackend {
+    /// `UID MOVE`s the UIDs a `UID SEARCH` finds from the mailbox `from` to
+    /// `to` (RFC 6851), as many as `COPYUID` names when fewer; without
+    /// `MOVE`, `UID COPY`, `\Deleted` and, with `UIDPLUS`, `UID EXPUNGE`
+    /// (RFC 4315) of the UIDs copied. A move onto its own mailbox moves
+    /// nothing. Refusals read as in [`PimMessageCopy`].
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let (from, to) = (self.resolve(io, from).await?, self.resolve(io, to).await?);
+        let target = parse_mailbox(&to)?;
+        let set = uids(ids)?;
+        let session = self.session(io).await?;
+        select(io, session, &from).await?;
+
+        if imap_mailboxes_same(&from, &to) {
+            let present = present(io, session, set).await?;
+            return Ok(reached(ids, &present));
+        }
+
+        if session.capability.contains(&Capability::Move) {
+            let present = present(io, session, set).await?;
+            if present.is_empty() {
+                return Ok(reached(ids, &present));
+            }
+
+            let opts = ImapMessageMoveOptions { uid: true };
+            let set = uid_set(present.clone())?;
+            let moved = imap_message_move(io, session.handle, set, target, opts);
+            let copy_uid = match session.run(moved).await {
+                Ok(copy_uid) => copy_uid,
+                Err(err) => return Err(refused(io, session, &to, err).await),
+            };
+
+            let mut done = reached(ids, &present);
+            if let Some(copy_uid) = copy_uid
+                && copy_uid.count() < present.len() as u64
+            {
+                done.count = copy_uid.count() as usize;
+            }
+            return Ok(done);
+        }
+
+        let copied = copy(io, session, set, target, &to, ids.len()).await?;
+        let done = reached(ids, &copied);
+        if copied.is_empty() {
+            return Ok(done);
+        }
+
+        let set = uid_set(copied)?;
+        let (kind, flags) = (StoreType::Add, vec![Flag::Deleted]);
+        let opts = ImapMessageStoreOptions { uid: true };
+        let deleted = imap_message_store(io, session.handle, set.clone(), kind, flags, opts);
+        session.run(deleted).await.map_err(failed)?;
+
+        if session.capability.contains(&Capability::UidPlus) {
+            let expunge = imap_message_expunge_uid(io, session.handle, set);
+            session.run(expunge).await.map_err(failed)?;
+        } else {
+            debug!(
+                "server lacks UIDPLUS, skipping UID EXPUNGE; messages stay flagged \\Deleted in \
+                the source"
             );
         }
 
-        let mut flagged = PimFlagged {
-            count: 0,
-            errors: Vec::new(),
-        };
-        for (id, uid) in ids.iter().zip(uids) {
-            match found.contains(&uid) {
-                true => flagged.count += 1,
-                false => flagged.errors.push(pim_message_missing(id)),
-            }
+        Ok(done)
+    }
+}
+
+impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageTrash<V> for ImapPimBackend {
+    /// The one mailbox the listing marks `\Trash` (RFC 6154), refused when
+    /// several are.
+    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
+        let listed = self.mailbox_list(io, false).await?.mailboxes;
+        let listed = listed.iter().map(|m| (m.id.as_str(), m.role));
+        pim_mailbox_role(PimMailboxRole::Trash, listed)
+    }
+
+    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        self.resolve(io, mailbox).await
+    }
+
+    /// `UID STORE`s `\Deleted` on the UIDs of the mailbox, then with
+    /// `UIDPLUS` `UID EXPUNGE`s them when any was found (RFC 4315), else
+    /// leaves them flagged. A refused `SELECT` reads as in [`refused`].
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let set = uids(ids)?;
+        let session = self.session(io).await?;
+        select(io, session, mailbox).await?;
+
+        let flags = vec![Flag::Deleted];
+        let found = store(io, session, set.clone(), StoreType::Add, flags, ids.len()).await?;
+        let done = reached(ids, &found);
+        let removes = session.capability.contains(&Capability::UidPlus);
+        if removes && done.count > 0 {
+            let expunge = imap_message_expunge_uid(io, session.handle, set);
+            session.run(expunge).await.map_err(failed)?;
         }
-        Ok(flagged)
+
+        let deletion = match removes {
+            true => PimDeletion::Removed,
+            false => PimDeletion::Flagged,
+        };
+        let (count, errors) = (done.count, done.errors);
+        Ok(PimMessagesDeleted {
+            deletion,
+            count,
+            errors,
+        })
     }
 }
 
@@ -686,6 +786,135 @@ async fn refused<V: ImapRunIo>(
         }
         false => failed(err),
     }
+}
+
+/// `SELECT`s a mailbox, a refusal read as in [`refused`].
+async fn select<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    mailbox: &str,
+) -> Result<ImapMailboxSelectData> {
+    let selected = parse_mailbox(mailbox)?;
+    let select = imap_mailbox_select(io, session.handle, selected, Default::default());
+    match session.run(select).await {
+        Ok(selected) => Ok(selected.into_data("SELECT")),
+        Err(err) => Err(refused(io, session, mailbox, err).await),
+    }
+}
+
+/// `UID COPY`s `set` to `target`, named `to`, a refusal read as in
+/// [`refused`]: the source UIDs `COPYUID` names when at most `limit`, else
+/// those of `set` a `UID SEARCH` finds.
+async fn copy<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    set: SequenceSet,
+    target: ImapMailbox<'static>,
+    to: &str,
+    limit: usize,
+) -> Result<Vec<NonZeroU32>> {
+    let opts = ImapMessageCopyOptions { uid: true };
+    let copy = imap_message_copy(io, session.handle, set.clone(), target, opts);
+    match session.run(copy).await {
+        Ok(Some(copy_uid)) if copy_uid.count() <= limit as u64 => {
+            Ok(Vec::from_iter(copy_uid.pairs().map(|(source, _)| source)))
+        }
+        Ok(_) => present(io, session, set).await,
+        Err(err) => Err(refused(io, session, to, err).await),
+    }
+}
+
+/// `UID STORE`s `flags` on `set` as `kind` says: the UIDs echoed back,
+/// with those of `set` a `UID SEARCH` finds when fewer than `asked`.
+async fn store<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    set: SequenceSet,
+    kind: StoreType,
+    flags: Vec<Flag<'static>>,
+    asked: usize,
+) -> Result<Vec<NonZeroU32>> {
+    let opts = ImapMessageStoreOptions { uid: true };
+    let stored = imap_message_store(io, session.handle, set.clone(), kind, flags, opts);
+    let echoes = session
+        .run(stored)
+        .await
+        .map_err(failed)?
+        .into_data("STORE");
+    let echoes = echoes.into_values().flat_map(Vec1::into_inner);
+    let mut uids = Vec::from_iter(echoes.filter_map(|item| match item {
+        MessageDataItem::Uid(uid) => Some(uid),
+        _ => None,
+    }));
+
+    if uids.len() < asked {
+        uids.extend(present(io, session, set).await?);
+    }
+
+    uids.sort_unstable();
+    uids.dedup();
+    Ok(uids)
+}
+
+/// The UIDs of `set` the selected mailbox holds, by a `UID SEARCH UID`.
+async fn present<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    set: SequenceSet,
+) -> Result<Vec<NonZeroU32>> {
+    let criteria = Vec1::from(SearchKey::Uid(set));
+    let opts = ImapMessageSearchOptions { uid: true };
+    let search = imap_message_search(io, session.handle, criteria, opts);
+    let mut uids = session
+        .run(search)
+        .await
+        .map_err(failed)?
+        .into_data("SEARCH");
+    uids.sort_unstable();
+    uids.dedup();
+    Ok(uids)
+}
+
+/// The write on the messages of `ids` reaching the UIDs `found`.
+fn reached(ids: &[&str], found: &[NonZeroU32]) -> PimMessagesDone {
+    let found = |id: &str| {
+        id.parse::<NonZeroU32>()
+            .is_ok_and(|uid| found.contains(&uid))
+    };
+    pim_messages_found(ids, found)
+}
+
+/// The UID set of `ids`, each read as a number, then refused when none or
+/// zero.
+fn uids(ids: &[&str]) -> Result<SequenceSet> {
+    let mut numbers = Vec::with_capacity(ids.len());
+    for id in ids {
+        let number = id.parse::<u32>();
+        numbers.push(number.map_err(|_| backend(format!("Invalid message UID `{id}`")))?);
+    }
+
+    if numbers.is_empty() {
+        return Err(backend(String::from("Empty UID set")));
+    }
+
+    let mut uids = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        let uid = NonZeroU32::new(number);
+        uids.push(uid.ok_or_else(|| backend(format!("Invalid message UID `{number}`")))?);
+    }
+
+    uid_set(uids)
+}
+
+/// The set of `uids`.
+fn uid_set(uids: Vec<NonZeroU32>) -> Result<SequenceSet> {
+    SequenceSet::try_from(uids).map_err(|_| backend(String::from("Invalid UID set")))
+}
+
+/// The IMAP mailbox of a name.
+fn parse_mailbox(name: &str) -> Result<ImapMailbox<'static>> {
+    let invalid = |_| backend(format!("Invalid IMAP mailbox `{name}`"));
+    ImapMailbox::try_from(name.to_string()).map_err(invalid)
 }
 
 /// The server's hierarchy delimiter, `None` for a flat namespace, read off

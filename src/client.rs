@@ -82,8 +82,8 @@ use crate::{
     watch::*,
 };
 
-/// An open IMAP session: the stream its commands run on, and whether an
-/// earlier command lost it.
+/// An open IMAP session: the stream its commands run on, its capabilities,
+/// and whether an earlier command lost it.
 ///
 /// Once a command failed with an error whose
 /// [`is_connection_lost`](ImapClientError::is_connection_lost) is true,
@@ -97,6 +97,9 @@ pub struct ImapSession {
     /// Whether the greeting was `PREAUTH`: the session opened already
     /// authenticated (a socket proxy), so the open skipped the SASL step.
     pub pre_authenticated: bool,
+    /// The capabilities advertised once the session opened, empty when
+    /// opened elsewhere.
+    pub capability: Vec<Capability<'static>>,
     lost: bool,
 }
 
@@ -106,6 +109,7 @@ impl ImapSession {
         Self {
             handle,
             pre_authenticated: false,
+            capability: Vec::new(),
             lost: false,
         }
     }
@@ -156,6 +160,7 @@ async fn imap_client_session_open<V: ImapRunIo>(
             let session = ImapSession {
                 handle,
                 pre_authenticated: data.pre_authenticated,
+                capability: data.capability.clone(),
                 lost: false,
             };
 
