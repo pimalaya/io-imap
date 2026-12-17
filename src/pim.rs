@@ -6,6 +6,11 @@
 //! to a mailbox, copies, moves and deletes messages and writes their
 //! flags, over the session it keeps between calls, its secret asked of
 //! the host when the session opens.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`,
+//! and its session opens before a command, kept alive with `NOOP` and
+//! told lost once a failure left it out of step (`PimSession`).
 
 use core::{num::NonZeroU32, str};
 
@@ -36,6 +41,10 @@ use imap_codec::imap_types::{
 use io_free::io::Io;
 use io_net::NetAsk;
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimSupport::{self, Full, None as Not, Partial, Server},
+    },
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
@@ -48,16 +57,18 @@ use io_pim::{
         },
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
-            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_messages_found,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_messages_found,
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
         search::{
             PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
             pim_search_unsupported,
         },
+        vacation::{PimVacationGet, PimVacationSet},
     },
     sasl::PimSasl,
     secret::{PimSecretForget, PimSecretIo},
+    session::PimSession,
 };
 use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
@@ -74,6 +85,7 @@ use crate::{
         fetch::{ImapMessageFetchOptions, imap_message_fetch},
         list::imap_mailbox_list,
         login::ImapLoginError,
+        noop::imap_noop,
         rename::imap_mailbox_rename,
         search::{ImapMessageSearchOptions, imap_message_search},
         select::{ImapMailboxSelectData, imap_mailbox_select},
@@ -95,6 +107,12 @@ use crate::{
         imap_session_start,
     },
 };
+
+/// Where a server matching substrings differs from whole words.
+const SUBSTRING: &str = "a substring as the server matches it, where the query matches whole words, a prefix sent as its stem and a phrase as one string; RFC 3501 asks for a case-insensitive substring, some servers (Cyrus, Fastmail) match whole words, so a prefix finds only the whole word there and a phrase its words in any order";
+
+/// What a keyword flag needs.
+const KEYWORD_PERMANENT: &str = "a keyword, kept only when the mailbox's `PERMANENTFLAGS` lists it or `\\*` (RFC 3501 section 7.1)";
 
 /// The IMAP account: where to connect, the session options (STARTTLS,
 /// SASL-IR, ALPN, the ID sent once signed in) and the SASL mechanism,
@@ -205,18 +223,6 @@ impl ImapPimBackend {
         Ok(pim_mailbox_resolve(mailbox, listed)?.unwrap_or_else(|| mailbox.to_string()))
     }
 
-    /// [`PimMessageAdd`] of the copy of a message just sent, a failed UID
-    /// lookup leaving its id unknown.
-    pub async fn message_file<V: ImapRunIo + PimSecretIo>(
-        &mut self,
-        io: Io<V>,
-        mailbox: &str,
-        message: &[u8],
-        flags: &[PimFlag],
-    ) -> Result<Option<String>> {
-        self.append(io, mailbox, message, flags, false).await
-    }
-
     /// `APPEND`s the message with `flags` to the mailbox, a role other
     /// than the inbox read off the listing; its id the UID `APPENDUID`
     /// names, else the highest a search on its `Message-ID` finds, a
@@ -256,6 +262,122 @@ impl ImapPimBackend {
         }
     }
 }
+
+impl PimCapabilities for ImapPimBackend {
+    const CAPABILITIES: &'static [(C, PimSupport)] = &[
+        (C::MailboxList, Full),
+        (C::EnvelopeList, Full),
+        (C::MessageRead, Full),
+        (C::AttachmentList, Full),
+        (C::MessageMove, Full),
+        (C::FlagsSeen, Full),
+        (C::FlagsFlagged, Full),
+        (C::Search(O::Text), Partial(SUBSTRING)),
+        (C::Search(O::Title), Partial(SUBSTRING)),
+        (C::Search(O::Body), Partial(SUBSTRING)),
+        (C::Search(O::From), Partial(SUBSTRING)),
+        (C::Search(O::To), Partial(SUBSTRING)),
+        (C::Search(O::Cc), Partial(SUBSTRING)),
+        (C::Search(O::Bcc), Partial(SUBSTRING)),
+        (C::Search(O::With), Partial(SUBSTRING)),
+        (C::Search(O::IsRead), Full),
+        (C::Search(O::IsFlagged), Full),
+        (C::Search(O::IsAnswered), Full),
+        (C::Search(O::IsDraft), Full),
+        (C::Search(O::Tag), Full),
+        (
+            C::Search(O::HasAttachment),
+            Not("IMAP SEARCH has no attachment key"),
+        ),
+        (C::Search(O::Date), Full),
+        (
+            C::Search(O::DateInstant),
+            Partial("on the chain of `and` from the root alone, the server comparing days"),
+        ),
+        (
+            C::Search(O::Mid),
+            Partial(
+                "exact on the chain of `and` from the root, a substring match under `or` and `not`",
+            ),
+        ),
+        (C::Search(O::SortNewestFirst), Full),
+        (C::Search(O::SortOldestFirst), Full),
+        (C::Search(O::SortTitle), Full),
+        (
+            C::Search(O::SortSender),
+            Partial("by the mailbox of the first `From:` address (RFC 5256)"),
+        ),
+        (
+            C::Search(O::SortRelevance),
+            Not("no ranking without an index; a pimdir store's index ranks"),
+        ),
+        (
+            C::EnvelopeSearch,
+            Partial(
+                "text as the server matches it: RFC 3501 asks for a case-insensitive substring, some servers (Cyrus, Fastmail) match whole words",
+            ),
+        ),
+        (C::MailboxCreate, Full),
+        (C::MailboxRename, Full),
+        (
+            C::MailboxDelete,
+            Partial(
+                "a mailbox holding others is refused by the servers keeping inferior names (RFC 3501 section 6.3.4)",
+            ),
+        ),
+        (C::FlagsImportant, Server(KEYWORD_PERMANENT)),
+        (C::FlagsJunk, Server(KEYWORD_PERMANENT)),
+        (
+            C::Vacation,
+            Not(
+                "IMAP holds no auto-reply; `himalaya sieve` writes a vacation script (RFC 5230), which has no date window",
+            ),
+        ),
+        (C::MessageAdd, Full),
+        (C::MessageCopy, Full),
+        (
+            C::MessageRemove,
+            Server(
+                "UIDPLUS (RFC 4315) removes them; without it they are flagged `\\Deleted`, the expunge left owing",
+            ),
+        ),
+        (
+            C::MessageTrash,
+            Server("`mailbox.alias.trash`, else the mailbox the server marks `\\Trash` (RFC 6154)"),
+        ),
+        (C::FlagsAnswered, Full),
+        (C::FlagsDraft, Full),
+    ];
+}
+
+impl<V: ImapRunIo + PimSecretIo> PimSession<V> for ImapPimBackend {
+    /// The kept session unless lost, else a new one ([`Self::session`]).
+    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
+        self.session(io).await.map(drop)
+    }
+
+    /// `NOOP` on the kept session, nothing without one.
+    async fn session_keep(&mut self, io: Io<V>) -> Result<()> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+
+        let noop = session.run(imap_noop(io, session.handle)).await;
+        noop.map(drop)
+            .map_err(|err| PimError::caused(PimErrorCode::Session, &err))
+    }
+
+    /// Whether a failure left the kept session out of step.
+    fn session_lost(&self) -> bool {
+        self.session.as_ref().is_some_and(ImapSession::is_lost)
+    }
+}
+
+impl<V> PimSubmit<V> for ImapPimBackend {}
+
+impl<V> PimVacationGet<V> for ImapPimBackend {}
+
+impl<V> PimVacationSet<V> for ImapPimBackend {}
 
 impl<V: ImapRunIo + PimSecretIo> PimMailboxList<V> for ImapPimBackend {
     /// `LIST "" "*"` without the `\Noselect` rows, `INBOX` named `Inbox`,
@@ -710,6 +832,18 @@ impl<V: ImapRunIo + PimSecretIo> PimMessageAdd<V> for ImapPimBackend {
         flags: &[PimFlag],
     ) -> Result<Option<String>> {
         self.append(io, mailbox, message, flags, true).await
+    }
+
+    /// `APPEND`s the copy of a message just sent, a failed UID lookup
+    /// leaving its id unknown.
+    async fn message_file(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[PimFlag],
+    ) -> Result<Option<String>> {
+        self.append(io, mailbox, message, flags, false).await
     }
 }
 

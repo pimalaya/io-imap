@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **BREAKING**: Split the `pim` module by concern: `ImapPimSasl` moves to `pim::sasl`, `ImapPimInputError` to `pim::message_add`; `ImapPimBackend`, `ImapPimConfig` and `ImapPimVocab` stay in `pim`.
 - **BREAKING**: Moved `ImapClientError` to `client::error`.
 - **BREAKING**: Moved onto io-net, io-random and io-time, io-free holding no request since its split of 2026-12-13: the coroutines ask the requests of those crates, whose types come from `io_net`, `io_random` and `io_time` instead of `io_free::net`, `io_free::random` and `io_free::time` (`io_net::NetError`, `io_net::NetRead`, `io_net::NetClose`, `io_net::connect::NetEndpoint` and `NetProfile`, `io_random::RandomBytes`, `RandomIo` and `RandomError`, `io_time::TimeNow` and `TimeSleep` in the public signatures and bounds), `Handle` and `ReadView` from `io_free::buffer`. `coroutine::Imap` embeds `Net(group io_net::net_group)`. The body requests (`ImapMessageBodyStart`, `ImapMessageBodyChunk`, `ImapMessageBodyStream`, `ImapMessageBodyEnd`, `ImapMessageBodyWrite`, `body::ImapMessageBodyRead`) implement `io_free::vocab::Fallible` with `NetError` as their error in place of `NetFallible`, so a host fails them with `answer.fail::<ImapMessageBodyRead>(err)` as before; a body goes to the stream in writes of at most `io_net::NET_WRITE_CHUNK` octets, which was `io_free::io::WRITE_CHUNK`. A catalogue names its modules from io-net-std, io-env-std, io-random-std and io-time-std (`net: io_net_std;`, `random: io_random_std;`) instead of io-free-hosts, and closes a stream with `app.run(|io| io.close(handle))` (io-net's `NetAsk` in scope) where it called `App::close`, which is gone. The `client` feature pulls io-net, io-random and io-time beside io-free.
+- **BREAKING**: Moved `ImapPimBackend::message_file` into io-pim's `PimMessageAdd::message_file`, which `ImapPimBackend` overrides: the copy of a message just sent is appended as before, a failed UID lookup leaving its id unknown.
 
 ### Added
 
@@ -63,6 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   `ImapPimSasl::ScramSha256` asks its client nonce of the host, 18 random bytes written in base64, and needs the `scram` feature only. A host without a source of random bytes fails the addition before any connection.
 - Added `rfc3501::raw::imap_raw_tags`, the tags of a raw batch, failing as `imap_raw` does before writing: the check `ImapRaw::new` made without I/O.
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `ImapPimBackend` implements `PimCapabilities` (the rows of what IMAP serves of the contract, each with its level and note, as an application's `--help` prints them), `PimSession` (the session opened before a command, kept alive with `NOOP`, told lost once a failure left it out of step) and, with the contract's `Unsupported` defaults, `PimSubmit`, `PimVacationGet` and `PimVacationSet`, so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Removed
 
