@@ -655,7 +655,6 @@ dependencies = [
  "io-net-std",
  "io-oauth",
  "io-pim",
- "io-process",
  "io-random",
  "io-random-std",
  "io-sasl",
@@ -724,22 +723,12 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#48871cd84c3ec99231fbd9c6dddee1d762bd0e63"
 dependencies = [
  "chrono",
  "io-free",
- "io-process",
  "io-sasl",
  "mime-rs",
  "secrecy",
-]
-
-[[package]]
-name = "io-process"
-version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-process?branch=master#9e06b5e3452c27e3db572a17e06eabec7e805506"
-dependencies = [
- "io-free",
 ]
 
 [[package]]

@@ -4,8 +4,8 @@
 //! mailboxes and the envelopes of an account, searches them, reads a
 //! message and adds one
 //! to a mailbox, copies, moves and deletes messages and writes their
-//! flags, over the session it keeps between calls, its credentials
-//! resolved through io-pim's secret when the session opens.
+//! flags, over the session it keeps between calls, its secret asked of
+//! the host when the session opens.
 
 use core::{num::NonZeroU32, str};
 
@@ -33,7 +33,7 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::{io::Io, vocab::Yields};
+use io_free::io::Io;
 use io_net::NetAsk;
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
@@ -57,8 +57,8 @@ use io_pim::{
         },
     },
     sasl::PimSasl,
+    secret::{PimSecretForget, PimSecretIo},
 };
-use io_process::ProcessExec;
 use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
 
@@ -122,9 +122,9 @@ pub struct ImapPimBackend {
 
 impl ImapPimBackend {
     /// The kept session unless a failure lost it, else a new one, the lost
-    /// one closed. A start failing closes its stream, and forgets the
-    /// secret the server refused.
-    pub async fn session<V: ImapRunIo + Yields<ProcessExec>>(
+    /// one closed, its secret asked of the host. A start failing closes
+    /// its stream, and tells the host of the secret the server refused.
+    pub async fn session<V: ImapRunIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<&mut ImapSession> {
@@ -178,7 +178,8 @@ impl ImapPimBackend {
         };
 
         if refused && let Some(user) = self.config.sasl.as_ref().and_then(PimSasl::user) {
-            user.secret.forget();
+            io.r#yield::<PimSecretForget, _, _>(user.secret, |()| ())
+                .await;
         }
 
         Err(session(err))
@@ -187,7 +188,7 @@ impl ImapPimBackend {
     /// The mailbox a name stands for: a role other than the inbox read
     /// off the listing (the mailbox of that id, else the one carrying the
     /// role, else the name as is), any other name as is.
-    async fn resolve<V: ImapRunIo + Yields<ProcessExec>>(
+    async fn resolve<V: ImapRunIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -206,7 +207,7 @@ impl ImapPimBackend {
 
     /// [`PimMessageAdd`] of the copy of a message just sent, a failed UID
     /// lookup leaving its id unknown.
-    pub async fn message_file<V: ImapRunIo + Yields<ProcessExec>>(
+    pub async fn message_file<V: ImapRunIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -221,7 +222,7 @@ impl ImapPimBackend {
     /// names, else the highest a search on its `Message-ID` finds, a
     /// failed search failing the addition when `strict`. A refused
     /// `APPEND` reads as a refused `SELECT`.
-    async fn append<V: ImapRunIo + Yields<ProcessExec>>(
+    async fn append<V: ImapRunIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -256,7 +257,7 @@ impl ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMailboxList<V> for ImapPimBackend {
     /// `LIST "" "*"` without the `\Noselect` rows, `INBOX` named `Inbox`,
     /// the role the first known special-use attribute but `\Subscribed`;
     /// with `counts`, a `STATUS (MESSAGES UNSEEN)` per mailbox. A line
@@ -344,7 +345,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxList<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMailboxCreate<V> for ImapPimBackend {
     /// `CREATE`s `name` at the top or under `parent`, a role other than the
     /// inbox read off the listing, joined by the server's delimiter;
     /// `mailbox-duplicate` on `ALREADYEXISTS` (RFC 5530 section 3) or on an
@@ -417,7 +418,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxCreate<V> for ImapPimBackend 
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxRename<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMailboxRename<V> for ImapPimBackend {
     /// `RENAME`s the mailbox, a role other than the inbox read off the
     /// listing, its last level replaced by `name` along the server's
     /// delimiter. A refusal reads as a refused `SELECT`.
@@ -450,7 +451,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxRename<V> for ImapPimBackend 
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMailboxDelete<V> for ImapPimBackend {
     /// `DELETE`s the mailbox, a role other than the inbox read off the
     /// listing. A refusal reads as a refused `SELECT`, else a `NO` on a
     /// server keeping a hierarchy names the mailboxes it holds.
@@ -483,7 +484,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMailboxDelete<V> for ImapPimBackend 
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimEnvelopeList<V> for ImapPimBackend {
     /// `SELECT`s the mailbox, a role other than the inbox read off the
     /// listing, then `FETCH`es the page counted back from its `EXISTS`,
     /// the most recent first, `BODYSTRUCTURE` only with `attachment`. A
@@ -539,7 +540,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeList<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimEnvelopeSearch<V> for ImapPimBackend {
     /// `SELECT`s the mailbox as [`PimEnvelopeList`] does, nothing found
     /// when empty, then `UID SORT`s it under the search's keys, `REVERSE
     /// DATE` without an order, sorted client-side (RFC 5256) when the
@@ -619,7 +620,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for ImapPimBackend
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageGet<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMessageGet<V> for ImapPimBackend {
     /// `SELECT`s the mailbox, a role other than the inbox read off the
     /// listing, then `UID FETCH`es the flags and `BODY[]`, peeking unless
     /// `seen`, the server then marking it seen. A line that does not decode
@@ -699,7 +700,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageGet<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMessageAdd<V> for ImapPimBackend {
     /// `APPEND`s the message, a failed UID lookup failing the addition.
     async fn message_add(
         &mut self,
@@ -712,7 +713,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageAdd<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimFlagWrite<V> for ImapPimBackend {
     /// `UID STORE`s `flags` on the UIDs of the mailbox, a role other than
     /// the inbox read off the listing, once `SELECT` showed it keeps every
     /// keyword: listed in `PERMANENTFLAGS` or under `\*` (RFC 3501 section
@@ -770,7 +771,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimFlagWrite<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageCopy<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMessageCopy<V> for ImapPimBackend {
     /// `UID COPY`s the UIDs from the mailbox `from` to `to`, each a role
     /// other than the inbox read off the listing; a UID neither `COPYUID`
     /// (RFC 4315 section 3) nor a `UID SEARCH` names is not found. A
@@ -793,7 +794,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageCopy<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageMove<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMessageMove<V> for ImapPimBackend {
     /// `UID MOVE`s the UIDs a `UID SEARCH` finds from the mailbox `from` to
     /// `to` (RFC 6851), as many as `COPYUID` names when fewer; without
     /// `MOVE`, `UID COPY`, `\Deleted` and, with `UIDPLUS`, `UID EXPUNGE`
@@ -866,7 +867,7 @@ impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageMove<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + Yields<ProcessExec>> PimMessageTrash<V> for ImapPimBackend {
+impl<V: ImapRunIo + PimSecretIo> PimMessageTrash<V> for ImapPimBackend {
     /// The one mailbox the listing marks `\Trash` (RFC 6154), refused when
     /// several are.
     async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
@@ -1658,7 +1659,7 @@ fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZer
 mod tests {
     use core::{future::Future, pin::pin};
 
-    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
 
     use chrono::{DateTime, NaiveDate};
     use imap_codec::imap_types::{core::Atom, response::Capability};
@@ -1682,9 +1683,11 @@ mod tests {
                 PimSearchText,
             },
         },
+        sasl::{PimSasl, PimSaslUser},
+        secret::{PimSecretForget, PimSecretGet, PimSecretKey},
     };
-    use io_process::ProcessExec;
     use io_random::RandomBytes;
+    use secrecy::SecretString;
 
     use crate::{
         client::ImapSession,
@@ -1697,15 +1700,17 @@ mod tests {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
             Random(RandomBytes),
-            Process(ProcessExec),
+            SecretGet(PimSecretGet),
+            SecretForget(PimSecretForget),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each read answered with the next of
-    /// `reads`, the tags drawn `A1`, `A2` and so on: its output and the
-    /// lines it wrote.
+    /// `reads`, the tags drawn `A1`, `A2` and so on, each secret asked
+    /// `pass`: its output and the lines it wrote, with a line in angle
+    /// brackets for each connection, closing and secret request.
     fn hand<F: Future>(reads: &[&str], coroutine: F) -> (F::Output, Vec<String>) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1735,7 +1740,24 @@ mod tests {
                     spare[..chunk.len()].copy_from_slice(chunk);
                     answer.filled(params.handle, chunk.len());
                 }
-                _ => panic!("a kept session asks no other request"),
+                HandYield::Net(NetYield::Connect(_)) => {
+                    written.extend_from_slice(b"<connect>\r\n");
+                    answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
+                }
+                HandYield::Net(NetYield::Close(_)) => {
+                    written.extend_from_slice(b"<close>\r\n");
+                    answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
+                }
+                HandYield::SecretGet(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
+                    let secret = SecretString::from("pass");
+                    answer.reply(HandOutput::SecretGet(Ok(secret)));
+                }
+                HandYield::SecretForget(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<forget {key}>\r\n").as_bytes());
+                    answer.reply(HandOutput::SecretForget(()));
+                }
+                _ => panic!("a binding asks no other request"),
             }
         };
 
@@ -2230,5 +2252,67 @@ mod tests {
         assert_eq!(2, lines.len());
         let deleted = deleted.unwrap().unwrap();
         assert_eq!((PimDeletion::Flagged, 1), (deleted.deletion, deleted.count));
+    }
+
+    /// A backend opening its session over TCP, authenticating with PLAIN
+    /// under the secret of key 1.
+    fn plain() -> ImapPimBackend {
+        let mut backend = backend(&[]);
+        backend.session = None;
+        let user = PimSaslUser {
+            username: String::from("me"),
+            secret: PimSecretKey(1),
+        };
+        backend.config.sasl = Some(PimSasl::Plain {
+            authzid: None,
+            user,
+        });
+        backend
+    }
+
+    const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n";
+
+    /// The secret is asked before connecting, once: a kept session asks
+    /// nothing.
+    #[test]
+    fn a_session_asks_its_secret_before_connecting() {
+        let mut backend = plain();
+        let reads = [GREETING, "+ \r\n", "A1 OK [CAPABILITY IMAP4rev1] done\r\n"];
+        let (opened, lines) = hand(&reads, backend.session(IO));
+        assert!(opened.is_ok());
+        assert_eq!(vec!["<get 1>", "<connect>"], lines[..2]);
+        assert!(!lines.iter().any(|line| line.starts_with("<forget")));
+
+        let (kept, lines) = hand(&[], backend.session(IO));
+        assert!(kept.is_ok());
+        assert!(lines.is_empty());
+    }
+
+    /// The host is told of a refused secret once the stream is closed.
+    #[test]
+    fn a_refused_authentication_tells_the_host_of_its_secret() {
+        let mut backend = plain();
+        let reads = [
+            GREETING,
+            "+ \r\n",
+            "A1 NO [AUTHENTICATIONFAILED] refused\r\n",
+        ];
+        let (opened, lines) = hand(&reads, backend.session(IO));
+        let Err(err) = opened else {
+            panic!("a refused authentication opened a session");
+        };
+        assert_eq!("session", err.code.name());
+        assert_eq!(vec!["<get 1>", "<connect>"], lines[..2]);
+        assert_eq!(vec!["<close>", "<forget 1>"], lines[lines.len() - 2..]);
+    }
+
+    /// A failure other than a refusal keeps the secret.
+    #[test]
+    fn a_failed_connection_forgets_no_secret() {
+        let mut backend = plain();
+        let reads = [GREETING, "A1 BAD unexpected\r\n"];
+        let (opened, lines) = hand(&reads, backend.session(IO));
+        assert!(opened.is_err());
+        assert!(!lines.iter().any(|line| line.starts_with("<forget")));
     }
 }
