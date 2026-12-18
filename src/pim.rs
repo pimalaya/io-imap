@@ -50,7 +50,9 @@ use io_pim::{
         flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_header_decode, pim_message_id, pim_message_ids},
         mailbox::{
-            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailbox, PimMailboxCreate, PimMailboxCreateParams, PimMailboxCreated,
+            PimMailboxDelete, PimMailboxDeleteParams, PimMailboxDeleted, PimMailboxList,
+            PimMailboxListParams, PimMailboxRename, PimMailboxRenameParams, PimMailboxRenamed,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level, pim_mailbox_resolve, pim_mailbox_role,
         },
@@ -115,6 +117,12 @@ const SUBSTRING: &str = "a substring as the server matches it, where the query m
 /// What a keyword flag needs.
 const KEYWORD_PERMANENT: &str = "a keyword, kept only when the mailbox's `PERMANENTFLAGS` lists it or `\\*` (RFC 3501 section 7.1)";
 
+/// The listing a role is read off: no counts, no alias.
+const LISTING: PimMailboxListParams<'static> = PimMailboxListParams {
+    counts: false,
+    aliases: &[],
+};
+
 /// The IMAP account: where to connect, the session options (STARTTLS,
 /// SASL-IR, ALPN, the ID sent once signed in) and the SASL mechanism,
 /// skipped over a local socket. It serves the capabilities on the session
@@ -146,7 +154,7 @@ impl ImapPimConfig {
             return Ok(mailbox.to_string());
         }
 
-        let listed = self.mailbox_list(io, session, false).await?.mailboxes;
+        let listed = self.mailbox_list(io, session, &LISTING).await?.mailboxes;
         let listed = listed
             .iter()
             .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role.clone()));
@@ -385,8 +393,9 @@ impl<V: ImapRunIo> PimMailboxList<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        counts: bool,
+        params: &PimMailboxListParams<'_>,
     ) -> Result<PimMailboxes> {
+        let counts = params.counts;
         let reference = ImapMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
         let pattern = ListMailbox::try_from("*").map_err(|e| backend(e.to_string()))?;
         let list = imap_mailbox_list(io, session.handle, reference, pattern);
@@ -464,7 +473,11 @@ impl<V: ImapRunIo> PimMailboxList<V> for ImapPimConfig {
             });
         }
 
-        Ok(PimMailboxes { mailboxes, errors })
+        Ok(PimMailboxes {
+            mailboxes,
+            errors,
+            aliases: Vec::new(),
+        })
     }
 }
 
@@ -477,9 +490,9 @@ impl<V: ImapRunIo> PimMailboxCreate<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        name: &str,
-        parent: Option<&str>,
-    ) -> Result<(Option<String>, String)> {
+        params: &PimMailboxCreateParams<'_>,
+    ) -> Result<PimMailboxCreated> {
+        let PimMailboxCreateParams { name, parent } = *params;
         let parent = match parent {
             Some(parent) => Some(self.resolve(io, session, parent).await?),
             None => None,
@@ -517,7 +530,10 @@ impl<V: ImapRunIo> PimMailboxCreate<V> for ImapPimConfig {
 
         let create = imap_mailbox_create(io, session.handle, parse_mailbox(&path)?);
         let Err(err) = session.run(create).await else {
-            return Ok((Some(path.clone()), path));
+            return Ok(PimMailboxCreated {
+                id: Some(path.clone()),
+                name: path,
+            });
         };
 
         let status = err.status();
@@ -549,9 +565,9 @@ impl<V: ImapRunIo> PimMailboxRename<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        mailbox: &str,
-        name: &str,
-    ) -> Result<(Option<String>, String)> {
+        params: &PimMailboxRenameParams<'_>,
+    ) -> Result<PimMailboxRenamed> {
+        let PimMailboxRenameParams { mailbox, name } = *params;
         let mailbox = self.resolve(io, session, mailbox).await?;
         let path = match delimiter(io, session).await? {
             Some(delimiter) => {
@@ -568,7 +584,10 @@ impl<V: ImapRunIo> PimMailboxRename<V> for ImapPimConfig {
         let rename = imap_mailbox_rename(io, session.handle, from, to);
 
         match session.run(rename).await {
-            Ok(()) => Ok((Some(path.clone()), path)),
+            Ok(()) => Ok(PimMailboxRenamed {
+                id: Some(path.clone()),
+                name: path,
+            }),
             Err(err) => Err(refused(io, session, &mailbox, err).await),
         }
     }
@@ -582,12 +601,12 @@ impl<V: ImapRunIo> PimMailboxDelete<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        mailbox: &str,
-    ) -> Result<String> {
-        let mailbox = self.resolve(io, session, mailbox).await?;
+        params: &PimMailboxDeleteParams<'_>,
+    ) -> Result<PimMailboxDeleted> {
+        let mailbox = self.resolve(io, session, params.mailbox).await?;
         let delete = imap_mailbox_delete(io, session.handle, parse_mailbox(&mailbox)?);
         let Err(err) = session.run(delete).await else {
-            return Ok(mailbox);
+            return Ok(PimMailboxDeleted { id: mailbox });
         };
 
         let no = err.status().is_some_and(|s| s.kind == StatusKind::No);
@@ -1012,7 +1031,7 @@ impl<V: ImapRunIo> PimMessageTrash<V> for ImapPimConfig {
     /// The one mailbox the listing marks `\Trash` (RFC 6154), refused when
     /// several are.
     async fn mailbox_trash(&self, io: Io<V>, session: &mut ImapSession) -> Result<Option<String>> {
-        let listed = self.mailbox_list(io, session, false).await?.mailboxes;
+        let listed = self.mailbox_list(io, session, &LISTING).await?.mailboxes;
         let listed = listed.iter().map(|m| (m.id.as_str(), m.role.clone()));
         pim_mailbox_role(PimMailboxRole::Trash, listed)
     }
@@ -1820,7 +1839,10 @@ mod tests {
         error::{PimError, Result},
         mail::{
             flag::{PimFlag, PimFlagAdd},
-            mailbox::{PimMailboxCreate, PimMailboxDelete, PimMailboxList},
+            mailbox::{
+                PimMailboxCreate, PimMailboxCreateParams, PimMailboxDelete, PimMailboxDeleteParams,
+                PimMailboxList,
+            },
             message::{
                 PimDeletion, PimMessageAdd, PimMessageAddParams, PimMessageDelete,
                 PimMessageFileParams, PimMessageGet, PimMessageMove, PimSubmitOutput,
@@ -2140,7 +2162,7 @@ mod tests {
         let list = |refusal: &str| {
             let (config, mut session) = backend(&[]);
             let answer = alloc::format!("A1 NO [{refusal}] refused\r\n");
-            let (listed, _) = hand(&[&answer], config.mailbox_list(IO, &mut session, false));
+            let (listed, _) = hand(&[&answer], config.mailbox_list(IO, &mut session, &LISTING));
             let Err(err) = listed else {
                 panic!("listed");
             };
@@ -2217,14 +2239,22 @@ mod tests {
     fn a_creation_refused_as_existing_is_a_duplicate() {
         let (config, mut session) = backend(&[]);
         let exists = "A2 NO [ALREADYEXISTS] Mailbox exists\r\n";
-        let run = config.mailbox_create(IO, &mut session, "Work", None);
+        let params = PimMailboxCreateParams {
+            name: "Work",
+            parent: None,
+        };
+        let run = config.mailbox_create(IO, &mut session, &params);
         let (created, lines) = hand(&[DELIMITER, exists], run);
         assert_eq!(vec!["A1 LIST \"\" \"\"", "A2 CREATE Work"], lines);
         let err = created.unwrap_err();
         assert_eq!("mailbox-duplicate", err.code.name());
         assert_eq!("Cannot create mailbox `Work`: it exists already", err.text);
 
-        let run = config.mailbox_create(IO, &mut session, "A/B", None);
+        let params = PimMailboxCreateParams {
+            name: "A/B",
+            parent: None,
+        };
+        let run = config.mailbox_create(IO, &mut session, &params);
         let (created, lines) = hand(&[DELIMITER], run);
         assert_eq!(1, lines.len());
         let text = "Mailbox name `A/B` must not hold `/`, the hierarchy delimiter: it names \
@@ -2236,7 +2266,11 @@ mod tests {
     fn a_creation_under_a_missing_parent_is_not_found() {
         let (config, mut session) = backend(&[]);
         let names = "* LIST () \"/\" INBOX\r\nA2 OK LIST done\r\n";
-        let run = config.mailbox_create(IO, &mut session, "Sub", Some("Nope"));
+        let params = PimMailboxCreateParams {
+            name: "Sub",
+            parent: Some("Nope"),
+        };
+        let run = config.mailbox_create(IO, &mut session, &params);
         let (created, lines) = hand(&[DELIMITER, names], run);
         assert_eq!(2, lines.len());
         let err = created.unwrap_err();
@@ -2255,7 +2289,8 @@ mod tests {
             &alloc::format!("{names}A3 OK LIST done\r\n"),
             &alloc::format!("{names}A4 OK LIST done\r\n"),
         ];
-        let run = config.mailbox_delete(IO, &mut session, "Work");
+        let params = PimMailboxDeleteParams { mailbox: "Work" };
+        let run = config.mailbox_delete(IO, &mut session, &params);
         let (deleted, lines) = hand(&reads, run);
         assert_eq!("A1 DELETE Work", lines[0]);
         let err = deleted.unwrap_err();
@@ -2412,7 +2447,7 @@ mod tests {
         assert!(lost.is_err());
         assert!(PimSession::is_lost(&session));
 
-        let (listed, lines) = hand(&[], config.mailbox_list(IO, &mut session, false));
+        let (listed, lines) = hand(&[], config.mailbox_list(IO, &mut session, &LISTING));
         assert!(listed.is_err());
         assert!(lines.is_empty(), "{lines:?}");
     }
