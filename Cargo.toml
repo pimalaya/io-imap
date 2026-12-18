@@ -21,7 +21,7 @@ default = ["client", "scram", "url"]
 client = ["dep:base64-codec", "dep:chrono", "dep:io-free", "dep:io-net", "dep:io-random", "dep:io-time", "dep:mime-rs", "io-sasl/client"]
 server = ["io-sasl/server"]
 scram = ["client", "io-sasl/scram"]
-pim = ["client", "dep:io-pim", "mime-rs/parser"]
+pim = ["client", "dep:io-pim", "mime-rs/parser", "scram"]
 url = ["dep:url"]
 
 [[example]]
