@@ -1,16 +1,15 @@
 //! # PIM
 //!
-//! IMAP as a backend of io-pim's contract: [`ImapPimBackend`] lists the
+//! IMAP as a backend of io-pim's contract: [`ImapPimConfig`] lists the
 //! mailboxes and the envelopes of an account, searches them, reads a
-//! message and adds one
-//! to a mailbox, copies, moves and deletes messages and writes their
-//! flags, over the session it keeps between calls, its secret asked of
-//! the host when the session opens.
+//! message and adds one to a mailbox, copies, moves and deletes messages
+//! and writes their flags, on the [`ImapSession`] its caller lends.
 //!
 //! It declares what it serves, each capability with its level and its
-//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`,
-//! and its session opens before a command, kept alive with `NOOP` and
-//! told lost once a failure left it out of step (`PimSession`).
+//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`.
+//! It opens the session with the secret given in clear, keeps it alive
+//! with `NOOP` and closes it with `LOGOUT` (`PimSessionOpen`); a session a
+//! failure lost is never reopened, its commands failing.
 
 use core::{num::NonZeroU32, str};
 
@@ -38,7 +37,7 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::io::Io;
+use io_free::{buffer::Handle, io::Io};
 use io_net::NetAsk;
 use io_pim::{
     capability::{
@@ -47,7 +46,7 @@ use io_pim::{
     },
     error::{PimError, PimErrorCode, Result},
     mail::{
-        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
+        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopeListParams, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_header_decode, pim_message_id, pim_message_ids},
         mailbox::{
@@ -56,8 +55,9 @@ use io_pim::{
             pim_mailbox_level, pim_mailbox_resolve, pim_mailbox_role,
         },
         message::{
-            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
-            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_messages_found,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageAddParams, PimMessageAdded,
+            PimMessageCopy, PimMessageFileParams, PimMessageGet, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_messages_found,
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
         search::{
@@ -67,11 +67,11 @@ use io_pim::{
         vacation::{PimVacationGet, PimVacationSet},
     },
     sasl::PimSasl,
-    secret::{PimSecretForget, PimSecretIo},
-    session::PimSession,
+    session::{PimBackend, PimSession, PimSessionOpen},
 };
 use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
+use secrecy::SecretString;
 
 use crate::{
     client::{ImapRunIo, ImapSession, error::ImapClientError},
@@ -85,6 +85,7 @@ use crate::{
         fetch::{ImapMessageFetchOptions, imap_message_fetch},
         list::imap_mailbox_list,
         login::ImapLoginError,
+        logout::imap_logout,
         noop::imap_noop,
         rename::imap_mailbox_rename,
         search::{ImapMessageSearchOptions, imap_message_search},
@@ -116,7 +117,8 @@ const KEYWORD_PERMANENT: &str = "a keyword, kept only when the mailbox's `PERMAN
 
 /// The IMAP account: where to connect, the session options (STARTTLS,
 /// SASL-IR, ALPN, the ID sent once signed in) and the SASL mechanism,
-/// skipped over a local socket.
+/// skipped over a local socket. It serves the capabilities on the session
+/// its caller lends, on which the caller may also run any IMAP command.
 pub struct ImapPimConfig {
     /// Where to connect.
     pub transport: ImapSessionTransport,
@@ -129,38 +131,97 @@ pub struct ImapPimConfig {
     pub sort_fallback: Option<bool>,
 }
 
-/// The IMAP backend: its configuration and the session it keeps between
-/// calls, on which a caller may also run any IMAP command.
-pub struct ImapPimBackend {
-    /// The account.
-    pub config: ImapPimConfig,
-    /// The session kept between calls.
-    pub session: Option<ImapSession>,
-}
-
-impl ImapPimBackend {
-    /// The kept session unless a failure lost it, else a new one, the lost
-    /// one closed, its secret asked of the host. A start failing closes
-    /// its stream, and tells the host of the secret the server refused.
-    pub async fn session<V: ImapRunIo + PimSecretIo>(
-        &mut self,
+impl ImapPimConfig {
+    /// The mailbox a name stands for: a role other than the inbox read
+    /// off the listing (the mailbox of that id, else the one carrying the
+    /// role, else the name as is), any other name as is.
+    async fn resolve<V: ImapRunIo>(
+        &self,
         io: Io<V>,
-    ) -> Result<&mut ImapSession> {
-        match self.session.take() {
-            Some(kept) if !kept.is_lost() => return Ok(self.session.insert(kept)),
-            Some(lost) => {
-                let _ = io.close(lost.handle).await;
-            }
-            None => {}
+        session: &mut ImapSession,
+        mailbox: &str,
+    ) -> Result<String> {
+        let role = PimMailboxRole::known(mailbox);
+        if role.is_none_or(|role| role == PimMailboxRole::Inbox) {
+            return Ok(mailbox.to_string());
         }
 
-        let (transport, opts) = (&self.config.transport, &self.config.session);
-        let sasl = match (transport, &self.config.sasl) {
+        let listed = self.mailbox_list(io, session, false).await?.mailboxes;
+        let listed = listed
+            .iter()
+            .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role.clone()));
+        Ok(pim_mailbox_resolve(mailbox, listed)?.unwrap_or_else(|| mailbox.to_string()))
+    }
+
+    /// `APPEND`s the message with `flags` to the mailbox, a role other
+    /// than the inbox read off the listing; its id the UID `APPENDUID`
+    /// names, else the highest a search on its `Message-ID` finds, a
+    /// failed search failing the addition when `strict`. A refused
+    /// `APPEND` reads as a refused `SELECT`.
+    async fn append<V: ImapRunIo>(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        params: &PimMessageAddParams<'_>,
+        strict: bool,
+    ) -> Result<PimMessageAdded> {
+        let mailbox = self.resolve(io, session, params.mailbox).await?;
+        let target = parse_mailbox(&mailbox)?;
+        let opts = ImapMessageAppendOptions {
+            flags: params.flags.iter().map(flag).collect(),
+            ..Default::default()
+        };
+
+        let message = params.message;
+        let append = imap_message_append(io, session.handle, target, message, opts);
+        let appenduid = match session.run(append).await {
+            Ok((_, appenduid)) => appenduid,
+            Err(err) => return Err(refused(io, session, &mailbox, err).await),
+        };
+        if let Some((_, uid)) = appenduid {
+            let id = Some(uid.to_string());
+            return Ok(PimMessageAdded { id });
+        }
+
+        let id = match appended(io, session, &mailbox, message).await {
+            Err(err) if !strict => {
+                debug!("copy filed, its UID lookup failed: {err}");
+                None
+            }
+            found => found?,
+        };
+        Ok(PimMessageAdded { id })
+    }
+}
+
+impl PimBackend for ImapPimConfig {
+    type Session = ImapSession;
+}
+
+impl PimSession for ImapSession {
+    /// Whether an earlier command lost the connection.
+    fn is_lost(&self) -> bool {
+        ImapSession::is_lost(self)
+    }
+
+    /// The one stream the commands run on.
+    fn handles(&self) -> Vec<Handle> {
+        vec![self.handle]
+    }
+}
+
+impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
+    /// Connects, then starts the session with the credentials of `secret`,
+    /// none over a local socket or without SASL. A start failing closes its
+    /// stream, coded `secret` when the server refused the credentials.
+    async fn session_open(&self, io: Io<V>, secret: Option<SecretString>) -> Result<ImapSession> {
+        let (transport, opts) = (&self.transport, &self.session);
+        let sasl = match (transport, &self.sasl) {
             (ImapSessionTransport::Unix(_), _) | (_, None) => None,
             (
                 ImapSessionTransport::Tcp { host, port } | ImapSessionTransport::Tls { host, port },
                 Some(sasl),
-            ) => Some(sasl.creds(io, host, *port).await?),
+            ) => Some(sasl.creds(secret, host, *port)),
         };
 
         let session = |err: ImapSessionOpenError| PimError::caused(PimErrorCode::Session, &err);
@@ -173,7 +234,7 @@ impl ImapPimBackend {
             Ok(data) => {
                 let mut session = ImapSession::new(handle);
                 session.capability = data.capability;
-                return Ok(self.session.insert(session));
+                return Ok(session);
             }
             Err(err) => err,
         };
@@ -195,75 +256,34 @@ impl ImapPimBackend {
             _ => false,
         };
 
-        if refused && let Some(user) = self.config.sasl.as_ref().and_then(PimSasl::user) {
-            io.r#yield::<PimSecretForget, _, _>(user.secret, |()| ())
-                .await;
+        match refused {
+            true => Err(PimError::caused(PimErrorCode::Secret, &err)),
+            false => Err(session(err)),
         }
-
-        Err(session(err))
     }
 
-    /// The mailbox a name stands for: a role other than the inbox read
-    /// off the listing (the mailbox of that id, else the one carrying the
-    /// role, else the name as is), any other name as is.
-    async fn resolve<V: ImapRunIo + PimSecretIo>(
-        &mut self,
-        io: Io<V>,
-        mailbox: &str,
-    ) -> Result<String> {
-        let role = PimMailboxRole::known(mailbox);
-        if role.is_none_or(|role| role == PimMailboxRole::Inbox) {
-            return Ok(mailbox.to_string());
-        }
-
-        let listed = self.mailbox_list(io, false).await?.mailboxes;
-        let listed = listed
-            .iter()
-            .map(|m| (m.id.as_str(), Some(m.name.as_str()), m.role.clone()));
-        Ok(pim_mailbox_resolve(mailbox, listed)?.unwrap_or_else(|| mailbox.to_string()))
+    /// `NOOP` on the session.
+    async fn session_keep(&self, io: Io<V>, session: &mut ImapSession) -> Result<()> {
+        let noop = session.run(imap_noop(io, session.handle)).await;
+        noop.map(drop)
+            .map_err(|err| PimError::caused(PimErrorCode::Session, &err))
     }
 
-    /// `APPEND`s the message with `flags` to the mailbox, a role other
-    /// than the inbox read off the listing; its id the UID `APPENDUID`
-    /// names, else the highest a search on its `Message-ID` finds, a
-    /// failed search failing the addition when `strict`. A refused
-    /// `APPEND` reads as a refused `SELECT`.
-    async fn append<V: ImapRunIo + PimSecretIo>(
-        &mut self,
-        io: Io<V>,
-        mailbox: &str,
-        message: &[u8],
-        flags: &[PimFlag],
-        strict: bool,
-    ) -> Result<Option<String>> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
-        let target = parse_mailbox(&mailbox)?;
-        let opts = ImapMessageAppendOptions {
-            flags: flags.iter().map(flag).collect(),
-            ..Default::default()
+    /// `LOGOUT` unless the session is lost, then closes its stream in any
+    /// case: the `LOGOUT` failure first, else the close's.
+    async fn session_close(&self, io: Io<V>, mut session: ImapSession) -> Result<()> {
+        let logout = match session.is_lost() {
+            true => Ok(()),
+            false => session.run(imap_logout(io, session.handle)).await,
         };
+        let closed = io.close(session.handle).await;
 
-        let append = imap_message_append(io, session.handle, target, message, opts);
-        let appenduid = match session.run(append).await {
-            Ok((_, appenduid)) => appenduid,
-            Err(err) => return Err(refused(io, session, &mailbox, err).await),
-        };
-        if let Some((_, uid)) = appenduid {
-            return Ok(Some(uid.to_string()));
-        }
-
-        match appended(io, session, &mailbox, message).await {
-            Err(err) if !strict => {
-                debug!("copy filed, its UID lookup failed: {err}");
-                Ok(None)
-            }
-            found => found,
-        }
+        logout.map_err(|err| PimError::caused(PimErrorCode::Session, &err))?;
+        closed.map_err(|err| PimError::caused(PimErrorCode::Session, &err))
     }
 }
 
-impl PimCapabilities for ImapPimBackend {
+impl PimCapabilities for ImapPimConfig {
     const CAPABILITIES: &'static [(C, PimSupport)] = &[
         (C::MailboxList, Full),
         (C::EnvelopeList, Full),
@@ -350,42 +370,23 @@ impl PimCapabilities for ImapPimBackend {
     ];
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimSession<V> for ImapPimBackend {
-    /// The kept session unless lost, else a new one ([`Self::session`]).
-    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
-        self.session(io).await.map(drop)
-    }
+impl<V> PimSubmit<V> for ImapPimConfig {}
 
-    /// `NOOP` on the kept session, nothing without one.
-    async fn session_keep(&mut self, io: Io<V>) -> Result<()> {
-        let Some(session) = &mut self.session else {
-            return Ok(());
-        };
+impl<V> PimVacationGet<V> for ImapPimConfig {}
 
-        let noop = session.run(imap_noop(io, session.handle)).await;
-        noop.map(drop)
-            .map_err(|err| PimError::caused(PimErrorCode::Session, &err))
-    }
+impl<V> PimVacationSet<V> for ImapPimConfig {}
 
-    /// Whether a failure left the kept session out of step.
-    fn session_lost(&self) -> bool {
-        self.session.as_ref().is_some_and(ImapSession::is_lost)
-    }
-}
-
-impl<V> PimSubmit<V> for ImapPimBackend {}
-
-impl<V> PimVacationGet<V> for ImapPimBackend {}
-
-impl<V> PimVacationSet<V> for ImapPimBackend {}
-
-impl<V: ImapRunIo + PimSecretIo> PimMailboxList<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMailboxList<V> for ImapPimConfig {
     /// `LIST "" "*"` without the `\Noselect` rows, `INBOX` named `Inbox`,
     /// the role the first known special-use attribute but `\Subscribed`;
     /// with `counts`, a `STATUS (MESSAGES UNSEEN)` per mailbox. A line
     /// that does not decode or a refused `STATUS` is an item error.
-    async fn mailbox_list(&mut self, io: Io<V>, counts: bool) -> Result<PimMailboxes> {
-        let session = self.session(io).await?;
+    async fn mailbox_list(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        counts: bool,
+    ) -> Result<PimMailboxes> {
         let reference = ImapMailbox::try_from("").map_err(|e| backend(e.to_string()))?;
         let pattern = ListMailbox::try_from("*").map_err(|e| backend(e.to_string()))?;
         let list = imap_mailbox_list(io, session.handle, reference, pattern);
@@ -467,22 +468,22 @@ impl<V: ImapRunIo + PimSecretIo> PimMailboxList<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMailboxCreate<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMailboxCreate<V> for ImapPimConfig {
     /// `CREATE`s `name` at the top or under `parent`, a role other than the
     /// inbox read off the listing, joined by the server's delimiter;
     /// `mailbox-duplicate` on `ALREADYEXISTS` (RFC 5530 section 3) or on an
     /// uncoded refusal of a mailbox the server lists.
     async fn mailbox_create(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         name: &str,
         parent: Option<&str>,
     ) -> Result<(Option<String>, String)> {
         let parent = match parent {
-            Some(parent) => Some(self.resolve(io, parent).await?),
+            Some(parent) => Some(self.resolve(io, session, parent).await?),
             None => None,
         };
-        let session = self.session(io).await?;
         let delimiter = delimiter(io, session).await?;
         if let Some(delimiter) = delimiter {
             pim_mailbox_level(name, delimiter)?;
@@ -540,18 +541,18 @@ impl<V: ImapRunIo + PimSecretIo> PimMailboxCreate<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMailboxRename<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMailboxRename<V> for ImapPimConfig {
     /// `RENAME`s the mailbox, a role other than the inbox read off the
     /// listing, its last level replaced by `name` along the server's
     /// delimiter. A refusal reads as a refused `SELECT`.
     async fn mailbox_rename(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         mailbox: &str,
         name: &str,
     ) -> Result<(Option<String>, String)> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
+        let mailbox = self.resolve(io, session, mailbox).await?;
         let path = match delimiter(io, session).await? {
             Some(delimiter) => {
                 pim_mailbox_level(name, delimiter)?;
@@ -573,13 +574,17 @@ impl<V: ImapRunIo + PimSecretIo> PimMailboxRename<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMailboxDelete<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMailboxDelete<V> for ImapPimConfig {
     /// `DELETE`s the mailbox, a role other than the inbox read off the
     /// listing. A refusal reads as a refused `SELECT`, else a `NO` on a
     /// server keeping a hierarchy names the mailboxes it holds.
-    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
+    async fn mailbox_delete(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        mailbox: &str,
+    ) -> Result<String> {
+        let mailbox = self.resolve(io, session, mailbox).await?;
         let delete = imap_mailbox_delete(io, session.handle, parse_mailbox(&mailbox)?);
         let Err(err) = session.run(delete).await else {
             return Ok(mailbox);
@@ -606,22 +611,20 @@ impl<V: ImapRunIo + PimSecretIo> PimMailboxDelete<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimEnvelopeList<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimEnvelopeList<V> for ImapPimConfig {
     /// `SELECT`s the mailbox, a role other than the inbox read off the
     /// listing, then `FETCH`es the page counted back from its `EXISTS`,
     /// the most recent first, `BODYSTRUCTURE` only with `attachment`. A
     /// `FETCH` line that does not decode, whole or in part, is an item
     /// error, in the order of the envelopes.
     async fn envelope_list(
-        &mut self,
+        &self,
         io: Io<V>,
-        mailbox: &str,
-        page: u32,
-        size: Option<u32>,
-        attachment: bool,
+        session: &mut ImapSession,
+        params: &PimEnvelopeListParams<'_>,
     ) -> Result<PimEnvelopes> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
+        let (page, size, attachment) = (params.page, params.size, params.attachment);
+        let mailbox = self.resolve(io, session, params.mailbox).await?;
         let exists = select(io, session, &mailbox).await?.exists;
 
         let total = exists.map(u64::from);
@@ -662,7 +665,7 @@ impl<V: ImapRunIo + PimSecretIo> PimEnvelopeList<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimEnvelopeSearch<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimEnvelopeSearch<V> for ImapPimConfig {
     /// `SELECT`s the mailbox as [`PimEnvelopeList`] does, nothing found
     /// when empty, then `UID SORT`s it under the search's keys, `REVERSE
     /// DATE` without an order, sorted client-side (RFC 5256) when the
@@ -673,17 +676,17 @@ impl<V: ImapRunIo + PimSecretIo> PimEnvelopeSearch<V> for ImapPimBackend {
     /// kept in the sort's order, no total. `NOT` reaches single keys only:
     /// iCloud reads `NOT OR a b` as all and refuses `NOT (a b)`.
     async fn envelope_search(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         mailbox: &str,
         search: &PimSearch<'_>,
         page: u32,
         size: Option<u32>,
         attachment: bool,
     ) -> Result<PimEnvelopes> {
-        let mailbox = self.resolve(io, mailbox).await?;
-        let fallback = self.config.sort_fallback;
-        let session = self.session(io).await?;
+        let mailbox = self.resolve(io, session, mailbox).await?;
+        let fallback = self.sort_fallback;
         if select(io, session, &mailbox).await?.exists.unwrap_or(0) == 0 {
             return Ok(PimEnvelopes::default());
         }
@@ -742,21 +745,21 @@ impl<V: ImapRunIo + PimSecretIo> PimEnvelopeSearch<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMessageGet<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMessageGet<V> for ImapPimConfig {
     /// `SELECT`s the mailbox, a role other than the inbox read off the
     /// listing, then `UID FETCH`es the flags and `BODY[]`, peeking unless
     /// `seen`, the server then marking it seen. A line that does not decode
     /// makes it unreadable, no line not found.
     async fn message_get(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         mailbox: &str,
         id: &str,
         seen: bool,
     ) -> Result<PimMessage> {
-        let mailbox = self.resolve(io, mailbox).await?;
+        let mailbox = self.resolve(io, session, mailbox).await?;
         let set = uids(&[id])?;
-        let session = self.session(io).await?;
         select(io, session, &mailbox).await?;
 
         let names = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
@@ -822,48 +825,46 @@ impl<V: ImapRunIo + PimSecretIo> PimMessageGet<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMessageAdd<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMessageAdd<V> for ImapPimConfig {
     /// `APPEND`s the message, a failed UID lookup failing the addition.
     async fn message_add(
-        &mut self,
+        &self,
         io: Io<V>,
-        mailbox: &str,
-        message: &[u8],
-        flags: &[PimFlag],
-    ) -> Result<Option<String>> {
-        self.append(io, mailbox, message, flags, true).await
+        session: &mut ImapSession,
+        params: &PimMessageAddParams<'_>,
+    ) -> Result<PimMessageAdded> {
+        self.append(io, session, params, true).await
     }
 
     /// `APPEND`s the copy of a message just sent, a failed UID lookup
     /// leaving its id unknown.
     async fn message_file(
-        &mut self,
+        &self,
         io: Io<V>,
-        mailbox: &str,
-        message: &[u8],
-        flags: &[PimFlag],
-    ) -> Result<Option<String>> {
-        self.append(io, mailbox, message, flags, false).await
+        session: &mut ImapSession,
+        params: &PimMessageFileParams<'_>,
+    ) -> Result<PimMessageAdded> {
+        self.append(io, session, &params.add, false).await
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimFlagWrite<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimFlagWrite<V> for ImapPimConfig {
     /// `UID STORE`s `flags` on the UIDs of the mailbox, a role other than
     /// the inbox read off the listing, once `SELECT` showed it keeps every
     /// keyword: listed in `PERMANENTFLAGS` or under `\*` (RFC 3501 section
     /// 7.1). A UID neither echoed back nor found by a `UID SEARCH` is not
     /// found. A refused `SELECT` reads as in [`refused`].
     async fn flag_write(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         mailbox: &str,
         ids: &[&str],
         flags: &[PimFlag],
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
-        let mailbox = self.resolve(io, mailbox).await?;
+        let mailbox = self.resolve(io, session, mailbox).await?;
         let set = uids(ids)?;
-        let session = self.session(io).await?;
         let permanent = select(io, session, &mailbox).await?.permanent_flags;
 
         let imap_flags = Vec::from_iter(flags.iter().map(flag));
@@ -905,22 +906,25 @@ impl<V: ImapRunIo + PimSecretIo> PimFlagWrite<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMessageCopy<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMessageCopy<V> for ImapPimConfig {
     /// `UID COPY`s the UIDs from the mailbox `from` to `to`, each a role
     /// other than the inbox read off the listing; a UID neither `COPYUID`
     /// (RFC 4315 section 3) nor a `UID SEARCH` names is not found. A
     /// refused `SELECT` or `COPY` reads as in [`refused`].
     async fn message_copy(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         from: &str,
         to: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDone> {
-        let (from, to) = (self.resolve(io, from).await?, self.resolve(io, to).await?);
+        let (from, to) = (
+            self.resolve(io, session, from).await?,
+            self.resolve(io, session, to).await?,
+        );
         let target = parse_mailbox(&to)?;
         let set = uids(ids)?;
-        let session = self.session(io).await?;
         select(io, session, &from).await?;
 
         let copied = copy(io, session, set, target, &to, ids.len()).await?;
@@ -928,23 +932,26 @@ impl<V: ImapRunIo + PimSecretIo> PimMessageCopy<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMessageMove<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMessageMove<V> for ImapPimConfig {
     /// `UID MOVE`s the UIDs a `UID SEARCH` finds from the mailbox `from` to
     /// `to` (RFC 6851), as many as `COPYUID` names when fewer; without
     /// `MOVE`, `UID COPY`, `\Deleted` and, with `UIDPLUS`, `UID EXPUNGE`
     /// (RFC 4315) of the UIDs copied. A move onto its own mailbox moves
     /// nothing. Refusals read as in [`PimMessageCopy`].
     async fn message_move(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         from: &str,
         to: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDone> {
-        let (from, to) = (self.resolve(io, from).await?, self.resolve(io, to).await?);
+        let (from, to) = (
+            self.resolve(io, session, from).await?,
+            self.resolve(io, session, to).await?,
+        );
         let target = parse_mailbox(&to)?;
         let set = uids(ids)?;
-        let session = self.session(io).await?;
         select(io, session, &from).await?;
 
         if imap_mailboxes_same(&from, &to) {
@@ -1001,30 +1008,35 @@ impl<V: ImapRunIo + PimSecretIo> PimMessageMove<V> for ImapPimBackend {
     }
 }
 
-impl<V: ImapRunIo + PimSecretIo> PimMessageTrash<V> for ImapPimBackend {
+impl<V: ImapRunIo> PimMessageTrash<V> for ImapPimConfig {
     /// The one mailbox the listing marks `\Trash` (RFC 6154), refused when
     /// several are.
-    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
-        let listed = self.mailbox_list(io, false).await?.mailboxes;
+    async fn mailbox_trash(&self, io: Io<V>, session: &mut ImapSession) -> Result<Option<String>> {
+        let listed = self.mailbox_list(io, session, false).await?.mailboxes;
         let listed = listed.iter().map(|m| (m.id.as_str(), m.role.clone()));
         pim_mailbox_role(PimMailboxRole::Trash, listed)
     }
 
-    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
-        self.resolve(io, mailbox).await
+    async fn mailbox_resolve(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        mailbox: &str,
+    ) -> Result<String> {
+        self.resolve(io, session, mailbox).await
     }
 
     /// `UID STORE`s `\Deleted` on the UIDs of the mailbox, then with
     /// `UIDPLUS` `UID EXPUNGE`s them when any was found (RFC 4315), else
     /// leaves them flagged. A refused `SELECT` reads as in [`refused`].
     async fn message_expunge(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut ImapSession,
         mailbox: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDeleted> {
         let set = uids(ids)?;
-        let session = self.session(io).await?;
         select(io, session, mailbox).await?;
 
         let flags = vec![Flag::Deleted];
@@ -1793,7 +1805,7 @@ fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZer
 mod tests {
     use core::{future::Future, pin::pin};
 
-    use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 
     use chrono::{DateTime, NaiveDate};
     use imap_codec::imap_types::{core::Atom, response::Capability};
@@ -1810,21 +1822,22 @@ mod tests {
             flag::{PimFlag, PimFlagAdd},
             mailbox::{PimMailboxCreate, PimMailboxDelete, PimMailboxList},
             message::{
-                PimDeletion, PimMessageAdd, PimMessageDelete, PimMessageGet, PimMessageMove,
+                PimDeletion, PimMessageAdd, PimMessageAddParams, PimMessageDelete,
+                PimMessageFileParams, PimMessageGet, PimMessageMove, PimSubmitOutput,
             },
             search::{
                 PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
                 PimSearchText,
             },
         },
-        sasl::{PimSasl, PimSaslUser},
-        secret::{PimSecretForget, PimSecretGet, PimSecretKey},
+        sasl::PimSasl,
+        session::{PimSession, PimSessionOpen},
     };
     use io_random::RandomBytes;
     use secrecy::SecretString;
 
     use crate::{
-        client::ImapSession,
+        client::{ImapSession, error::ImapClientError},
         coroutine::IMAP_TAG_LEN,
         pim::*,
         session::{ImapSessionOpenOptions, ImapSessionTransport},
@@ -1834,17 +1847,15 @@ mod tests {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
             Random(RandomBytes),
-            SecretGet(PimSecretGet),
-            SecretForget(PimSecretForget),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each read answered with the next of
-    /// `reads`, the tags drawn `A1`, `A2` and so on, each secret asked
-    /// `pass`: its output and the lines it wrote, with a line in angle
-    /// brackets for each connection, closing and secret request.
+    /// `reads`, the tags drawn `A1`, `A2` and so on: its output and the
+    /// lines it wrote, with a line in angle brackets for each connection
+    /// and closing.
     fn hand<F: Future>(reads: &[&str], coroutine: F) -> (F::Output, Vec<String>) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1882,15 +1893,6 @@ mod tests {
                     written.extend_from_slice(b"<close>\r\n");
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                HandYield::SecretGet(PimSecretKey(key)) => {
-                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
-                    let secret = SecretString::from("pass");
-                    answer.reply(HandOutput::SecretGet(Ok(secret)));
-                }
-                HandYield::SecretForget(PimSecretKey(key)) => {
-                    written.extend_from_slice(format!("<forget {key}>\r\n").as_bytes());
-                    answer.reply(HandOutput::SecretForget(()));
-                }
                 _ => panic!("a binding asks no other request"),
             }
         };
@@ -1901,9 +1903,9 @@ mod tests {
         (output, lines.collect())
     }
 
-    /// A backend over a kept session advertising `capabilities`, sorting
-    /// on the server.
-    fn backend(capabilities: &[&'static str]) -> ImapPimBackend {
+    /// A configuration sorting on the server, and a session lent to it
+    /// advertising `capabilities`.
+    fn backend(capabilities: &[&'static str]) -> (ImapPimConfig, ImapSession) {
         let mut session = ImapSession::new(Handle(0));
         session.capability = Vec::from_iter(capabilities.iter().map(|name| match *name {
             "MOVE" => Capability::Move,
@@ -1921,10 +1923,7 @@ mod tests {
             sasl: None,
             sort_fallback: Some(false),
         };
-        ImapPimBackend {
-            config,
-            session: Some(session),
-        }
+        (config, session)
     }
 
     const SELECTED: &str = "* 3 EXISTS\r\nA1 OK [READ-WRITE] SELECT completed\r\n";
@@ -1957,14 +1956,12 @@ mod tests {
         sort: Option<&PimSearchSort>,
         extra: &[&str],
     ) -> (Result<PimEnvelopes>, Vec<String>) {
-        let mut backend = backend(&["SORT"]);
+        let (config, mut session) = backend(&["SORT"]);
         let search = PimSearch { filter, sort };
         let mut reads = vec![SELECTED, "* SORT\r\nA2 OK SORT completed\r\n"];
         reads.extend(extra);
-        hand(
-            &reads,
-            backend.envelope_search(IO, "INBOX", &search, 1, Some(10), false),
-        )
+        let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, Some(10), false);
+        hand(&reads, run)
     }
 
     fn sort_line(filter: Option<&PimSearchFilter>, sort: Option<&PimSearchSort>) -> String {
@@ -2070,12 +2067,12 @@ mod tests {
         let at = DateTime::parse_from_rfc3339("2026-11-24T10:00:00Z").unwrap();
         let either = Q::Or(Box::new(Q::BeforeInstant(at)), Box::new(Q::From(word("a"))));
         let refused = |filter: &PimSearchFilter| {
-            let mut backend = backend(&["SORT"]);
+            let (config, mut session) = backend(&["SORT"]);
             let search = PimSearch {
                 filter: Some(filter),
                 sort: None,
             };
-            let run = backend.envelope_search(IO, "INBOX", &search, 1, None, false);
+            let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, None, false);
             let (searched, lines) = hand(&[SELECTED], run);
             assert_eq!(vec!["A1 SELECT INBOX"], lines);
             let Err(err) = searched else {
@@ -2095,13 +2092,13 @@ mod tests {
 
     #[test]
     fn an_empty_mailbox_is_not_sorted() {
-        let mut backend = backend(&["SORT"]);
+        let (config, mut session) = backend(&["SORT"]);
         let search = PimSearch {
             filter: None,
             sort: None,
         };
         let selected = "* 0 EXISTS\r\nA1 OK SELECT completed\r\n";
-        let run = backend.envelope_search(IO, "INBOX", &search, 1, None, false);
+        let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, None, false);
         let (searched, lines) = hand(&[selected], run);
         assert!(searched.unwrap().envelopes.is_empty());
         assert_eq!(vec!["A1 SELECT INBOX"], lines);
@@ -2128,7 +2125,7 @@ mod tests {
     /// decides over the capabilities.
     #[test]
     fn a_search_sorts_client_side_without_sort_or_on_icloud() {
-        let capabilities = |names: &[&'static str]| backend(names).session.unwrap().capability;
+        let capabilities = |names: &[&'static str]| backend(names).1.capability;
         let icloud = capabilities(&["SORT", "X-APPLE-REMOTE-LINKS"]);
         assert!(imap_pim_sort_fallback(None, &capabilities(&["IMAP4REV1"])));
         assert!(!imap_pim_sort_fallback(None, &capabilities(&["SORT"])));
@@ -2141,9 +2138,9 @@ mod tests {
     #[test]
     fn noperm_and_overquota_are_coded_inuse_is_not() {
         let list = |refusal: &str| {
-            let mut backend = backend(&[]);
+            let (config, mut session) = backend(&[]);
             let answer = alloc::format!("A1 NO [{refusal}] refused\r\n");
-            let (listed, _) = hand(&[&answer], backend.mailbox_list(IO, false));
+            let (listed, _) = hand(&[&answer], config.mailbox_list(IO, &mut session, false));
             let Err(err) = listed else {
                 panic!("listed");
             };
@@ -2155,8 +2152,9 @@ mod tests {
     }
 
     fn get(reads: &[&str], mailbox: &str) -> (PimError, Vec<String>) {
-        let mut backend = backend(&[]);
-        let (got, lines) = hand(reads, backend.message_get(IO, mailbox, "7", false));
+        let (config, mut session) = backend(&[]);
+        let run = config.message_get(IO, &mut session, mailbox, "7", false);
+        let (got, lines) = hand(reads, run);
         let Err(err) = got else {
             panic!("read");
         };
@@ -2194,9 +2192,9 @@ mod tests {
         let selected = "* 3 EXISTS\r\n* OK [PERMANENTFLAGS (\\Seen $Junk)] kept\r\n\
             A1 OK SELECT completed\r\n";
         let add = |flag: &str| {
-            let mut backend = backend(&[]);
+            let (config, mut session) = backend(&[]);
             let flags = [PimFlag::from_raw(flag)];
-            let run = backend.flag_add(IO, "INBOX", &["1"], &flags);
+            let run = config.flag_add(IO, &mut session, "INBOX", &["1"], &flags);
             let (added, lines) = hand(&[selected], run);
             assert_eq!(1, lines.len());
             let Err(err) = added else {
@@ -2217,16 +2215,16 @@ mod tests {
 
     #[test]
     fn a_creation_refused_as_existing_is_a_duplicate() {
-        let mut backend = backend(&[]);
+        let (config, mut session) = backend(&[]);
         let exists = "A2 NO [ALREADYEXISTS] Mailbox exists\r\n";
-        let run = backend.mailbox_create(IO, "Work", None);
+        let run = config.mailbox_create(IO, &mut session, "Work", None);
         let (created, lines) = hand(&[DELIMITER, exists], run);
         assert_eq!(vec!["A1 LIST \"\" \"\"", "A2 CREATE Work"], lines);
         let err = created.unwrap_err();
         assert_eq!("mailbox-duplicate", err.code.name());
         assert_eq!("Cannot create mailbox `Work`: it exists already", err.text);
 
-        let run = backend.mailbox_create(IO, "A/B", None);
+        let run = config.mailbox_create(IO, &mut session, "A/B", None);
         let (created, lines) = hand(&[DELIMITER], run);
         assert_eq!(1, lines.len());
         let text = "Mailbox name `A/B` must not hold `/`, the hierarchy delimiter: it names \
@@ -2236,9 +2234,9 @@ mod tests {
 
     #[test]
     fn a_creation_under_a_missing_parent_is_not_found() {
-        let mut backend = backend(&[]);
+        let (config, mut session) = backend(&[]);
         let names = "* LIST () \"/\" INBOX\r\nA2 OK LIST done\r\n";
-        let run = backend.mailbox_create(IO, "Sub", Some("Nope"));
+        let run = config.mailbox_create(IO, &mut session, "Sub", Some("Nope"));
         let (created, lines) = hand(&[DELIMITER, names], run);
         assert_eq!(2, lines.len());
         let err = created.unwrap_err();
@@ -2248,7 +2246,7 @@ mod tests {
 
     #[test]
     fn a_deletion_refused_names_the_children() {
-        let mut backend = backend(&[]);
+        let (config, mut session) = backend(&[]);
         let names = "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Work\r\n\
             * LIST () \"/\" Work/A\r\n";
         let reads = [
@@ -2257,7 +2255,8 @@ mod tests {
             &alloc::format!("{names}A3 OK LIST done\r\n"),
             &alloc::format!("{names}A4 OK LIST done\r\n"),
         ];
-        let (deleted, lines) = hand(&reads, backend.mailbox_delete(IO, "Work"));
+        let run = config.mailbox_delete(IO, &mut session, "Work");
+        let (deleted, lines) = hand(&reads, run);
         assert_eq!("A1 DELETE Work", lines[0]);
         let err = deleted.unwrap_err();
         assert_eq!("backend", err.code.name());
@@ -2267,12 +2266,19 @@ mod tests {
 
     const MESSAGE: &[u8] = b"Message-ID: <m@x>\r\nSubject: s\r\n\r\nbody\r\n";
 
+    const INBOX: PimMessageAddParams<'static> = PimMessageAddParams {
+        mailbox: "INBOX",
+        message: MESSAGE,
+        flags: &[],
+    };
+
     #[test]
     fn an_addition_takes_the_appenduid_else_the_highest_uid_found() {
-        let mut backend = backend(&[]);
+        let (config, mut session) = backend(&[]);
         let appended = "+ go\r\nA1 OK [APPENDUID 9 42] APPEND completed\r\n";
-        let (added, lines) = hand(&[appended], backend.message_add(IO, "INBOX", MESSAGE, &[]));
-        assert_eq!(Some(String::from("42")), added.unwrap());
+        let run = config.message_add(IO, &mut session, &INBOX);
+        let (added, lines) = hand(&[appended], run);
+        assert_eq!(Some(String::from("42")), added.unwrap().id);
         assert!(lines[0].starts_with("A1 APPEND INBOX "), "{lines:?}");
 
         let reads = [
@@ -2280,8 +2286,9 @@ mod tests {
             "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
             "* SEARCH 4 12 7\r\nA3 OK SEARCH completed\r\n",
         ];
-        let (added, lines) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
-        assert_eq!(Some(String::from("12")), added.unwrap());
+        let run = config.message_add(IO, &mut session, &INBOX);
+        let (added, lines) = hand(&reads, run);
+        assert_eq!(Some(String::from("12")), added.unwrap().id);
         assert_eq!(
             "A3 UID SEARCH HEADER Message-ID <m@x>",
             lines[lines.len() - 1]
@@ -2293,15 +2300,16 @@ mod tests {
     /// happen on this path.
     #[test]
     fn an_appenduid_naming_uid_0_is_not_read_and_the_uid_is_searched() {
-        let mut backend = backend(&[]);
+        let (config, mut session) = backend(&[]);
         let reads = [
             "+ go\r\nA1 OK [APPENDUID 9 0] APPEND completed\r\n",
             "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
             "* SEARCH 5\r\nA3 OK SEARCH completed\r\n",
         ];
-        let (added, lines) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        let run = config.message_add(IO, &mut session, &INBOX);
+        let (added, lines) = hand(&reads, run);
         assert_eq!("A2 SELECT INBOX", lines[lines.len() - 2]);
-        assert_eq!(Some(String::from("5")), added.unwrap());
+        assert_eq!(Some(String::from("5")), added.unwrap().id);
     }
 
     /// v3 bug kept: the message is stored, yet the addition fails, so a
@@ -2313,20 +2321,26 @@ mod tests {
             "* 3 EXISTS\r\nA2 OK SELECT completed\r\n",
             "A3 NO SEARCH failed\r\n",
         ];
-        let mut backend = backend(&[]);
-        let (added, _) = hand(&reads, backend.message_add(IO, "INBOX", MESSAGE, &[]));
+        let (config, mut session) = backend(&[]);
+        let run = config.message_add(IO, &mut session, &INBOX);
+        let (added, _) = hand(&reads, run);
         assert_eq!("backend", added.unwrap_err().code.name());
 
-        let mut backend = self::backend(&[]);
-        let (filed, _) = hand(&reads, backend.message_file(IO, "INBOX", MESSAGE, &[]));
-        assert_eq!(None, filed.unwrap());
+        let (config, mut session) = backend(&[]);
+        let sent = PimSubmitOutput::default();
+        let params = PimMessageFileParams {
+            add: INBOX,
+            sent: &sent,
+        };
+        let (filed, _) = hand(&reads, config.message_file(IO, &mut session, &params));
+        assert_eq!(None, filed.unwrap().id);
     }
 
     #[test]
     fn a_move_onto_its_own_mailbox_moves_nothing() {
-        let mut backend = backend(&["MOVE"]);
+        let (config, mut session) = backend(&["MOVE"]);
         let present = "* SEARCH 1\r\nA2 OK SEARCH completed\r\n";
-        let run = backend.message_move(IO, "INBOX", "INBOX", &["1", "2"]);
+        let run = config.message_move(IO, &mut session, "INBOX", "INBOX", &["1", "2"]);
         let (moved, lines) = hand(&[SELECTED, present], run);
         assert_eq!(vec!["A1 SELECT INBOX", "A2 UID SEARCH UID 1:2"], lines);
         let moved = moved.unwrap();
@@ -2345,7 +2359,7 @@ mod tests {
 
     #[test]
     fn a_move_without_move_copies_flags_and_expunges_with_uidplus() {
-        let mut backend = backend(&["UIDPLUS"]);
+        let (config, mut session) = backend(&["UIDPLUS"]);
         let reads = [
             SELECTED,
             "A2 OK [COPYUID 9 1:2 10:11] COPY completed\r\n",
@@ -2353,7 +2367,7 @@ mod tests {
             A3 OK STORE completed\r\n",
             "A4 OK EXPUNGE completed\r\n",
         ];
-        let run = backend.message_move(IO, "INBOX", "Work", &["1", "2"]);
+        let run = config.message_move(IO, &mut session, "INBOX", "Work", &["1", "2"]);
         let (moved, lines) = hand(&reads, run);
         let expected = [
             "A1 SELECT INBOX",
@@ -2373,80 +2387,110 @@ mod tests {
             "* 1 FETCH (UID 4 FLAGS (\\Deleted))\r\nA2 OK STORE completed\r\n",
             "A3 OK EXPUNGE completed\r\n",
         ];
-        let mut backend = backend(&["UIDPLUS"]);
-        let run = backend.message_delete(IO, "Bin", &["4"], Some("Bin"));
+        let (config, mut session) = backend(&["UIDPLUS"]);
+        let run = config.message_delete(IO, &mut session, "Bin", &["4"], Some("Bin"));
         let (deleted, lines) = hand(&reads, run);
         assert_eq!("A3 UID EXPUNGE 4", lines[2]);
         let deleted = deleted.unwrap().unwrap();
         assert_eq!((PimDeletion::Removed, 1), (deleted.deletion, deleted.count));
 
-        let mut backend = self::backend(&[]);
-        let run = backend.message_delete(IO, "Bin", &["4"], Some("Bin"));
+        let (config, mut session) = backend(&[]);
+        let run = config.message_delete(IO, &mut session, "Bin", &["4"], Some("Bin"));
         let (deleted, lines) = hand(&reads[..2], run);
         assert_eq!(2, lines.len());
         let deleted = deleted.unwrap().unwrap();
         assert_eq!((PimDeletion::Flagged, 1), (deleted.deletion, deleted.count));
     }
 
-    /// A backend opening its session over TCP, authenticating with PLAIN
-    /// under the secret of key 1.
-    fn plain() -> ImapPimBackend {
-        let mut backend = backend(&[]);
-        backend.session = None;
-        let user = PimSaslUser {
-            username: String::from("me"),
-            secret: PimSecretKey(1),
-        };
-        backend.config.sasl = Some(PimSasl::Plain {
+    /// A session a failure lost runs no command: the capability fails
+    /// without a line written nor a connection asked.
+    #[test]
+    fn a_capability_on_a_lost_session_fails_without_opening_one() {
+        let (config, mut session) = backend(&[]);
+        let lose = session.run(async { Err::<(), _>(ImapClientError::ConnectionLost) });
+        let (lost, _) = hand(&[], lose);
+        assert!(lost.is_err());
+        assert!(PimSession::is_lost(&session));
+
+        let (listed, lines) = hand(&[], config.mailbox_list(IO, &mut session, false));
+        assert!(listed.is_err());
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// A configuration opening its session over TCP, authenticating with
+    /// PLAIN as `me`.
+    fn plain() -> ImapPimConfig {
+        let (mut config, _) = backend(&[]);
+        config.sasl = Some(PimSasl::Plain {
             authzid: None,
-            user,
+            authcid: String::from("me"),
         });
-        backend
+        config
     }
 
     const GREETING: &str = "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n";
 
-    /// The secret is asked before connecting, once: a kept session asks
-    /// nothing.
+    /// The secret given in clear reaches the `AUTHENTICATE PLAIN`
+    /// response, `\0me\0pass` in base64.
     #[test]
-    fn a_session_asks_its_secret_before_connecting() {
-        let mut backend = plain();
+    fn a_session_opens_with_the_secret_given_in_clear() {
+        let config = plain();
         let reads = [GREETING, "+ \r\n", "A1 OK [CAPABILITY IMAP4rev1] done\r\n"];
-        let (opened, lines) = hand(&reads, backend.session(IO));
-        assert!(opened.is_ok());
-        assert_eq!(vec!["<get 1>", "<connect>"], lines[..2]);
-        assert!(!lines.iter().any(|line| line.starts_with("<forget")));
-
-        let (kept, lines) = hand(&[], backend.session(IO));
-        assert!(kept.is_ok());
-        assert!(lines.is_empty());
+        let secret = Some(SecretString::from("pass"));
+        let (opened, lines) = hand(&reads, config.session_open(IO, secret));
+        let session = opened.unwrap();
+        assert_eq!(vec![Handle(0)], session.handles());
+        let expected = ["<connect>", "A1 AUTHENTICATE PLAIN", "AG1lAHBhc3M="];
+        assert_eq!(expected.as_slice(), lines);
     }
 
-    /// The host is told of a refused secret once the stream is closed.
+    /// The credentials refused, the stream is closed and nothing follows.
     #[test]
-    fn a_refused_authentication_tells_the_host_of_its_secret() {
-        let mut backend = plain();
+    fn a_refused_authentication_fails_coded_secret() {
+        let config = plain();
         let reads = [
             GREETING,
             "+ \r\n",
             "A1 NO [AUTHENTICATIONFAILED] refused\r\n",
         ];
-        let (opened, lines) = hand(&reads, backend.session(IO));
+        let secret = Some(SecretString::from("pass"));
+        let (opened, lines) = hand(&reads, config.session_open(IO, secret));
         let Err(err) = opened else {
             panic!("a refused authentication opened a session");
         };
-        assert_eq!("session", err.code.name());
-        assert_eq!(vec!["<get 1>", "<connect>"], lines[..2]);
-        assert_eq!(vec!["<close>", "<forget 1>"], lines[lines.len() - 2..]);
+        assert_eq!("secret", err.code.name());
+        assert_eq!(Some("<close>"), lines.last().map(String::as_str));
     }
 
-    /// A failure other than a refusal keeps the secret.
+    /// A start failing other than by a refusal, a command rejected or the
+    /// stream ending before the greeting, keeps the `session` code.
     #[test]
-    fn a_failed_connection_forgets_no_secret() {
-        let mut backend = plain();
-        let reads = [GREETING, "A1 BAD unexpected\r\n"];
-        let (opened, lines) = hand(&reads, backend.session(IO));
-        assert!(opened.is_err());
-        assert!(!lines.iter().any(|line| line.starts_with("<forget")));
+    fn a_failed_start_fails_coded_session() {
+        for reads in [[GREETING, "A1 BAD unexpected\r\n"].as_slice(), &[]] {
+            let secret = Some(SecretString::from("pass"));
+            let (opened, lines) = hand(reads, plain().session_open(IO, secret));
+            let Err(err) = opened else {
+                panic!("a failed start opened a session");
+            };
+            assert_eq!("session", err.code.name());
+            assert_eq!(Some("<close>"), lines.last().map(String::as_str));
+        }
+    }
+
+    /// `LOGOUT`, then the stream closed; a lost session is only closed.
+    #[test]
+    fn a_session_closes_with_logout_then_its_stream() {
+        let (config, session) = backend(&[]);
+        let bye = "* BYE logging out\r\nA1 OK LOGOUT completed\r\n";
+        let (closed, lines) = hand(&[bye], config.session_close(IO, session));
+        assert!(closed.is_ok());
+        assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
+
+        let (config, mut session) = backend(&[]);
+        let lose = session.run(async { Err::<(), _>(ImapClientError::ConnectionLost) });
+        let _ = hand(&[], lose);
+        let (closed, lines) = hand(&[], config.session_close(IO, session));
+        assert!(closed.is_ok());
+        assert_eq!(vec!["<close>"], lines);
     }
 }
