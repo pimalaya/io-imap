@@ -47,7 +47,10 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopeListParams, PimEnvelopes},
-        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
+        flag::{
+            PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagWriteParams, PimFlagged,
+            pim_flag_spellings, pim_flags,
+        },
         header::{pim_date, pim_header_decode, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxCreateParams, PimMailboxCreated,
@@ -58,8 +61,9 @@ use io_pim::{
         },
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageAddParams, PimMessageAdded,
-            PimMessageCopy, PimMessageFileParams, PimMessageGet, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_messages_found,
+            PimMessageCopy, PimMessageCopyParams, PimMessageFileParams, PimMessageGet,
+            PimMessageGetParams, PimMessageMove, PimMessageTrash, PimMessagesDeleted,
+            PimMessagesDone, PimSubmit, pim_messages_found,
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
         search::{
@@ -773,10 +777,9 @@ impl<V: ImapRunIo> PimMessageGet<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        mailbox: &str,
-        id: &str,
-        seen: bool,
+        params: &PimMessageGetParams<'_>,
     ) -> Result<PimMessage> {
+        let PimMessageGetParams { mailbox, id, seen } = *params;
         let mailbox = self.resolve(io, session, mailbox).await?;
         let set = uids(&[id])?;
         select(io, session, &mailbox).await?;
@@ -872,16 +875,20 @@ impl<V: ImapRunIo> PimFlagWrite<V> for ImapPimConfig {
     /// the inbox read off the listing, once `SELECT` showed it keeps every
     /// keyword: listed in `PERMANENTFLAGS` or under `\*` (RFC 3501 section
     /// 7.1). A UID neither echoed back nor found by a `UID SEARCH` is not
-    /// found. A refused `SELECT` reads as in [`refused`].
+    /// found. A refused `SELECT` reads as in [`refused`]. Each flag is
+    /// spelled as given.
     async fn flag_write(
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        mailbox: &str,
-        ids: &[&str],
-        flags: &[PimFlag],
-        op: PimFlagOp,
+        params: &PimFlagWriteParams<'_>,
     ) -> Result<PimFlagged> {
+        let PimFlagWriteParams {
+            mailbox,
+            ids,
+            flags,
+            op,
+        } = *params;
         let mailbox = self.resolve(io, session, mailbox).await?;
         let set = uids(ids)?;
         let permanent = select(io, session, &mailbox).await?.permanent_flags;
@@ -921,7 +928,12 @@ impl<V: ImapRunIo> PimFlagWrite<V> for ImapPimConfig {
         let found = store(io, session, set, kind, imap_flags, ids.len()).await?;
         let done = reached(ids, &found);
         let (count, errors) = (done.count, done.errors);
-        Ok(PimFlagged { count, errors })
+        let spellings = pim_flag_spellings(flags);
+        Ok(PimFlagged {
+            count,
+            errors,
+            spellings,
+        })
     }
 }
 
@@ -934,10 +946,9 @@ impl<V: ImapRunIo> PimMessageCopy<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        from: &str,
-        to: &str,
-        ids: &[&str],
+        params: &PimMessageCopyParams<'_>,
     ) -> Result<PimMessagesDone> {
+        let PimMessageCopyParams { from, to, ids } = *params;
         let (from, to) = (
             self.resolve(io, session, from).await?,
             self.resolve(io, session, to).await?,
@@ -961,10 +972,9 @@ impl<V: ImapRunIo> PimMessageMove<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        from: &str,
-        to: &str,
-        ids: &[&str],
+        params: &PimMessageCopyParams<'_>,
     ) -> Result<PimMessagesDone> {
+        let PimMessageCopyParams { from, to, ids } = *params;
         let (from, to) = (
             self.resolve(io, session, from).await?,
             self.resolve(io, session, to).await?,
@@ -1838,14 +1848,15 @@ mod tests {
     use io_pim::{
         error::{PimError, Result},
         mail::{
-            flag::{PimFlag, PimFlagAdd},
+            flag::{PimFlag, PimFlagOp, PimFlagWrite, PimFlagWriteParams},
             mailbox::{
                 PimMailboxCreate, PimMailboxCreateParams, PimMailboxDelete, PimMailboxDeleteParams,
                 PimMailboxList,
             },
             message::{
-                PimDeletion, PimMessageAdd, PimMessageAddParams, PimMessageDelete,
-                PimMessageFileParams, PimMessageGet, PimMessageMove, PimSubmitOutput,
+                PimDeletion, PimMessageAdd, PimMessageAddParams, PimMessageCopyParams,
+                PimMessageDelete, PimMessageDeleteParams, PimMessageFileParams, PimMessageGet,
+                PimMessageGetParams, PimMessageMove, PimSubmitOutput,
             },
             search::{
                 PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
@@ -2175,7 +2186,12 @@ mod tests {
 
     fn get(reads: &[&str], mailbox: &str) -> (PimError, Vec<String>) {
         let (config, mut session) = backend(&[]);
-        let run = config.message_get(IO, &mut session, mailbox, "7", false);
+        let params = PimMessageGetParams {
+            mailbox,
+            id: "7",
+            seen: false,
+        };
+        let run = config.message_get(IO, &mut session, &params);
         let (got, lines) = hand(reads, run);
         let Err(err) = got else {
             panic!("read");
@@ -2216,7 +2232,13 @@ mod tests {
         let add = |flag: &str| {
             let (config, mut session) = backend(&[]);
             let flags = [PimFlag::from_raw(flag)];
-            let run = config.flag_add(IO, &mut session, "INBOX", &["1"], &flags);
+            let params = PimFlagWriteParams {
+                mailbox: "INBOX",
+                ids: &["1"],
+                flags: &flags,
+                op: PimFlagOp::Add,
+            };
+            let run = config.flag_write(IO, &mut session, &params);
             let (added, lines) = hand(&[selected], run);
             assert_eq!(1, lines.len());
             let Err(err) = added else {
@@ -2231,6 +2253,26 @@ mod tests {
         let text = "Mailbox `INBOX` cannot keep `Work`: its PERMANENTFLAGS list neither it \
             nor `\\*`";
         assert_eq!(("unsupported", String::from(text)), add("Work"));
+    }
+
+    /// IMAP writes each flag as given, its casing kept.
+    #[test]
+    fn a_flag_write_spells_each_flag_as_given() {
+        let (config, mut session) = backend(&[]);
+        let flags = ["\\seen", "$junk", "Work"].map(PimFlag::from_raw);
+        let params = PimFlagWriteParams {
+            mailbox: "INBOX",
+            ids: &["1"],
+            flags: &flags,
+            op: PimFlagOp::Add,
+        };
+        let stored = "* 1 FETCH (UID 1 FLAGS (\\Seen $junk Work))\r\nA2 OK STORE completed\r\n";
+        let run = config.flag_write(IO, &mut session, &params);
+        let (written, lines) = hand(&[SELECTED, stored], run);
+        assert_eq!("A2 UID STORE 1 +FLAGS (\\Seen $junk Work)", lines[1]);
+        let written = written.unwrap();
+        assert_eq!(1, written.count);
+        assert_eq!(["\\seen", "$junk", "Work"].as_slice(), written.spellings);
     }
 
     const DELIMITER: &str = "* LIST (\\Noselect) \"/\" \"\"\r\nA1 OK LIST done\r\n";
@@ -2375,7 +2417,12 @@ mod tests {
     fn a_move_onto_its_own_mailbox_moves_nothing() {
         let (config, mut session) = backend(&["MOVE"]);
         let present = "* SEARCH 1\r\nA2 OK SEARCH completed\r\n";
-        let run = config.message_move(IO, &mut session, "INBOX", "INBOX", &["1", "2"]);
+        let params = PimMessageCopyParams {
+            from: "INBOX",
+            to: "INBOX",
+            ids: &["1", "2"],
+        };
+        let run = config.message_move(IO, &mut session, &params);
         let (moved, lines) = hand(&[SELECTED, present], run);
         assert_eq!(vec!["A1 SELECT INBOX", "A2 UID SEARCH UID 1:2"], lines);
         let moved = moved.unwrap();
@@ -2402,7 +2449,12 @@ mod tests {
             A3 OK STORE completed\r\n",
             "A4 OK EXPUNGE completed\r\n",
         ];
-        let run = config.message_move(IO, &mut session, "INBOX", "Work", &["1", "2"]);
+        let params = PimMessageCopyParams {
+            from: "INBOX",
+            to: "Work",
+            ids: &["1", "2"],
+        };
+        let run = config.message_move(IO, &mut session, &params);
         let (moved, lines) = hand(&reads, run);
         let expected = [
             "A1 SELECT INBOX",
@@ -2422,15 +2474,20 @@ mod tests {
             "* 1 FETCH (UID 4 FLAGS (\\Deleted))\r\nA2 OK STORE completed\r\n",
             "A3 OK EXPUNGE completed\r\n",
         ];
+        let params = PimMessageDeleteParams {
+            mailbox: "Bin",
+            ids: &["4"],
+            trash: Some("Bin"),
+        };
         let (config, mut session) = backend(&["UIDPLUS"]);
-        let run = config.message_delete(IO, &mut session, "Bin", &["4"], Some("Bin"));
+        let run = config.message_delete(IO, &mut session, &params);
         let (deleted, lines) = hand(&reads, run);
         assert_eq!("A3 UID EXPUNGE 4", lines[2]);
         let deleted = deleted.unwrap().unwrap();
         assert_eq!((PimDeletion::Removed, 1), (deleted.deletion, deleted.count));
 
         let (config, mut session) = backend(&[]);
-        let run = config.message_delete(IO, &mut session, "Bin", &["4"], Some("Bin"));
+        let run = config.message_delete(IO, &mut session, &params);
         let (deleted, lines) = hand(&reads[..2], run);
         assert_eq!(2, lines.len());
         let deleted = deleted.unwrap().unwrap();
