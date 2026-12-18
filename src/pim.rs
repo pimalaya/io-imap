@@ -67,8 +67,8 @@ use io_pim::{
         },
         part::{pim_media_type, pim_part_is_protocol, pim_part_marks_attachment},
         search::{
-            PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
-            pim_search_unsupported,
+            PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearchFilter, PimSearchSort,
+            PimSearchSortKey, pim_search_unsupported,
         },
         vacation::{PimVacationGet, PimVacationSet},
     },
@@ -702,12 +702,15 @@ impl<V: ImapRunIo> PimEnvelopeSearch<V> for ImapPimConfig {
         &self,
         io: Io<V>,
         session: &mut ImapSession,
-        mailbox: &str,
-        search: &PimSearch<'_>,
-        page: u32,
-        size: Option<u32>,
-        attachment: bool,
+        params: &PimEnvelopeSearchParams<'_>,
     ) -> Result<PimEnvelopes> {
+        let PimEnvelopeSearchParams {
+            mailbox,
+            search,
+            page,
+            size,
+            attachment,
+        } = *params;
         let mailbox = self.resolve(io, session, mailbox).await?;
         let fallback = self.sort_fallback;
         if select(io, session, &mailbox).await?.exists.unwrap_or(0) == 0 {
@@ -1859,8 +1862,8 @@ mod tests {
                 PimMessageGetParams, PimMessageMove, PimSubmitOutput,
             },
             search::{
-                PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSort, PimSearchSortKey,
-                PimSearchText,
+                PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearch, PimSearchFilter,
+                PimSearchSort, PimSearchSortKey, PimSearchText,
             },
         },
         sasl::PimSasl,
@@ -1993,7 +1996,14 @@ mod tests {
         let search = PimSearch { filter, sort };
         let mut reads = vec![SELECTED, "* SORT\r\nA2 OK SORT completed\r\n"];
         reads.extend(extra);
-        let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, Some(10), false);
+        let params = PimEnvelopeSearchParams {
+            mailbox: "INBOX",
+            search: &search,
+            page: 1,
+            size: Some(10),
+            attachment: false,
+        };
+        let run = config.envelope_search(IO, &mut session, &params);
         hand(&reads, run)
     }
 
@@ -2105,7 +2115,14 @@ mod tests {
                 filter: Some(filter),
                 sort: None,
             };
-            let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, None, false);
+            let params = PimEnvelopeSearchParams {
+                mailbox: "INBOX",
+                search: &search,
+                page: 1,
+                size: None,
+                attachment: false,
+            };
+            let run = config.envelope_search(IO, &mut session, &params);
             let (searched, lines) = hand(&[SELECTED], run);
             assert_eq!(vec!["A1 SELECT INBOX"], lines);
             let Err(err) = searched else {
@@ -2131,7 +2148,14 @@ mod tests {
             sort: None,
         };
         let selected = "* 0 EXISTS\r\nA1 OK SELECT completed\r\n";
-        let run = config.envelope_search(IO, &mut session, "INBOX", &search, 1, None, false);
+        let params = PimEnvelopeSearchParams {
+            mailbox: "INBOX",
+            search: &search,
+            page: 1,
+            size: None,
+            attachment: false,
+        };
+        let run = config.envelope_search(IO, &mut session, &params);
         let (searched, lines) = hand(&[selected], run);
         assert!(searched.unwrap().envelopes.is_empty());
         assert_eq!(vec!["A1 SELECT INBOX"], lines);
