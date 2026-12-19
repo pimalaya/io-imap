@@ -1600,9 +1600,12 @@ fn search_key(filter: &PimSearchFilter, negated: bool, root: bool) -> Result<Sea
             SearchKey::SentBefore(imap_date(InstantBand::of(instant).end)?)
         }
         Q::Address(pattern) => return address_key(&pattern.text, negated),
-        Q::Date(date) => SearchKey::SentOn(imap_date(*date)?),
-        Q::AfterDate(date) => SearchKey::SentSince(imap_date(date.succ_opt().unwrap_or(*date))?),
-        Q::BeforeDate(date) => SearchKey::SentBefore(imap_date(*date)?),
+        Q::Date(date) => SearchKey::SentOn(imap_date(date.day)?),
+        Q::AfterDate(date) => {
+            let day = date.day;
+            SearchKey::SentSince(imap_date(day.succ_opt().unwrap_or(day))?)
+        }
+        Q::BeforeDate(date) => SearchKey::SentBefore(imap_date(date.day)?),
         Q::From(pattern) => SearchKey::From(astring(&pattern.text)?),
         Q::To(pattern) => SearchKey::To(astring(&pattern.text)?),
         Q::Cc(pattern) => SearchKey::Cc(astring(&pattern.text)?),
@@ -1862,8 +1865,8 @@ mod tests {
                 PimMessageGetParams, PimMessageMove, PimSubmitOutput,
             },
             search::{
-                PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearch, PimSearchFilter,
-                PimSearchSort, PimSearchSortKey, PimSearchText,
+                PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearch, PimSearchDay,
+                PimSearchFilter, PimSearchSort, PimSearchSortKey, PimSearchText,
             },
         },
         sasl::PimSasl,
@@ -1973,8 +1976,13 @@ mod tests {
         }
     }
 
-    fn day(day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+    fn day(day: u32) -> PimSearchDay {
+        let day = NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        PimSearchDay {
+            day,
+            start: 0,
+            end: 0,
+        }
     }
 
     fn and(left: PimSearchFilter, right: PimSearchFilter) -> PimSearchFilter {
