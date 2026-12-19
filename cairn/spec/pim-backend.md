@@ -3,48 +3,90 @@ cairn: spec
 capability: pim-backend
 ---
 
-# io-pim backend
+# io-pim binding
 
 ## Requirements
 
-### Requirement: An io-pim backend
+### Requirement: The binding is the configuration
 
-With the `pim` feature, `ImapPimBackend` SHALL state `mail.message.add` only, append the message to the collection with its flags, handing APPEND the bytes the params borrow and copying none itself, give the id the server names through APPENDUID, keep one session between additions and check it with `NOOP` before reuse, close the handle of a session that failed to start, and forget its secret when the server refused it.
+With the `pim` feature, `ImapPimConfig` (its transport, its `ImapSessionOpenOptions`, an optional io-pim `PimSasl` and `sort_fallback`) SHALL implement io-pim's `PimBackend` with `type Session = ImapSession`, keeping the session between calls (`KEEP` left true), `PimSessionOpen`, `PimCapabilities` and every capability trait in its `Send` variant, each future `Send`. Each capability SHALL take `&self`, the `ImapSession` its caller lends (`&mut`) and the params struct of the capability (`PimMailboxListParams`, `PimEnvelopeSearchParams`, `PimMessageAddParams` and the like), and SHALL give the output struct of the capability (`PimMailboxes`, `PimMailboxCreated`, `PimMessageAdded`, `PimFlagged` and the like). The binding SHALL hold no session and ask its host no secret. `PimCapabilities::CAPABILITIES` SHALL declare the mailbox, envelope, search, message and flag capabilities it serves, each with its level and note, `vacation` refused with its reason and `submit` left out; `PimSubmit`, `PimVacationGet` and `PimVacationSet` SHALL keep io-pim's defaults, answering `Unsupported`.
 
-#### Scenario: A sent copy filed
+#### Scenario: A capability on the session lent
 
-- **GIVEN** an SMTP sender and an IMAP store, a copy asked in `Sent`
-- **WHEN** `pim_mail_send` sends a message
-- **THEN** the server receives one APPEND to `Sent` with `\Seen`, and the send reports the id APPENDUID named
+- **GIVEN** an `ImapPimConfig` and an `ImapSession` its caller opened
+- **WHEN** `mailbox_list` runs with `PimMailboxListParams { counts: false, aliases: &[] }`
+- **THEN** its `LIST` is written on the stream of that session, no connection is asked, and the `PimMailboxes` given lists no alias
 
-### Requirement: A lent session
+### Requirement: The session opens with the secret in clear
 
-`ImapPimBackend::with_session` SHALL add on the authenticated session the application opened and lent it, logging in no second time. The backend SHALL send no `NOOP` on a lent session and SHALL leave it open when closed; a lent session failing other than by a NO or BAD SHALL be dropped without being closed, and the next addition SHALL open a session of the backend's own.
+`PimSessionOpen::session_open(io, secret)` SHALL connect to the configured transport, then start the session with the credentials `PimSasl::creds` builds from `secret`, given in clear, its host and its port; over a unix socket, or without `sasl`, it SHALL authenticate with none. A start failing SHALL close the stream it connected, and SHALL fail coded `secret` when the server refused the credentials: a NO to LOGIN or to the AUTHENTICATE of LOGIN, PLAIN, OAUTHBEARER, XOAUTH2 or SCRAM-SHA-256, or the error challenge of OAUTHBEARER or XOAUTH2. Any other failure of the connect or the start SHALL be coded `session`. The session opened SHALL keep the capabilities the start read.
 
-#### Scenario: A send and its copy on one session
+#### Scenario: The secret given in clear
 
-- **GIVEN** an application that opened an IMAP session for its own commands and lent it to the backend
-- **WHEN** the backend adds two messages, then is closed
-- **THEN** the server reads one AUTHENTICATE, two APPENDs and no LOGOUT, and the session stays open
+- **GIVEN** a configuration over TCP authenticating with PLAIN as `me`
+- **WHEN** `session_open` runs with the secret `pass` against a server advertising `AUTH=PLAIN`
+- **THEN** the lines written are the connect, `A1 AUTHENTICATE PLAIN` and `AG1lAHBhc3M=`, and the session's `handles` is its one stream
 
-### Requirement: The SCRAM nonce is asked of the host
+#### Scenario: Credentials refused
 
-`ImapPimVocab` SHALL ask io-random's `RandomIo` whatever the cargo features. With the `scram` feature, `ImapPimSasl::ScramSha256` SHALL exist, and a backend configured with it SHALL ask its host 18 random bytes (`RandomBytes`) each time it opens a session, before it resolves the password and before it connects, its client nonce being those bytes in base64: 24 characters, each printable and none a comma (RFC 5802 section 5.1). A `RandomError` SHALL fail the addition as `PimError::Failed`, the error its source, with no connection opened and no secret resolved nor forgotten. A backend configured with another mechanism, or with none, SHALL ask no random bytes.
+- **GIVEN** the same configuration
+- **WHEN** the server answers the AUTHENTICATE with `NO [AUTHENTICATIONFAILED]`
+- **THEN** `session_open` fails coded `secret` and the stream is closed
 
-#### Scenario: The nonce the host drew
+#### Scenario: A start failing otherwise
 
-- **GIVEN** a backend configured with SCRAM-SHA-256, its host answering `RandomBytes` with the 18 bytes 0 to 17
-- **WHEN** it adds a message to a server advertising SASL-IR
-- **THEN** the host was asked 18 bytes once, and the client-first-message the server reads is `n,,n=alice,r=AAECAwQFBgcICQoLDA0ODxAR`
+- **GIVEN** the same configuration
+- **WHEN** the server answers the AUTHENTICATE with BAD, or the stream ends before the greeting
+- **THEN** `session_open` fails coded `session` and the stream is closed
 
-#### Scenario: A host without a source
+### Requirement: The session is kept, told lost and closed
 
-- **GIVEN** a backend configured with SCRAM-SHA-256, its host answering `RandomError::Unavailable`
-- **WHEN** it adds a message
-- **THEN** the addition fails as `PimError::Failed` with that error as its source, the server accepted no connection and the password program did not run
+`ImapSession` SHALL implement io-pim's `PimSession`: `is_lost` true once a command lost the connection, `handles` its one stream. `session_keep` SHALL send `NOOP`, a failure coded `session`. `session_close` SHALL send `LOGOUT` unless the session is lost, then close its stream in any case, failing with the `LOGOUT` failure first, else the close's, coded `session`. A capability run on a lost session SHALL fail without writing a line nor asking a connection: the binding never reopens a session.
 
-#### Scenario: Another mechanism
+#### Scenario: A session closed
 
-- **GIVEN** a backend configured with PLAIN
-- **WHEN** it adds a message
-- **THEN** the host was asked no random bytes
+- **GIVEN** an open session
+- **WHEN** `session_close` runs
+- **THEN** the lines written are `A1 LOGOUT` then the close of the stream
+
+#### Scenario: A lost session
+
+- **GIVEN** a session a command lost
+- **WHEN** `mailbox_list` runs on it, then `session_close`
+- **THEN** the listing fails with no line written and no connection asked, and the close only closes the stream
+
+### Requirement: A message added and a copy filed
+
+`message_add` SHALL `APPEND` the bytes `PimMessageAddParams::message` borrows, copying none itself, to the mailbox named, a role other than the inbox resolved off the listing, with the flags given; its id SHALL be the UID `APPENDUID` names (RFC 4315), else the highest UID a `UID SEARCH HEADER Message-ID` finds in that mailbox, a failed search failing the addition. `message_file` SHALL do the same for the copy of a message just sent, a failed search leaving its id unknown (`PimMessageAdded { id: None }`) instead of failing.
+
+#### Scenario: The id APPENDUID names, else the one searched
+
+- **GIVEN** a server answering the APPEND with `[APPENDUID 9 42]`, then a second APPEND with no APPENDUID and a search finding 4, 12 and 7
+- **WHEN** `message_add` adds a message to `INBOX` twice
+- **THEN** the first id is `42`, the second `12`, its last line `UID SEARCH HEADER Message-ID <m@x>`
+
+#### Scenario: A UID lookup failing
+
+- **GIVEN** a server storing the message without APPENDUID and refusing the search
+- **WHEN** `message_add`, then `message_file`, run
+- **THEN** the addition fails coded `backend`, and the copy is filed with no id
+
+### Requirement: A flag write spells its flags
+
+`flag_write` SHALL `UID STORE` the flags of `PimFlagWriteParams` as given, and its `PimFlagged` SHALL hold, beside the count of messages written and the error of each other, the spelling of each flag given (`spellings`).
+
+#### Scenario: Flags written as given
+
+- **GIVEN** the flags `\seen`, `$junk` and `Work`
+- **WHEN** `flag_write` adds them to UID 1 of `INBOX`
+- **THEN** the line written is `UID STORE 1 +FLAGS (\Seen $junk Work)`, the count is 1 and the spellings are `\seen`, `$junk` and `Work`
+
+### Requirement: SCRAM with the pim feature
+
+The `pim` feature SHALL enable `scram`, so that the binding builds without the default features. A configuration authenticating with `PimSasl::ScramSha256` SHALL hand the session an empty client nonce, which the AUTHENTICATE draws from its host's random bytes at each `session_open` (`imap_auth_scram_sha256`); a host failing to give them SHALL fail the open coded `session`, its stream closed.
+
+#### Scenario: A build with pim alone
+
+- **GIVEN** a build with `--no-default-features --features pim`
+- **WHEN** the crate compiles
+- **THEN** it compiles, the SCRAM-SHA-256 refusal matched by `session_open` being in scope

@@ -29,13 +29,13 @@ A unit test in src/ driving a coroutine SHALL use `Hand` (src/tests.rs, the crat
 
 ### Requirement: Failure policies are pure decisions
 
-A failure policy of a session SHALL be a pure function a unit test covers, never tested through a fake network: `ImapSession::run` (the session lost once a command lost its connection) with ready futures, and the kept-session policy of the io-pim backend, `imap_pim_session_fate` (src/pim/session.rs), whose fate (keep, check, close, close and forget, drop) the backend's coroutines follow.
+A failure policy of a session SHALL be a pure function a unit test covers, never tested through a fake network: `ImapSession::run` (the session lost once a command lost its connection) with ready futures. The io-pim binding SHALL keep no session policy of its own, io-pim's endpoint opening, keeping and closing the session; its unit tests (src/pim.rs) SHALL drive `session_open`, `session_close` and a capability on a lost session by hand.
 
-#### Scenario: A lent session failing
+#### Scenario: A session lost by a ready future
 
-- **GIVEN** a session the application lent the backend
-- **WHEN** its APPEND fails on the stream
-- **THEN** `imap_pim_session_fate` drops it unclosed, where the backend's own session is closed
+- **GIVEN** a session
+- **WHEN** `ImapSession::run` runs a ready future failing with `ConnectionLost`
+- **THEN** the session reads as lost, and a capability of the io-pim binding run on it writes no line
 
 ### Requirement: A global instrument runs alone
 
@@ -43,7 +43,7 @@ A test installing a process-global instrument SHALL live in tests/, alone in its
 
 ### Requirement: The integration tests
 
-The integration tests SHALL be `#[ignore]`d and run by CI only (.github/workflows/tests.yml), on a catalogue over the net, env, random and time modules of io-net-std, io-env-std, io-random-std and io-time-std (tests/common/mod.rs). The Stalwart suite runs with the `pim` feature: the LOGIN flow, the client layer over PLAIN and over the LOGIN command, AUTHENTICATE LOGIN and PLAIN with and without the initial response, a refused password, a watch resumed from its state, and the io-pim backend. The Fastmail suite runs the LOGIN flow, the client layer over PLAIN and the resumed watch; the Gmail and Outlook suites run the client layer over OAuth and a refused token, Gmail the LOGIN flow too.
+The integration tests SHALL be `#[ignore]`d and run by CI only (.github/workflows/tests.yml), on a catalogue over the net, env, random and time modules of io-net-std, io-env-std, io-random-std and io-time-std (tests/common/mod.rs). The Stalwart suite runs with the `pim` feature: the LOGIN flow, the client layer over PLAIN and over the LOGIN command, AUTHENTICATE LOGIN and PLAIN with and without the initial response, a refused password, and a watch resumed from its state. The Fastmail suite runs the LOGIN flow, the client layer over PLAIN and the resumed watch; the Gmail and Outlook suites run the client layer over OAuth and a refused token, Gmail the LOGIN flow too.
 
 #### Scenario: A watch resumed from its state
 
