@@ -625,6 +625,14 @@ version = "0.1.0"
 source = "git+https://github.com/pimalaya/io-free?branch=master#6c13bb8e863d2b6bd5319eb3465f005844ca5950"
 
 [[package]]
+name = "io-fs"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#4fc8fb2c280387ffc8ac1200f156ea664e6a8c41"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
 name = "io-http"
 version = "0.9.0"
 source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#0f1fe6df8a52e08ae9af71e36a96a7b5c2a0af51"
@@ -700,6 +708,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-notify"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-notify?branch=master#26bf3c5077d94aba748b9f3aab12fe59d2a7c364"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
 name = "io-oauth"
 version = "0.8.0"
 source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#f06d12e5ad5b102d319e8b336d09a9a554fbcdc7"
@@ -729,6 +745,7 @@ dependencies = [
  "io-process",
  "io-sasl",
  "mime-rs",
+ "pimalaya-config",
  "secrecy",
 ]
 
@@ -1046,6 +1063,21 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pimalaya-config"
+version = "0.6.0"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#34a32133b2e612f7259f2757c549dab4cca665c6"
+dependencies = [
+ "io-env",
+ "io-free",
+ "io-fs",
+ "io-notify",
+ "io-process",
+ "log",
+ "secrecy",
+ "serde",
+]
 
 [[package]]
 name = "pin-project-lite"
