@@ -18,7 +18,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -922,13 +922,17 @@ fn mailbox(name: &str) -> Mailbox<'static> {
     Mailbox::try_from(name.to_owned()).expect("valid mailbox name")
 }
 
-/// A suffix unique to one run, dating a leftover an aborted run left
-/// behind.
-fn unique_suffix() -> u128 {
-    SystemTime::now()
+/// A suffix unique to one flow, dating a leftover an aborted run left
+/// behind; numbered, two flows of one binary starting in the same
+/// millisecond.
+fn unique_suffix() -> String {
+    static FLOW: AtomicU32 = AtomicU32::new(0);
+
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_millis()
+        .as_millis();
+    format!("{millis}-{}", FLOW.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Runs `body`, then `cleanup` whichever way `body` went, and only then
