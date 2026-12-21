@@ -55,9 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Made the `pim` feature enable `scram`: a build with `pim` alone failed on the SCRAM-SHA-256 refusal the binding matches.
 - Changed the `pim` envelope search to read the day of io-pim's `PimSearchDay`, which replaced `NaiveDate` in `PimSearchFilter::Date`, `AfterDate` and `BeforeDate`; the server search is unchanged.
 - Cut the capability notes to 50 characters, naming no application and no RFC.
+- Changed the `pim` envelope of a message whose `FLAGS` spell one flag twice (`\Seen` and `$seen`, or a keyword in two cases) to keep the last spelling, where it kept the first.
 
 ### Added
 
+- Added `pim::imap_pim_envelope`, the io-pim envelope of one `FETCH` row the envelope listing and search give, for an application printing the envelopes of its own `FETCH`.
 - Added `client::ImapRun` and `client::ImapRunAsync`, io-free's `Run` and `RunAsync` extended with the session and its commands by `run_traits!`, for every catalogue answering a session's requests and `NetClose` (`client::ImapRunIo`); `client::ImapBodyRun` and `ImapBodyRunAsync`, the streamed FETCHes and APPEND, for a catalogue with a body module; `client::ImapWatchRun` and `ImapWatchRunAsync`, the mailbox watch, for a catalogue with a clock and a watch module.
 - Added `client::ImapSession`, the stream a session runs on, `pre_authenticated` and whether a command lost it, and `ImapSession::run`, running a coroutine of the crate on it. `imap_session_open` closes the stream of a session failing to start.
 - Added the `body` module: `ImapMessageBody`, the slot and group of the body requests, `ImapMessageBodyRead`, the next octets of a message to append, `ImapMessageBodyIo`, `ImapMessageBodySink` and `ImapMessageBodies<S>`, the module serving the slot over a sink, which moves a body on a stream through the catalogue's net module.

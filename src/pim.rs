@@ -659,7 +659,8 @@ impl<V: ImapRunIo> PimEnvelopeList<V> for ImapPimConfig {
         let data = fetched(output, &mut errors);
 
         let envelopes = data.into_iter().rev();
-        let envelopes = envelopes.map(|(seq, items)| envelope(seq.get(), items.into_inner()));
+        let envelopes =
+            envelopes.map(|(seq, items)| imap_pim_envelope(seq.get(), items.into_inner()));
         let envelopes = Vec::from_iter(envelopes);
         sort_errors(
             &mut errors,
@@ -737,7 +738,7 @@ impl<V: ImapRunIo> PimEnvelopeSearch<V> for ImapPimConfig {
 
         let mut by_uid = BTreeMap::new();
         for (seq, items) in data {
-            let envelope = envelope(seq.get(), items.into_inner());
+            let envelope = imap_pim_envelope(seq.get(), items.into_inner());
             by_uid.insert(envelope.id.clone(), envelope);
         }
         let ids = root_message_ids(search.filter);
@@ -1320,9 +1321,14 @@ fn failed(err: ImapClientError) -> PimError {
     PimError::caused(code, &err)
 }
 
-/// The envelope of one `FETCH` row, its id the UID, else the sequence
-/// number `seq`; its header strings decoded as a message's are.
-fn envelope(seq: u32, items: Vec<MessageDataItem<'static>>) -> PimEnvelope {
+/// The envelope of one `FETCH` row (RFC 3501 section 7.4.2), as the
+/// envelope listing and search give it.
+///
+/// Its id is the `UID`, else the sequence number `seq`. Its header
+/// strings are decoded as a message's are, the markers of a group left
+/// out of its addresses. A flag spelled twice keeps its last spelling.
+/// `hasAttachment` is read off the `BODYSTRUCTURE`, `None` without one.
+pub fn imap_pim_envelope(seq: u32, items: Vec<MessageDataItem<'static>>) -> PimEnvelope {
     let mut envelope = PimEnvelope {
         id: seq.to_string(),
         ..Default::default()
@@ -1332,7 +1338,7 @@ fn envelope(seq: u32, items: Vec<MessageDataItem<'static>>) -> PimEnvelope {
         match item {
             MessageDataItem::Uid(uid) => envelope.id = uid.to_string(),
             MessageDataItem::Flags(flags) => {
-                let flags = flags.into_iter().filter_map(|flag| match flag {
+                let flags = flags.into_iter().rev().filter_map(|flag| match flag {
                     FlagFetch::Flag(flag) => Some(PimFlag::from_raw(flag.to_string())),
                     FlagFetch::Recent => None,
                 });
@@ -1780,7 +1786,7 @@ async fn outside_instants<V: ImapRunIo>(
         let output = session.run(fetch).await.map_err(failed)?.into_data("FETCH");
 
         for (seq, items) in output {
-            let envelope = envelope(seq.get(), items.into_inner());
+            let envelope = imap_pim_envelope(seq.get(), items.into_inner());
             let Ok(uid) = envelope.id.parse() else {
                 continue;
             };
@@ -1830,7 +1836,15 @@ mod tests {
     use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 
     use chrono::{DateTime, NaiveDate};
-    use imap_codec::imap_types::{core::Atom, response::Capability};
+    use imap_codec::{
+        ResponseCodec,
+        decode::Decoder,
+        imap_types::{
+            IntoStatic,
+            core::Atom,
+            response::{Capability, Data, Response},
+        },
+    };
     use io_free::{
         buffer::{Handle, ReadBuffer},
         io::Io,
@@ -1841,6 +1855,7 @@ mod tests {
     use io_pim::{
         error::{PimError, Result},
         mail::{
+            envelope::PimEnvelope,
             flag::{PimFlag, PimFlagOp, PimFlagWrite, PimFlagWriteParams},
             mailbox::{
                 PimMailboxCreate, PimMailboxCreateParams, PimMailboxDelete, PimMailboxDeleteParams,
@@ -2603,5 +2618,219 @@ mod tests {
         let (closed, lines) = hand(&[], config.session_close(IO, session));
         assert!(closed.is_ok());
         assert_eq!(vec!["<close>"], lines);
+    }
+
+    /// The envelope of an untagged `FETCH` answer.
+    fn fetched_envelope(line: &[u8]) -> PimEnvelope {
+        let (_, response) = ResponseCodec::new().decode(line).unwrap();
+        let Response::Data(Data::Fetch { seq, items }) = response else {
+            panic!("not a FETCH answer: {response:?}");
+        };
+        imap_pim_envelope(seq.get(), items.into_static().into_inner())
+    }
+
+    #[test]
+    fn an_envelope_decodes_its_header_strings_as_a_message() {
+        let envelope = fetched_envelope(
+            b"* 1 FETCH (UID 7 ENVELOPE (NIL \
+            \"=?UTF-8?Q?=F0=9F?= =?UTF-8?Q?=98=82?=\" \
+            (({24}\r\n\x93Ann\x94 =?UTF-8?Q?=C3=A9?= NIL \"a\" \"example.org\")) \
+            NIL NIL NIL NIL NIL NIL NIL))\r\n",
+        );
+
+        assert_eq!("7", envelope.id);
+        assert_eq!(Some("\u{1f602}"), envelope.subject.as_deref());
+        let from = &envelope.from[0];
+        assert_eq!(Some("\u{201c}Ann\u{201d} \u{e9}"), from.name.as_deref());
+        assert_eq!("a@example.org", from.email);
+    }
+
+    /// RFC 3501 section 7.4.2: a group lists its members alone, an empty
+    /// one none.
+    #[test]
+    fn an_envelope_group_lists_its_members_alone() {
+        let envelope = fetched_envelope(
+            b"* 1 FETCH (ENVELOPE (NIL NIL \
+            ((NIL NIL \"a\" \"x.org\")) NIL NIL \
+            ((NIL NIL \"undisclosed-recipients\" NIL)(NIL NIL NIL NIL)\
+            (NIL NIL \"Team\" NIL)(\"Bob\" NIL \"b\" \"x.org\")(NIL NIL NIL NIL)) \
+            NIL NIL NIL NIL))\r\n",
+        );
+
+        assert_eq!("1", envelope.id);
+        let to = Vec::from_iter(envelope.to.iter().map(|a| (a.name.as_deref(), &*a.email)));
+        assert_eq!(vec![(Some("Bob"), "b@x.org")], to);
+    }
+
+    /// The last of two spellings of one flag is kept, a `\Recent` dropped.
+    #[test]
+    fn a_flag_spelled_twice_keeps_its_last_spelling() {
+        let envelope = fetched_envelope(b"* 1 FETCH (FLAGS (\\Seen Work \\Recent $seen work))\r\n");
+
+        let flags = Vec::from_iter(envelope.flags.iter().map(|flag| flag.raw.as_str()));
+        assert_eq!(vec!["$seen", "work"], flags);
+    }
+
+    /// The `BODYSTRUCTURE` answers of Dovecot 2.4.5, each with whether it
+    /// marks the message as holding an attachment.
+    #[test]
+    fn an_attachment_is_read_off_the_body_structure() {
+        const TEXT: &str =
+            r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 5 0 NIL NIL NIL NIL)"#;
+        let mixed = |part: &str| format!(r#"({TEXT}{part} "mixed" ("boundary" "b") NIL NIL NIL)"#);
+        let rows = [
+            (
+                "a part disposed as attachment",
+                mixed(
+                    r#"("application" "pdf" ("name" "a.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "a.pdf")) NIL NIL)"#,
+                ),
+                true,
+            ),
+            (
+                "a single binary part without disposition",
+                String::from(
+                    r#"("application" "pdf" ("name" "a.pdf") NIL NIL "base64" 14 NIL NIL NIL NIL)"#,
+                ),
+                true,
+            ),
+            (
+                "an attached message without disposition",
+                mixed(
+                    r#"("message" "rfc822" NIL NIL NIL "7bit" 44 (NIL "inner" ((NIL NIL "c" "example.org")) ((NIL NIL "c" "example.org")) ((NIL NIL "c" "example.org")) NIL NIL NIL NIL NIL) ("text" "plain" ("charset" "us-ascii") NIL NIL "7bit" 5 0 NIL NIL NIL NIL) 3 NIL NIL NIL NIL)"#,
+                ),
+                true,
+            ),
+            (
+                "a binary part disposed inline",
+                mixed(
+                    r#"("application" "pdf" ("name" "a.pdf") NIL NIL "base64" 12 NIL ("inline" ("filename" "a.pdf")) NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "an image disposed inline",
+                String::from(
+                    r#"(("text" "html" ("charset" "utf-8") NIL NIL "7bit" 17 0 NIL NIL NIL NIL)("image" "png" NIL "<i>" NIL "base64" 12 NIL ("inline" NIL) NIL NIL) "related" ("boundary" "b") NIL NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "a text part disposed as attachment",
+                mixed(
+                    r#"("text" "csv" ("name" "a.csv" "charset" "us-ascii") NIL NIL "7bit" 3 0 NIL ("attachment" ("filename" "a.csv")) NIL NIL)"#,
+                ),
+                true,
+            ),
+            (
+                "a text body",
+                String::from(
+                    r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 7 1 NIL NIL NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "the bodies of an alternative",
+                format!(
+                    r#"({TEXT}("text" "html" ("charset" "utf-8") NIL NIL "7bit" 12 0 NIL NIL NIL NIL) "alternative" ("boundary" "b") NIL NIL NIL)"#
+                ),
+                false,
+            ),
+            (
+                "an image named by a content id",
+                String::from(
+                    r#"(("text" "html" ("charset" "utf-8") NIL NIL "7bit" 17 0 NIL NIL NIL NIL)("image" "png" NIL "<i>" NIL "base64" 12 NIL NIL NIL NIL) "related" ("boundary" "b") NIL NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "a bare image",
+                mixed(r#"("image" "png" ("name" "a.png") NIL NIL "base64" 12 NIL NIL NIL NIL)"#),
+                true,
+            ),
+            (
+                "a bare signature",
+                format!(
+                    r#"({TEXT}("application" "pgp-signature" ("name" "signature.asc") NIL NIL "7bit" 29 NIL NIL NIL NIL) "signed" ("protocol" "application/pgp-signature" "micalg" "pgp-sha256" "boundary" "b") NIL NIL NIL)"#
+                ),
+                false,
+            ),
+            (
+                "a signature disposed as attachment",
+                format!(
+                    r#"({TEXT}("application" "pkcs7-signature" ("name" "smime.p7s") NIL NIL "base64" 12 NIL ("attachment" ("filename" "smime.p7s")) NIL NIL) "signed" ("protocol" "application/pkcs7-signature" "micalg" "sha-256" "boundary" "b") NIL NIL NIL)"#
+                ),
+                false,
+            ),
+            (
+                "an attachment under a signature",
+                format!(
+                    r#"(({TEXT}("application" "pdf" ("name" "a.pdf") NIL NIL "base64" 12 NIL ("attachment" ("filename" "a.pdf")) NIL NIL) "mixed" ("boundary" "c") NIL NIL NIL)("application" "pgp-signature" ("name" "signature.asc") NIL NIL "7bit" 29 NIL NIL NIL NIL) "signed" ("protocol" "application/pgp-signature" "micalg" "pgp-sha256" "boundary" "b") NIL NIL NIL)"#
+                ),
+                true,
+            ),
+            (
+                "the parts of an encrypted message",
+                String::from(
+                    r#"(("application" "pgp-encrypted" NIL NIL NIL "7bit" 10 NIL NIL NIL NIL)("application" "octet-stream" NIL NIL NIL "7bit" 27 NIL NIL NIL NIL) "encrypted" ("protocol" "application/pgp-encrypted" "boundary" "b") NIL NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "an unknown disposition",
+                mixed(
+                    r#"("text" "plain" ("charset" "us-ascii") NIL NIL "7bit" 3 0 NIL ("x-foo" NIL) NIL NIL)"#,
+                ),
+                true,
+            ),
+            (
+                "an empty type, a Content-Type the server cannot read",
+                mixed(r#"("" "" NIL NIL NIL "base64" 12 NIL NIL NIL NIL)"#),
+                false,
+            ),
+            (
+                "a binary part without extension data",
+                String::from(r#"("application" "pdf" NIL NIL NIL "base64" 14)"#),
+                true,
+            ),
+            (
+                "a text part without extension data",
+                String::from(r#"("text" "csv" NIL NIL NIL "7bit" 3 0)"#),
+                false,
+            ),
+            (
+                "a multipart sent as a single part",
+                String::from(r#"("multipart" "mixed" NIL NIL NIL "7bit" 3)"#),
+                false,
+            ),
+            (
+                "a text body in upper case",
+                String::from(
+                    r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 7 1 NIL NIL NIL NIL)"#,
+                ),
+                false,
+            ),
+            (
+                "a binary part in upper case",
+                String::from(r#"("APPLICATION" "PDF" NIL NIL NIL "BASE64" 14 NIL NIL NIL NIL)"#),
+                true,
+            ),
+            (
+                "a binary part disposed inline in upper case",
+                String::from(
+                    r#"("APPLICATION" "PDF" NIL NIL NIL "BASE64" 14 NIL ("INLINE" NIL) NIL NIL)"#,
+                ),
+                false,
+            ),
+        ];
+
+        for (row, structure, expected) in rows {
+            let line = format!("* 1 FETCH (BODYSTRUCTURE {structure})\r\n");
+            let envelope = fetched_envelope(line.as_bytes());
+            assert_eq!(Some(expected), envelope.has_attachment, "{row}");
+        }
+        assert_eq!(
+            None,
+            fetched_envelope(b"* 1 FETCH (UID 2)\r\n").has_attachment
+        );
     }
 }

@@ -81,6 +81,16 @@ With the `pim` feature, `ImapPimConfig` (its transport, its `ImapSessionOpenOpti
 - **WHEN** `flag_write` adds them to UID 1 of `INBOX`
 - **THEN** the line written is `UID STORE 1 +FLAGS (\Seen $junk Work)`, the count is 1 and the spellings are `\seen`, `$junk` and `Work`
 
+### Requirement: The envelope of a FETCH row
+
+`pim::imap_pim_envelope` SHALL give the io-pim envelope of one `FETCH` row, the one the envelope listing and search give: its id the `UID`, else the sequence number; its subject and display names decoded as a message's header (io-pim's `pim_header_decode`); its date, `Message-ID` and `In-Reply-To` read with io-pim's header readers; the markers of a group (a `NIL` host, RFC 3501 section 7.4.2) left out of its addresses; its flags as io-pim's `pim_flags` keeps them, `\Recent` dropped and a flag spelled twice keeping its last spelling; its size the `RFC822.SIZE`; `hasAttachment` read off the `BODYSTRUCTURE` by io-pim's part rule, `None` without one.
+
+#### Scenario: A flag spelled twice
+
+- **GIVEN** the row `* 1 FETCH (FLAGS (\Seen Work \Recent $seen work))`
+- **WHEN** `imap_pim_envelope` reads it
+- **THEN** its id is `1` and its flags are `$seen` then `work`
+
 ### Requirement: SCRAM with the pim feature
 
 The `pim` feature SHALL enable `scram`, so that the binding builds without the default features. A configuration authenticating with `PimSasl::ScramSha256` SHALL hand the session an empty client nonce, which the AUTHENTICATE draws from its host's random bytes at each `session_open` (`imap_auth_scram_sha256`); a host failing to give them SHALL fail the open coded `session`, its stream closed.
