@@ -739,7 +739,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#8175b8030a90e78c188bce6152b80e8b25f81bc1"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#eed13e7b2fdeff9f4229deafa68a3a7cdf40fff4"
 dependencies = [
  "chrono",
  "io-free",
