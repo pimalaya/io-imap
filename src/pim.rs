@@ -116,10 +116,10 @@ use crate::{
 };
 
 /// Where a server matching substrings differs from whole words.
-const SUBSTRING: &str = "a substring as the server matches it, where the query matches whole words, a prefix sent as its stem and a phrase as one string; RFC 3501 asks for a case-insensitive substring, some servers (Cyrus, Fastmail) match whole words, so a prefix finds only the whole word there and a phrase its words in any order";
+const SUBSTRING: &str = "a substring, or whole words on some servers";
 
 /// What a keyword flag needs.
-const KEYWORD_PERMANENT: &str = "a keyword, kept only when the mailbox's `PERMANENTFLAGS` lists it or `\\*` (RFC 3501 section 7.1)";
+const KEYWORD_PERMANENT: &str = "kept only if `PERMANENTFLAGS` allows the keyword";
 
 /// The listing a role is read off: no counts, no alias.
 const LISTING: PimMailboxListParams<'static> = PimMailboxListParams {
@@ -324,58 +324,45 @@ impl PimCapabilities for ImapPimConfig {
         (C::Search(O::Date), Full),
         (
             C::Search(O::DateInstant),
-            Partial("on the chain of `and` from the root alone, the server comparing days"),
+            Partial("top-level `and` only, the server comparing days"),
         ),
         (
             C::Search(O::Mid),
-            Partial(
-                "exact on the chain of `and` from the root, a substring match under `or` and `not`",
-            ),
+            Partial("exact under `and`, a substring under `or` or `not`"),
         ),
         (C::Search(O::SortNewestFirst), Full),
         (C::Search(O::SortOldestFirst), Full),
         (C::Search(O::SortTitle), Full),
         (
             C::Search(O::SortSender),
-            Partial("by the mailbox of the first `From:` address (RFC 5256)"),
+            Partial("by the mailbox of the first `From:` address"),
         ),
         (
             C::Search(O::SortRelevance),
-            Not("no ranking without an index; a pimdir store's index ranks"),
+            Not("no ranking without a local index"),
         ),
-        (
-            C::EnvelopeSearch,
-            Partial(
-                "text as the server matches it: RFC 3501 asks for a case-insensitive substring, some servers (Cyrus, Fastmail) match whole words",
-            ),
-        ),
+        (C::EnvelopeSearch, Partial(SUBSTRING)),
         (C::MailboxCreate, Full),
         (C::MailboxRename, Full),
         (
             C::MailboxDelete,
-            Partial(
-                "a mailbox holding others is refused by the servers keeping inferior names (RFC 3501 section 6.3.4)",
-            ),
+            Partial("a mailbox with children refused by some servers"),
         ),
         (C::FlagsImportant, Server(KEYWORD_PERMANENT)),
         (C::FlagsJunk, Server(KEYWORD_PERMANENT)),
         (
             C::Vacation,
-            Not(
-                "IMAP holds no auto-reply; `himalaya sieve` writes a vacation script (RFC 5230), which has no date window",
-            ),
+            Not("no auto-reply; a sieve script, without dates"),
         ),
         (C::MessageAdd, Full),
         (C::MessageCopy, Full),
         (
             C::MessageRemove,
-            Server(
-                "UIDPLUS (RFC 4315) removes them; without it they are flagged `\\Deleted`, the expunge left owing",
-            ),
+            Server("needs UIDPLUS, else only flagged `\\Deleted`"),
         ),
         (
             C::MessageTrash,
-            Server("`mailbox.alias.trash`, else the mailbox the server marks `\\Trash` (RFC 6154)"),
+            Server("`mailbox.alias.trash`, else the `\\Trash` mailbox"),
         ),
         (C::FlagsAnswered, Full),
         (C::FlagsDraft, Full),

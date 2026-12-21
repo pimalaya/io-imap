@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **BREAKING**: Coded a refused authentication `secret` (`PimErrorCode::Secret`): a NO to LOGIN or to the AUTHENTICATE of a mechanism, or the error challenge of OAUTHBEARER and XOAUTH2, fails `session_open` so coded, the stream closed, where the backend yielded `PimSecretForget`.
 - Made the `pim` feature enable `scram`: a build with `pim` alone failed on the SCRAM-SHA-256 refusal the binding matches.
 - Changed the `pim` envelope search to read the day of io-pim's `PimSearchDay`, which replaced `NaiveDate` in `PimSearchFilter::Date`, `AfterDate` and `BeforeDate`; the server search is unchanged.
+- Cut the capability notes to 50 characters, naming no application and no RFC.
 
 ### Added
 
