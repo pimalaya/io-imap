@@ -590,11 +590,11 @@ fn a_keepalive_does_not_wake_the_watch() {
     assert_eq!(Some("Read"), run.next.as_deref());
 }
 
-/// A mailbox recreated while watched is read again whole: every known
-/// message handed over as removed, every message read as added, in one
-/// batch, and the watch goes on keyed on the new UIDVALIDITY.
+/// A mailbox recreated while watched is read again whole as a new
+/// baseline, nothing handed over, and the watch goes on keyed on the new
+/// UIDVALIDITY.
 #[test]
-fn a_recreated_mailbox_is_read_again() {
+fn a_recreated_mailbox_takes_a_new_baseline_silently() {
     let mut state = None;
     let steps = [
         Write("A1 EXAMINE INBOX\r\n"),
@@ -614,9 +614,8 @@ fn a_recreated_mailbox_is_read_again() {
     let run = watch(&[], &mut state, Default::default(), &steps);
 
     assert_eq!(Some("A6 IDLE\r\n"), run.next.as_deref());
-    let changes = [("removed", 1), ("added", 1), ("added", 2)];
-    assert_eq!(uids(&run.events), changes);
-    assert_eq!(1, run.batches);
+    assert!(run.events.is_empty(), "{:?}", uids(&run.events));
+    assert_eq!(0, run.batches);
 
     let state = state.expect("a state");
     assert_eq!(UID_VALIDITY + 1, state.uid_validity.get());
@@ -624,11 +623,11 @@ fn a_recreated_mailbox_is_read_again() {
     assert_eq!(state.flags, flags.into_iter().collect());
 }
 
-/// A resumed watch whose mailbox was recreated meanwhile opens, reads it
-/// again whole and goes on; on the QRESYNC path, the resync point the
-/// server names is taken once the read is complete.
+/// A resumed watch whose mailbox was recreated meanwhile opens, takes a
+/// new baseline silently and goes on; on the QRESYNC path, the resync
+/// point the server names is taken once the read is complete.
 #[test]
-fn a_resumed_watch_on_a_recreated_mailbox_reads_it_again() {
+fn a_resumed_watch_on_a_recreated_mailbox_takes_a_new_baseline() {
     let mut state = known(0, &[(1, Vec::new())]);
     let steps = [
         Write("A1 EXAMINE INBOX\r\n"),
@@ -640,8 +639,10 @@ fn a_resumed_watch_on_a_recreated_mailbox_reads_it_again() {
 
     assert!(run.opened);
     assert_eq!(Some("A3 IDLE\r\n"), run.next.as_deref());
-    assert_eq!(uids(&run.events), [("removed", 1), ("added", 5)]);
-    assert_eq!(UID_VALIDITY + 1, state.as_ref().unwrap().uid_validity.get());
+    assert!(run.events.is_empty(), "{:?}", uids(&run.events));
+    let resumed = state.as_ref().unwrap();
+    assert_eq!(UID_VALIDITY + 1, resumed.uid_validity.get());
+    assert_eq!(vec![uid(5)], Vec::from_iter(resumed.flags.keys().copied()));
 
     let mut state = known(42, &[(1, Vec::new())]);
     let recreated = format!(
@@ -661,7 +662,7 @@ fn a_resumed_watch_on_a_recreated_mailbox_reads_it_again() {
     ];
     let run = watch(QRESYNC, &mut state, Default::default(), &steps);
 
-    assert_eq!(uids(&run.events), [("removed", 1), ("added", 5)]);
+    assert!(run.events.is_empty(), "{:?}", uids(&run.events));
     let state = state.expect("a state");
     assert_eq!(UID_VALIDITY + 1, state.uid_validity.get());
     assert_eq!(7, state.highest_mod_seq);

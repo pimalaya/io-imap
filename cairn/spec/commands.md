@@ -79,13 +79,13 @@ The body requests (`ImapMessageBodyStart`, `ImapMessageBodyChunk`, `ImapMessageB
 
 ### Requirement: A watch hands its events to a module
 
-`ImapMailboxWatchEmit` and `ImapMailboxWatchOpen` SHALL route to one slot, `watch::ImapMailboxWatch`, the group holding them, served by a module of the application; the clock requests go to the catalogue's time module.
+A watch run through `ImapWatchRun` SHALL emit its `ImapMailboxWatchEvent`s to the events module of the application's catalogue (an `events:` line of io-free's `app!` taking `ImapMailboxWatchEvent`), asking no slot of its own; the clock requests go to the catalogue's time module.
 
 #### Scenario: A resumed polling watch
 
 - **GIVEN** a state knowing UID 1, and a mailbox now holding UIDs 1 and 2
 - **WHEN** a polling watch runs on a catalogue whose time module interrupts every sleep
-- **THEN** the watch module is told the mailbox open and gets the addition of UID 2, the time module was asked one sleep, and the watch returns no IDLE
+- **THEN** the events module gets `Opened`, then the addition of UID 2, the time module was asked one sleep, and the watch returns no IDLE
 
 ### Requirement: The streamed APPEND announces the length it streams
 

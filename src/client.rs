@@ -122,6 +122,7 @@ impl ImapSession {
 
     /// Marks the session lost: a command interrupted, or an IDLE left
     /// running, leaves the stream out of step.
+    #[cfg(feature = "pim")]
     pub(crate) fn lose(&mut self) {
         self.lost = true;
     }

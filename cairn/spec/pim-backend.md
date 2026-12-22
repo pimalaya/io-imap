@@ -100,3 +100,13 @@ The `pim` feature SHALL enable `scram`, so that the binding builds without the d
 - **GIVEN** a build with `--no-default-features --features pim`
 - **WHEN** the crate compiles
 - **THEN** it compiles, the SCRAM-SHA-256 refusal matched by `session_open` being in scope
+
+### Requirement: The binding watches a mailbox
+
+`ImapPimConfig` SHALL implement io-pim's `PimWatch` with `type Cursor = ImapMailboxWatchState`, its options' `idle_timeout` taken from `PimWatchParams::idle` and its poll interval from `PimWatchParams::poll`. Without IDLE on the server and without a poll interval, it SHALL fail coded `unsupported`. It SHALL emit `PimEvent::Session(Watching)` for the opening and `PimEvent::Changes` for each batch, keyed by UID, flags as `PimFlag::from_raw` of their IMAP spelling. An interrupted wait or command SHALL end it with `Ok`, the session marked lost after an interrupted IDLE; a failure the network caused SHALL be coded `disconnected`. A session connect or start the network failed SHALL be coded `disconnected` rather than `session`.
+
+#### Scenario: No IDLE and no poll
+
+- **GIVEN** a session whose capabilities lack `IDLE`
+- **WHEN** `watch` runs without a poll interval
+- **THEN** it fails coded `unsupported` without writing a line

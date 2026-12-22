@@ -1102,9 +1102,10 @@ where
     type Cursor = ImapMailboxWatchState;
 
     /// Watches the mailbox, a role other than the inbox read off the
-    /// listing, with IDLE (RFC 2177), or re-reads it every `poll`; the
-    /// changes are keyed by UID. Without IDLE on the server and without
-    /// `poll`, `unsupported`.
+    /// listing, with IDLE (RFC 2177) renewed every `idle` (the watch's
+    /// default when `None`), or re-reads it every `poll`; the changes are
+    /// keyed by UID. Without IDLE on the server and without `poll`,
+    /// `unsupported`.
     ///
     /// An interrupted wait ends the watch, the session lost so that it is
     /// closed rather than reused while still idling; so does a read
@@ -1127,8 +1128,8 @@ where
         let mailbox = parse_mailbox(&name)?;
         let capability = session.capability.clone();
         let opts = ImapMailboxWatchOptions {
+            idle_timeout: params.idle,
             poll: params.poll,
-            ..Default::default()
         };
 
         let watch = imap_mailbox_watch(
@@ -2990,6 +2991,7 @@ mod tests {
         let params = PimWatchParams {
             collection: "INBOX",
             poll: None,
+            idle: None,
         };
         let io = Io::<Watching>::new();
         let watch = pin!(config.watch(io, session, &params, cursor));

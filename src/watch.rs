@@ -32,8 +32,8 @@
 //! complete re-read; the watch then resyncs from it with QRESYNC.
 //!
 //! Both paths re-EXAMINE before resyncing. A mailbox recreated meanwhile
-//! (its UIDVALIDITY changed) is read again whole: every known message is
-//! handed over as removed, every message read as added, and the watch
+//! (its UIDVALIDITY changed) is read again whole as a new baseline, with
+//! no change handed over, its UIDs naming other messages, and the watch
 //! goes on keyed on the new UIDVALIDITY.
 //!
 //! What the watch knows of its mailbox lives with the caller, lent to
@@ -409,9 +409,9 @@ pub struct ImapMailboxWatchOptions {
 /// `state` is what the watch knows of its mailbox. Given `None`, the watch
 /// takes a baseline and sets it, emitting no change; given the state a
 /// previous watch of the same mailbox left, it starts at the resync
-/// instead and emits what changed since, the whole mailbox read again
-/// when it was recreated meanwhile. Each batch is applied to it once
-/// emitted, with no suspension between the two, so however the watch
+/// instead and emits what changed since, or takes a new baseline, emitting
+/// nothing, when it was recreated meanwhile. Each batch is applied to it
+/// once emitted, with no suspension between the two, so however the watch
 /// ends, `state` accounts for every change handed over, ready to resume
 /// from.
 ///
@@ -663,9 +663,9 @@ impl<E> Watch<'_, E> {
         }
     }
 
-    /// Reads a mailbox recreated since `known` was taken: every known
-    /// message is handed over as removed and every message read as added,
-    /// in one batch, after which `known` is keyed on `uid_validity`.
+    /// Reads a mailbox recreated since `known` was taken as a new baseline,
+    /// handing nothing over: its UIDs name other messages, so no change
+    /// can be told. `known` is then keyed on `uid_validity`.
     async fn rebase<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,
         io: Io<V>,
@@ -673,13 +673,14 @@ impl<E> Watch<'_, E> {
         uid_validity: NonZeroU32,
         named: Option<u64>,
     ) -> Result<(), ImapMailboxWatchError> {
-        debug!("mailbox recreated, reading it again");
+        debug!("mailbox recreated, taking a new baseline");
         trace!("uid_validity: {} → {uid_validity}", known.uid_validity);
 
         let (snapshot, complete) = self.snapshot(io).await?;
-        let mut deltas: Vec<_> = known.flags.keys().map(|uid| Delta::removed(*uid)).collect();
-        deltas.extend(snapshot_deltas(&BTreeMap::new(), snapshot, complete));
-        self.hand_over(io, known, deltas).await;
+        known.flags = snapshot
+            .into_iter()
+            .map(|(uid, items)| (uid, extract_uid_flags(&items).1))
+            .collect();
 
         known.uid_validity = uid_validity;
         known.highest_mod_seq = 0;

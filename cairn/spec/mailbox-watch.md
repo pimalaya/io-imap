@@ -69,7 +69,7 @@ The watcher SHALL read the UIDs and flags of its mailbox with `UID FETCH 1:* (UI
 
 ### Requirement: A watch resumes from the state of a previous one
 
-A watch SHALL hand out what it knows of its mailbox once its baseline is taken: the UIDVALIDITY, the QRESYNC resync point and the flags of every known message by UID. A watch given such a state SHALL skip the baseline and start at the resync step, emitting what changed since, and end with `UidValidityChanged` when the mailbox was recreated meanwhile.
+A watch SHALL hand out what it knows of its mailbox once its baseline is taken: the UIDVALIDITY, the QRESYNC resync point and the flags of every known message by UID. A watch given such a state SHALL skip the baseline and start at the resync step, emitting what changed since. A watch finding its mailbox recreated (its UIDVALIDITY changed), resumed or between two resyncs, SHALL read it again whole as a new baseline and emit no change for it, its UIDs naming other messages; its state SHALL then be keyed on the new UIDVALIDITY, its resync point the HIGHESTMODSEQ that EXAMINE named once the re-read was complete, else none.
 
 #### Scenario: Resumed without QRESYNC
 
@@ -80,6 +80,16 @@ A watch SHALL hand out what it knows of its mailbox once its baseline is taken: 
 
 - **WHEN** a watch is resumed from UIDVALIDITY 1700 and resync point 42
 - **THEN** after an ENABLE answered with `* ENABLED QRESYNC` it writes `EXAMINE INBOX (QRESYNC (1700 42))`, and emits what the reply reports
+
+#### Scenario: Recreated between two resyncs
+
+- **WHEN** a watch knowing UIDs 1 and 2 under UIDVALIDITY 1700 is woken and its EXAMINE announces UIDVALIDITY 1701
+- **THEN** it emits nothing, and its state holds the UIDs it re-read under 1701
+
+#### Scenario: Recreated while no watch ran
+
+- **WHEN** a watch resumed from UIDVALIDITY 1700 reads an EXAMINE announcing 1701
+- **THEN** it opens, emits no change, and its state holds the UIDs it read under 1701
 
 ### Requirement: An incomplete listing removes nothing
 
@@ -122,22 +132,17 @@ A whole-mailbox re-read whose FETCH skipped a line for not decoding, recovered a
 
 ### Requirement: A watch tells when its mailbox is open
 
-A watch SHALL ask `ImapMailboxWatchOpen` once, when an EXAMINE of the watch succeeds and passes its checks (UIDVALIDITY present, UIDVALIDITY unchanged on a resume), and never before. An ENABLE alone SHALL NOT open the watch.
+A watch SHALL emit `ImapMailboxWatchEvent::Opened`, mapped by its caller, once, when an EXAMINE of the watch succeeds and passes its checks (a UIDVALIDITY present), and never before. An ENABLE alone SHALL NOT open the watch.
 
 #### Scenario: Examined
 
 - **WHEN** a watch reads the `OK` of its EXAMINE, with a UIDVALIDITY
-- **THEN** it asks `ImapMailboxWatchOpen` before it writes its baseline FETCH
+- **THEN** it emits `Opened` before it writes its baseline FETCH
 
 #### Scenario: Refused
 
 - **WHEN** a watch, new or resumed, with or without QRESYNC, reads `NO` to its EXAMINE
-- **THEN** it fails with `Examine` without asking `ImapMailboxWatchOpen`
-
-#### Scenario: Recreated mailbox
-
-- **WHEN** a resumed watch reads an EXAMINE announcing another UIDVALIDITY
-- **THEN** it fails with `UidValidityChanged` without asking `ImapMailboxWatchOpen`
+- **THEN** it fails with `Examine` without emitting `Opened`
 
 ### Requirement: Only what ENABLED lists is enabled
 
@@ -191,3 +196,13 @@ On the QRESYNC path, an EXAMINE naming no HIGHESTMODSEQ (a mailbox never written
 
 - **WHEN** the first QRESYNC after a resync point was adopted reports a message with the flags the re-read already handed over
 - **THEN** nothing is emitted for it
+
+### Requirement: The watch emits through io.emit
+
+The watch SHALL ask its host for no request of its own beyond an IDLE's and a sleep: it SHALL emit through `io.emit`, never suspended by it, what the function `emit` its caller gives makes of each `ImapMailboxWatchEvent`, `Opened` once then one `Changes` per resync that found any, each batch applied to the state once emitted.
+
+#### Scenario: Events mapped by the caller
+
+- **GIVEN** a watch run with `emit` mapping each event to an application's own
+- **WHEN** its baseline is taken and a resync finds UID 3 added
+- **THEN** the host receives the mapping of `Opened`, then of `Changes([EnvelopeAdded 3])`, and no request to answer for either
