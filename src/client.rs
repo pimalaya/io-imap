@@ -30,6 +30,7 @@
 pub mod error;
 
 use core::{
+    convert,
     future::Future,
     num::{NonZeroU32, NonZeroU64},
 };
@@ -117,6 +118,12 @@ impl ImapSession {
     /// Whether an earlier command lost the connection.
     pub fn is_lost(&self) -> bool {
         self.lost
+    }
+
+    /// Marks the session lost: a command interrupted, or an IDLE left
+    /// running, leaves the stream out of step.
+    pub(crate) fn lose(&mut self) {
+        self.lost = true;
     }
 
     /// Runs `command` on the session: refused unwritten once the session
@@ -612,19 +619,21 @@ run_traits! {
 
 run_traits! {
     /// The IMAP mailbox watch, run blocking on a catalogue whose modules
-    /// serve the clock and the [`ImapMailboxWatch`] requests.
+    /// serve the clock and whose events module takes the
+    /// [`ImapMailboxWatchEvent`]s.
     pub trait ImapWatchRun;
 
     /// The IMAP mailbox watch, run as futures on a catalogue whose modules
-    /// serve the clock and the [`ImapMailboxWatch`] requests.
+    /// serve the clock and whose events module takes the
+    /// [`ImapMailboxWatchEvent`]s.
     pub trait ImapWatchRunAsync;
 
-    vocab: ImapMailboxWatchIo;
+    vocab: ImapMailboxWatchEmitIo;
 
     |io|
 
     /// Watches `mailbox` until the catalogue interrupts its wait, each
-    /// change handed to the watch module (see
+    /// event handed to the events module (see
     /// [`imap_mailbox_watch`](crate::watch::imap_mailbox_watch)).
     ///
     /// `state` is lent from watch to watch, to resume from. The session is
@@ -636,7 +645,15 @@ run_traits! {
         state: &mut Option<ImapMailboxWatchState>,
         opts: ImapMailboxWatchOptions,
     ) -> Result<Option<ImapIdling>, ImapClientError> {
-        session.run(imap_mailbox_watch(io, session.handle, capability, mailbox, state, opts))
+        session.run(imap_mailbox_watch(
+            io,
+            session.handle,
+            capability,
+            mailbox,
+            state,
+            opts,
+            convert::identity,
+        ))
     }
 }
 

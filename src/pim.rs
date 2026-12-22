@@ -11,7 +11,7 @@
 //! with `NOOP` and closes it with `LOGOUT` (`PimSessionOpen`); a session a
 //! failure lost is never reopened, its commands failing.
 
-use core::{num::NonZeroU32, str};
+use core::{error::Error, num::NonZeroU32, str};
 
 use alloc::{
     boxed::Box,
@@ -37,8 +37,8 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::{buffer::Handle, io::Io};
-use io_net::NetAsk;
+use io_free::{buffer::Handle, io::Io, vocab::Emits};
+use io_net::{NetAsk, NetError};
 use io_pim::{
     capability::{
         PimCapabilities, PimCapability as C, PimSearchOption as O,
@@ -74,6 +74,7 @@ use io_pim::{
     },
     sasl::PimSasl,
     session::{PimBackend, PimSession, PimSessionOpen},
+    watch::{PimChange, PimEvent, PimWatch, PimWatchParams, PimWatchSession},
 };
 use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
@@ -112,6 +113,10 @@ use crate::{
     session::{
         ImapSessionOpenError, ImapSessionOpenOptions, ImapSessionTransport, imap_session_connect,
         imap_session_start,
+    },
+    watch::{
+        ImapMailboxWatchChange, ImapMailboxWatchEvent, ImapMailboxWatchIo, ImapMailboxWatchOptions,
+        ImapMailboxWatchState, imap_mailbox_watch,
     },
 };
 
@@ -236,7 +241,14 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
             ) => Some(sasl.creds(secret, host, *port)),
         };
 
-        let session = |err: ImapSessionOpenError| PimError::caused(PimErrorCode::Session, &err);
+        let session = |err: ImapSessionOpenError| {
+            let err = ImapClientError::from(err);
+            let code = match err.is_connection_lost() {
+                true => PimErrorCode::Disconnected,
+                false => PimErrorCode::Session,
+            };
+            PimError::caused(code, &err)
+        };
         let handle = imap_session_connect(io, transport, opts)
             .await
             .map_err(session)?;
@@ -1081,6 +1093,119 @@ impl<V: ImapRunIo> PimMessageTrash<V> for ImapPimConfig {
     }
 }
 
+impl<V> PimWatch<V> for ImapPimConfig
+where
+    V: ImapRunIo + ImapMailboxWatchIo + Emits<PimEvent>,
+{
+    /// What the watch knows of the mailbox: its UIDVALIDITY, its resync
+    /// point and the flags of every message.
+    type Cursor = ImapMailboxWatchState;
+
+    /// Watches the mailbox, a role other than the inbox read off the
+    /// listing, with IDLE (RFC 2177), or re-reads it every `poll`; the
+    /// changes are keyed by UID. Without IDLE on the server and without
+    /// `poll`, `unsupported`.
+    ///
+    /// An interrupted wait ends the watch, the session lost so that it is
+    /// closed rather than reused while still idling; so does a read
+    /// interrupted in the middle of a command. A failure the network
+    /// caused is coded `disconnected`.
+    async fn watch(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        params: &PimWatchParams<'_>,
+        cursor: &mut Option<ImapMailboxWatchState>,
+    ) -> Result<()> {
+        let idles = session.capability.contains(&Capability::Idle);
+        if !idles && params.poll.is_none() {
+            let text = "IMAP server without IDLE, watch it with a poll interval";
+            return Err(PimError::new(PimErrorCode::Unsupported, text));
+        }
+
+        let name = self.resolve(io, session, params.collection).await?;
+        let mailbox = parse_mailbox(&name)?;
+        let capability = session.capability.clone();
+        let opts = ImapMailboxWatchOptions {
+            poll: params.poll,
+            ..Default::default()
+        };
+
+        let watch = imap_mailbox_watch(
+            io,
+            session.handle,
+            &capability,
+            mailbox,
+            cursor,
+            opts,
+            pim_event,
+        );
+
+        match session.run(watch).await {
+            Ok(Some(_)) => {
+                debug!("watch interrupted while idling, dropping the session");
+                session.lose();
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) if interrupted(&err) => {
+                debug!("watch interrupted in a command, dropping the session");
+                Ok(())
+            }
+            Err(err) => Err(refused(io, session, &name, err).await),
+        }
+    }
+}
+
+/// The PIM event of a watch event: its opening reads as watching, its
+/// changes keyed by UID.
+fn pim_event(event: ImapMailboxWatchEvent) -> PimEvent {
+    let changes = match event {
+        ImapMailboxWatchEvent::Opened => return PimEvent::Session(PimWatchSession::Watching),
+        ImapMailboxWatchEvent::Changes(changes) => changes,
+    };
+
+    let flags = |flags: Vec<Flag<'static>>| {
+        let flags = flags.into_iter();
+        flags
+            .map(|flag| PimFlag::from_raw(flag.to_string()))
+            .collect()
+    };
+
+    let changes = changes.into_iter().map(|change| match change {
+        ImapMailboxWatchChange::EnvelopeAdded { uid, .. } => PimChange::Added(uid.to_string()),
+        ImapMailboxWatchChange::EnvelopeRemoved { uid } => PimChange::Removed(uid.to_string()),
+        ImapMailboxWatchChange::FlagsAdded { uid, flags: added } => PimChange::FlagsAdded {
+            id: uid.to_string(),
+            flags: flags(added),
+        },
+        ImapMailboxWatchChange::FlagsRemoved {
+            uid,
+            flags: removed,
+        } => PimChange::FlagsRemoved {
+            id: uid.to_string(),
+            flags: flags(removed),
+        },
+    });
+
+    PimEvent::Changes(changes.collect())
+}
+
+/// Whether the host interrupted a read of `err`'s command.
+fn interrupted(err: &ImapClientError) -> bool {
+    let mut source: Option<&(dyn Error + 'static)> = Some(err);
+
+    while let Some(err) = source {
+        if let Some(NetError::Interrupted) = err.downcast_ref() {
+            return true;
+        }
+
+        source = err.source();
+    }
+
+    false
+}
+
 /// The IMAP flag of a flag: a system flag, else its keyword as
 /// [`imap_messages_keyword`] makes it.
 fn flag(flag: &PimFlag) -> Flag<'static> {
@@ -1307,11 +1432,13 @@ async fn delimiter<V: ImapRunIo>(io: Io<V>, session: &mut ImapSession) -> Result
     Ok(delimiter.map(|delimiter| delimiter.inner()))
 }
 
-/// A command that failed, its causes kept: `permission-denied` on
-/// `NOPERM`, `quota-exceeded` on `OVERQUOTA` (RFC 5530 section 3), else
-/// `backend`.
+/// A command that failed, its causes kept: `disconnected` when it lost the
+/// connection (the stream ended, the network failed, a timeout), else
+/// `permission-denied` on `NOPERM`, `quota-exceeded` on `OVERQUOTA` (RFC
+/// 5530 section 3), else `backend`.
 fn failed(err: ImapClientError) -> PimError {
     let code = match err.status().and_then(|status| status.code.as_ref()) {
+        _ if err.is_connection_lost() => PimErrorCode::Disconnected,
         Some(Code::Other(code)) if code.inner().eq_ignore_ascii_case(b"NOPERM") => {
             PimErrorCode::PermissionDenied
         }
@@ -1831,9 +1958,9 @@ fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZer
 
 #[cfg(test)]
 mod tests {
-    use core::{future::Future, pin::pin};
+    use core::{future::Future, pin::pin, time::Duration};
 
-    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
 
     use chrono::{DateTime, NaiveDate};
     use imap_codec::{
@@ -1851,7 +1978,7 @@ mod tests {
         pump::{Pump, PumpState},
         vocab,
     };
-    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_net::{NetAnswer, NetError, NetOutput, NetRead, NetYield};
     use io_pim::{
         error::{PimError, Result},
         mail::{
@@ -1873,8 +2000,10 @@ mod tests {
         },
         sasl::PimSasl,
         session::{PimSession, PimSessionOpen},
+        watch::{PimChange, PimEvent, PimWatch, PimWatchParams},
     };
     use io_random::RandomBytes;
+    use io_time::{TimeNow, TimeSleep};
     use secrecy::SecretString;
 
     use crate::{
@@ -1882,6 +2011,7 @@ mod tests {
         coroutine::IMAP_TAG_LEN,
         pim::*,
         session::{ImapSessionOpenOptions, ImapSessionTransport},
+        watch::ImapMailboxWatchState,
     };
 
     vocab! {
@@ -2588,17 +2718,21 @@ mod tests {
         assert_eq!(Some("<close>"), lines.last().map(String::as_str));
     }
 
-    /// A start failing other than by a refusal, a command rejected or the
-    /// stream ending before the greeting, keeps the `session` code.
+    /// A start failing other than by a refusal, a command rejected, keeps
+    /// the `session` code; the stream ending before the greeting is coded
+    /// `disconnected`.
     #[test]
-    fn a_failed_start_fails_coded_session() {
-        for reads in [[GREETING, "A1 BAD unexpected\r\n"].as_slice(), &[]] {
+    fn a_failed_start_fails_coded_session_or_disconnected() {
+        for (reads, code) in [
+            ([GREETING, "A1 BAD unexpected\r\n"].as_slice(), "session"),
+            (&[], "disconnected"),
+        ] {
             let secret = Some(SecretString::from("pass"));
             let (opened, lines) = hand(reads, plain().session_open(IO, secret));
             let Err(err) = opened else {
                 panic!("a failed start opened a session");
             };
-            assert_eq!("session", err.code.name());
+            assert_eq!(code, err.code.name());
             assert_eq!(Some("<close>"), lines.last().map(String::as_str));
         }
     }
@@ -2832,5 +2966,142 @@ mod tests {
             None,
             fetched_envelope(b"* 1 FETCH (UID 2)\r\n").has_attachment
         );
+    }
+
+    vocab! {
+        Watching, WatchingYield, WatchingOutput {
+            Net(group io_net::net_group),
+            Random(RandomBytes),
+            Now(TimeNow),
+            Sleep(TimeSleep),
+        }
+        events: PimEvent
+    }
+
+    /// Watches INBOX on `session` over [`Watching`], each read answered
+    /// with the next of `reads`, then interrupted: its output, the lines
+    /// it wrote and the events it emitted, each named.
+    fn watched(
+        session: &mut ImapSession,
+        reads: &[&str],
+        cursor: &mut Option<ImapMailboxWatchState>,
+    ) -> (Result<()>, Vec<String>, Vec<String>) {
+        let (config, _) = backend(&[]);
+        let params = PimWatchParams {
+            collection: "INBOX",
+            poll: None,
+        };
+        let io = Io::<Watching>::new();
+        let watch = pin!(config.watch(io, session, &params, cursor));
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Watching, _, _>::new(watch, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter().map(|read| read.as_bytes()));
+        let (mut written, mut events, mut tags) = (Vec::new(), Vec::new(), 0u64);
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume_with(|event| events.push(named(event))) {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                WatchingYield::Random(len) => {
+                    tags += 1;
+                    assert_eq!(IMAP_TAG_LEN, len, "a binding draws tags only");
+                    answer.reply(WatchingOutput::Random(Ok(tags.to_be_bytes().to_vec())));
+                }
+                WatchingYield::Now(()) => answer.reply(WatchingOutput::Now(Duration::ZERO)),
+                WatchingYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(WatchingOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                WatchingYield::Net(NetYield::Read(params)) => match reads.pop_front() {
+                    Some(chunk) => {
+                        let spare = answer.spare(params.handle).expect("read buffer full");
+                        spare[..chunk.len()].copy_from_slice(chunk);
+                        answer.filled(params.handle, chunk.len());
+                    }
+                    None => answer.fail::<NetRead>(NetError::Interrupted),
+                },
+                _ => panic!("a watch asks no other request"),
+            }
+        };
+
+        let written = String::from_utf8(written).unwrap();
+        let lines = written.lines().map(String::from).collect();
+        (output, lines, events)
+    }
+
+    fn named(event: PimEvent) -> String {
+        match event {
+            PimEvent::Session(session) => format!("{session:?}"),
+            PimEvent::Changes(changes) => {
+                let changes = changes.iter().map(|change| match change {
+                    PimChange::Added(id) => format!("+{id}"),
+                    PimChange::Removed(id) => format!("-{id}"),
+                    PimChange::Edited(id) => format!("~{id}"),
+                    PimChange::FlagsAdded { id, flags } => format!("{id}+{}", flags[0].raw),
+                    PimChange::FlagsRemoved { id, flags } => format!("{id}-{}", flags[0].raw),
+                });
+                changes.collect::<Vec<_>>().join(" ")
+            }
+        }
+    }
+
+    fn examined(tag: &str) -> String {
+        format!(
+            "* 1 EXISTS\r\n\
+             * OK [UIDVALIDITY 7] uid validity\r\n\
+             {tag} OK [READ-ONLY] EXAMINE completed\r\n"
+        )
+    }
+
+    /// An arrival reaches the application as a PIM change keyed by UID,
+    /// the opening as watching; an IDLE the host interrupts ends the
+    /// watch, the session lost so that it is closed rather than reused.
+    #[test]
+    fn a_watch_emits_pim_changes_and_ends_when_interrupted() {
+        let (_, mut session) = backend(&["IDLE"]);
+        let mut cursor = None;
+        let reads = [
+            examined("A1"),
+            String::from("* 1 FETCH (UID 1 FLAGS ())\r\nA2 OK done\r\n"),
+            String::from("+ idling\r\n"),
+            String::from("* 2 EXISTS\r\n"),
+            String::from("A3 OK IDLE terminated\r\n"),
+            examined("A4"),
+            String::from("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"),
+            String::from("* 2 FETCH (UID 2 FLAGS ())\r\nA5 OK done\r\n"),
+            String::from("+ idling\r\n"),
+        ];
+        let reads: Vec<_> = reads.iter().map(String::as_str).collect();
+        let (output, lines, events) = watched(&mut session, &reads, &mut cursor);
+
+        assert!(output.is_ok(), "{output:?}");
+        assert_eq!(["Watching", "1+\\Seen +2"], events[..]);
+        assert_eq!(Some("A6 IDLE"), lines.last().map(String::as_str));
+        assert!(session.is_lost());
+        assert_eq!(2, cursor.unwrap().flags.len());
+    }
+
+    /// The stream ending in a command fails the watch `disconnected`.
+    #[test]
+    fn a_watch_losing_its_stream_fails_disconnected() {
+        let (_, mut session) = backend(&["IDLE"]);
+        let (output, _, events) = watched(&mut session, &[""], &mut None);
+
+        assert_eq!("disconnected", output.unwrap_err().code.name());
+        assert!(events.is_empty());
+        assert!(session.is_lost());
+    }
+
+    /// A server without IDLE is watched only with a poll interval.
+    #[test]
+    fn a_watch_without_idle_nor_poll_is_unsupported() {
+        let (_, mut session) = backend(&[]);
+        let (output, lines, _) = watched(&mut session, &[], &mut None);
+
+        assert_eq!("unsupported", output.unwrap_err().code.name());
+        assert!(lines.is_empty());
     }
 }

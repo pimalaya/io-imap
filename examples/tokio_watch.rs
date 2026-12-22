@@ -4,12 +4,13 @@
 //! instead of a polled flag.
 //!
 //! [`imap_mailbox_watch`] asks requests beyond the
-//! [`Imap`](io_imap::coroutine::Imap) vocabulary (the clock, its events,
-//! its opening): how events reach the application and how the watch winds
-//! down are the consumer's decisions, not the crate's. This file makes
-//! one set of them, pumping by hand over a vocabulary of its own so that
-//! one host loop answers the whole program: the session opening, the
-//! watch, and the DONE ending its IDLE, chained in one `async` block.
+//! [`Imap`](io_imap::coroutine::Imap) vocabulary (the clock) and emits
+//! events (its opening, its changes): how they reach the application and
+//! how the watch winds down are the consumer's decisions, not the crate's.
+//! This file makes one set of them, pumping by hand over a vocabulary of
+//! its own so that one host loop answers the whole program: the session
+//! opening, the watch, and the DONE ending its IDLE, chained in one
+//! `async` block, the events printed as the pump hands them over.
 //!
 //! The watch owns no stop flag: the host ends it by interrupting the
 //! pending read. A blocking read cannot be cancelled, so a blocking host
@@ -35,7 +36,7 @@
 //!
 //! Ctrl-C winds the watcher down.
 
-use std::{env, error::Error, io, pin::pin, sync::Arc, time::Duration};
+use std::{convert, env, error::Error, io, pin::pin, sync::Arc, time::Duration};
 
 use io_free::{buffer::*, io::*, pump::*, vocab};
 use io_imap::{rfc2177::idle::imap_idle_done, session::*, types::mailbox::Mailbox, watch::*};
@@ -63,9 +64,8 @@ vocab! {
         Random(RandomBytes),
         Now(TimeNow),
         Sleep(TimeSleep),
-        Emit(ImapMailboxWatchEmit),
-        Open(ImapMailboxWatchOpen),
     }
+    events: ImapMailboxWatchEvent
 }
 
 /// Read buffer, sized for line-oriented protocol traffic; it grows when
@@ -112,7 +112,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         let mut state = None;
         let opts = ImapMailboxWatchOptions::default();
-        let watch = imap_mailbox_watch(io, handle, &data.capability, mailbox, &mut state, opts);
+        let caps = &data.capability;
+        let emit = convert::identity;
+        let watch = imap_mailbox_watch(io, handle, caps, mailbox, &mut state, opts, emit);
 
         if let Some(idling) = watch.await? {
             imap_idle_done(io, handle, idling).await?;
@@ -130,7 +132,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let missing = || String::from("IMAP session yielded I/O before connecting");
 
     let output = loop {
-        let (request, mut answer) = match pump.resume() {
+        let printed = |event| match event {
+            ImapMailboxWatchEvent::Opened => println!("watching, Ctrl-C to stop"),
+            ImapMailboxWatchEvent::Changes(changes) => println!("{changes:?}"),
+        };
+        let (request, mut answer) = match pump.resume_with(printed) {
             PumpState::Yielded { request, answer } => (request, answer),
             PumpState::Complete(output) => break output,
         };
@@ -187,14 +193,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 };
 
                 answer.reply(AppOutput::Sleep(slept));
-            }
-            AppYield::Emit(event) => {
-                println!("{event:?}");
-                answer.reply(AppOutput::Emit(()));
-            }
-            AppYield::Open(()) => {
-                println!("watching, Ctrl-C to stop");
-                answer.reply(AppOutput::Open(()));
             }
         }
     };

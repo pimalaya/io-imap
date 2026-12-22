@@ -92,14 +92,14 @@ url = { version = "2.2", default-features = false, optional = true }
 [patch.crates-io]
 io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
 io-env-std = { git = "https://github.com/pimalaya/io-env-std", branch = "master" }
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-free.path = "../io-free"
 io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
 io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
 io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-pim.path = "../io-pim"
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
 io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
 io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }

@@ -126,8 +126,10 @@
 //!
 //! [`watch::imap_mailbox_watch`] chains ENABLE QRESYNC, EXAMINE
 //! (CONDSTORE), a FETCH baseline, then an IDLE wake loop with EXAMINE
-//! (QRESYNC) delta pulls, handing UID-keyed added, changed and removed
-//! events to its host. Against a server without QRESYNC, or whose
+//! (QRESYNC) delta pulls, emitting UID-keyed added, changed and removed
+//! changes as io-free events, each mapped by its caller to the event it
+//! declares (io-pim's watch maps them to its own). Against a server
+//! without QRESYNC, or whose
 //! ENABLED does not list it, it re-reads the whole mailbox on each wake
 //! and diffs the same baseline locally, so the events are the same and
 //! only the cost differs. The connection is dedicated; the host ends the
@@ -143,8 +145,9 @@
 //! blocking or as `Send` futures: [`client::ImapRun`] opens a session and
 //! runs its commands, [`client::ImapBodyRun`] streams message bodies
 //! through the catalogue's [`body`] module, and
-//! [`client::ImapWatchRun`] watches a mailbox, its events handed to the
-//! catalogue's module of the [`watch::ImapMailboxWatch`] slot.
+//! [`client::ImapWatchRun`] watches a mailbox, its events
+//! ([`watch::ImapMailboxWatchEvent`]) handed to the catalogue's events
+//! module.
 //!
 //! An [`client::ImapSession`] passes from command to command: the stream
 //! the session opened, and whether a command lost it, after which every

@@ -51,7 +51,7 @@ use io_imap::{
         sequence::{SeqOrUid, SequenceSet},
         status::StatusDataItemName,
     },
-    watch::{ImapMailboxWatchEvent, ImapMailboxWatchOptions, ImapMailboxWatchState},
+    watch::{ImapMailboxWatchChange, ImapMailboxWatchOptions, ImapMailboxWatchState},
 };
 use io_net::NetAsk;
 use io_net_std::view::NetView;
@@ -109,64 +109,48 @@ pub mod body {
     pub type Slot = ImapMessageBody;
 }
 
-/// The watch module: every event goes down a channel.
+/// The events module: every change goes down a channel, and so does the
+/// opening.
 pub mod watch {
     use std::sync::mpsc::Sender;
 
-    use io_free::{
-        app::{self, Serve},
-        buffer::HostBuffers,
-        pump::Answer,
-        vocab::Yields,
-    };
-    use io_imap::watch::{
-        ImapMailboxWatch, ImapMailboxWatchEmit, ImapMailboxWatchEvent, ImapMailboxWatchOpen,
-        ImapMailboxWatchYield,
-    };
+    use io_free::app::Listen;
+    use io_imap::watch::{ImapMailboxWatchChange, ImapMailboxWatchEvent};
 
-    /// The channel the events go down, and the opening.
+    /// The channels the changes and the opening go down.
     #[derive(Debug, Default)]
     pub struct Watched {
-        pub events: Option<Sender<ImapMailboxWatchEvent>>,
+        pub events: Option<Sender<ImapMailboxWatchChange>>,
         pub opened: Option<Sender<()>>,
     }
 
-    impl app::Module<'_> for Watched {
-        type Vocab = ImapMailboxWatch;
+    impl Listen<'_> for Watched {
+        type Event = ImapMailboxWatchEvent;
         type View = ();
 
         fn new((): ()) -> Self {
             Self::default()
         }
-    }
 
-    impl<V> Serve<ImapMailboxWatch, V> for Watched
-    where
-        V: Yields<ImapMailboxWatchEmit> + Yields<ImapMailboxWatchOpen>,
-    {
-        fn serve<B: HostBuffers>(&mut self, ask: ImapMailboxWatchYield, answer: Answer<'_, V, B>) {
-            match ask {
-                ImapMailboxWatchYield::Emit(event) => {
-                    if let Some(events) = &self.events {
-                        events.send(event).ok();
-                    }
-
-                    answer.reply(<V as Yields<ImapMailboxWatchEmit>>::reply(()));
-                }
-                ImapMailboxWatchYield::Open(()) => {
+        fn listen(&mut self, event: ImapMailboxWatchEvent) {
+            match event {
+                ImapMailboxWatchEvent::Opened => {
                     if let Some(opened) = &self.opened {
                         opened.send(()).ok();
                     }
-
-                    answer.reply(<V as Yields<ImapMailboxWatchOpen>>::reply(()));
+                }
+                ImapMailboxWatchEvent::Changes(changes) => {
+                    if let Some(events) = &self.events {
+                        changes.into_iter().for_each(|change| {
+                            events.send(change).ok();
+                        });
+                    }
                 }
             }
         }
     }
 
     pub type Module<'a> = Watched;
-
-    pub type Slot = ImapMailboxWatch;
 }
 
 app! {
@@ -175,7 +159,7 @@ app! {
     random: io_random_std;
     time: io_time_std;
     body: crate::common::body;
-    watch: crate::common::watch;
+    events: crate::common::watch;
 }
 
 /// The configuration of the live tests: the net view alone, shared with
@@ -527,7 +511,7 @@ fn client_body(
         .recv_timeout(Duration::from_secs(30))
         .expect("watch event before the deadline");
     assert!(
-        matches!(event, ImapMailboxWatchEvent::EnvelopeAdded { .. }),
+        matches!(event, ImapMailboxWatchChange::EnvelopeAdded { .. }),
         "unexpected watch event {event:?}"
     );
     stop.store(true, Ordering::SeqCst);
@@ -749,7 +733,7 @@ pub fn run_watch_resume(url: &str, sasl: Sasl) {
             assert!(
                 events
                     .iter()
-                    .any(|event| matches!(event, ImapMailboxWatchEvent::EnvelopeAdded { .. })),
+                    .any(|event| matches!(event, ImapMailboxWatchChange::EnvelopeAdded { .. })),
                 "the resumed watch missed the addition: {events:?}"
             );
         },
@@ -770,13 +754,13 @@ fn watch_once(
     sasl: &Sasl,
     name: &str,
     state: &mut Option<ImapMailboxWatchState>,
-) -> Vec<ImapMailboxWatchEvent> {
+) -> Vec<ImapMailboxWatchChange> {
     let (events_tx, events) = mpsc::channel();
     let (mut app, mut session, capabilities) =
         open(view, url, Some(sasl.clone())).expect("open watcher");
     let stop = Arc::new(AtomicBool::new(true));
     app.modules.time = TimeHostStd::interruptible(stop, Duration::from_millis(100));
-    app.modules.watch.events = Some(events_tx);
+    app.modules.events.events = Some(events_tx);
 
     let opts = ImapMailboxWatchOptions {
         poll: Some(Duration::from_secs(1)),
@@ -800,7 +784,7 @@ fn watch(
     capabilities: &[Capability<'static>],
     name: &str,
 ) -> (
-    Receiver<ImapMailboxWatchEvent>,
+    Receiver<ImapMailboxWatchChange>,
     Receiver<()>,
     Arc<AtomicBool>,
     thread::JoinHandle<()>,
@@ -819,8 +803,8 @@ fn watch(
         let view = view();
         let (mut app, mut session, _) = open(&view, &url, Some(sasl)).expect("open watcher");
         app.modules.time = TimeHostStd::interruptible(flag, Duration::from_millis(100));
-        app.modules.watch.events = Some(events_tx);
-        app.modules.watch.opened = Some(opened_tx);
+        app.modules.events.events = Some(events_tx);
+        app.modules.events.opened = Some(opened_tx);
 
         let opts = ImapMailboxWatchOptions {
             poll: Some(Duration::from_secs(1)),

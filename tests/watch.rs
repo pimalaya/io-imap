@@ -9,7 +9,7 @@ extern crate alloc;
 
 mod scripted;
 
-use core::{error::Error, future::Future, num::NonZeroU32, pin::pin, time::Duration};
+use core::{convert, error::Error, future::Future, num::NonZeroU32, pin::pin, time::Duration};
 
 use alloc::{
     format,
@@ -53,6 +53,11 @@ const ENABLED: Step = Read("* ENABLED QRESYNC\r\nA1 OK enabled\r\n");
 
 const QRESYNC: &[Capability<'static>] = &[Capability::QResync];
 
+const INBOX: Mailbox<'static> = Mailbox::Inbox;
+
+/// The watch emitting its own events.
+const SAME: fn(ImapMailboxWatchEvent) -> ImapMailboxWatchEvent = convert::identity;
+
 vocab! {
     WatchTest, WatchTestYield, WatchTestOutput {
         Read(NetRead),
@@ -60,15 +65,13 @@ vocab! {
         Random(RandomBytes),
         Now(TimeNow),
         Sleep(TimeSleep),
-        Emit(ImapMailboxWatchEmit),
-        Open(ImapMailboxWatchOpen),
     }
+    events: ImapMailboxWatchEvent
 }
 
-/// One request the watch must ask, and how the host answers it. Tags,
-/// the clock (always at zero), the events and the opening need no
-/// step: the host draws tags `A1`, `A2` and so on, and keeps the
-/// events and the opening in the [`Run`].
+/// One request the watch must ask, and how the host answers it. Tags and
+/// the clock (always at zero) need no step: the host draws tags `A1`,
+/// `A2` and so on. The events are kept in the [`Run`].
 #[derive(Clone, Debug)]
 enum Step<'a> {
     /// The watch writes exactly these bytes in one request.
@@ -89,17 +92,35 @@ use Step::*;
 struct Run<T> {
     /// The output, `None` when the script ended first.
     output: Option<T>,
-    /// The events the host took.
-    events: Vec<ImapMailboxWatchEvent>,
+    /// The changes the host was handed, batches flattened.
+    events: Vec<ImapMailboxWatchChange>,
+    /// How many batches of changes the host was handed.
+    batches: usize,
     /// Whether the watch told its mailbox open.
     opened: bool,
     /// The request past the last step, which ended the run.
     next: Option<String>,
 }
 
+impl<T> Run<T> {
+    fn listen(&mut self, event: ImapMailboxWatchEvent) {
+        match event {
+            ImapMailboxWatchEvent::Opened => {
+                assert!(!self.opened, "opened twice");
+                self.opened = true;
+            }
+            ImapMailboxWatchEvent::Changes(changes) => {
+                assert!(!changes.is_empty(), "an empty batch");
+                self.batches += 1;
+                self.events.extend(changes);
+            }
+        }
+    }
+}
+
 /// Runs `coroutine` against `steps`, dropping it at the first request
-/// past them, or unanswered at its `until`-th event.
-fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Output> {
+/// past them.
+fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let buffer = ReadBuffer::new(64 * 1024, 1024 * 1024);
     let mut pump = Pump::<WatchTest, _, _>::new(coroutine, buffer);
@@ -108,12 +129,13 @@ fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Outp
     let mut run = Run {
         output: None,
         events: Vec::new(),
+        batches: 0,
         opened: false,
         next: None,
     };
 
     loop {
-        let (request, mut answer) = match pump.resume() {
+        let (request, mut answer) = match pump.resume_with(|event| run.listen(event)) {
             PumpState::Yielded { request, answer } => (request, answer),
             PumpState::Complete(output) => {
                 run.output = Some(output);
@@ -130,20 +152,6 @@ fn run<F: Future>(coroutine: F, steps: &[Step<'_>], until: usize) -> Run<F::Outp
             }
             WatchTestYield::Now(()) => {
                 answer.reply(WatchTestOutput::Now(Duration::ZERO));
-            }
-            WatchTestYield::Emit(event) => {
-                run.events.push(event);
-
-                if run.events.len() == until {
-                    return run;
-                }
-
-                answer.reply(WatchTestOutput::Emit(()));
-            }
-            WatchTestYield::Open(()) => {
-                assert!(!run.opened, "opened twice");
-                run.opened = true;
-                answer.reply(WatchTestOutput::Open(()));
             }
             request => {
                 let Some(step) = steps.next() else {
@@ -193,8 +201,6 @@ fn describe(request: &WatchTestYield) -> String {
         WatchTestYield::Random(_) => String::from("Random"),
         WatchTestYield::Now(()) => String::from("Now"),
         WatchTestYield::Sleep(duration) => format!("Sleep({})", duration.as_secs()),
-        WatchTestYield::Emit(event) => format!("Emit({event:?})"),
-        WatchTestYield::Open(()) => String::from("Open"),
     }
 }
 
@@ -211,8 +217,8 @@ fn watch(
     opts: ImapMailboxWatchOptions,
     steps: &[Step<'_>],
 ) -> Run<Output> {
-    let watch = imap_mailbox_watch(IO, HANDLE, capability, Mailbox::Inbox, state, opts);
-    run(watch, steps, usize::MAX)
+    let watch = imap_mailbox_watch(IO, HANDLE, capability, INBOX, state, opts, SAME);
+    run(watch, steps)
 }
 
 fn uid(n: u32) -> NonZeroU32 {
@@ -269,12 +275,12 @@ fn known(
     })
 }
 
-fn uids(events: &[ImapMailboxWatchEvent]) -> Vec<(&'static str, u32)> {
+fn uids(events: &[ImapMailboxWatchChange]) -> Vec<(&'static str, u32)> {
     let uids = events.iter().map(|event| match event {
-        ImapMailboxWatchEvent::EnvelopeAdded { uid, .. } => ("added", uid.get()),
-        ImapMailboxWatchEvent::FlagsAdded { uid, .. } => ("flagged", uid.get()),
-        ImapMailboxWatchEvent::FlagsRemoved { uid, .. } => ("unflagged", uid.get()),
-        ImapMailboxWatchEvent::EnvelopeRemoved { uid } => ("removed", uid.get()),
+        ImapMailboxWatchChange::EnvelopeAdded { uid, .. } => ("added", uid.get()),
+        ImapMailboxWatchChange::FlagsAdded { uid, .. } => ("flagged", uid.get()),
+        ImapMailboxWatchChange::FlagsRemoved { uid, .. } => ("unflagged", uid.get()),
+        ImapMailboxWatchChange::EnvelopeRemoved { uid } => ("removed", uid.get()),
     });
 
     uids.collect()
@@ -321,7 +327,7 @@ fn fallback_diffs_the_whole_mailbox_on_every_wake() {
         [("removed", 1), ("flagged", 2), ("added", 3)]
     );
 
-    let ImapMailboxWatchEvent::FlagsAdded { flags, .. } = &run.events[1] else {
+    let ImapMailboxWatchChange::FlagsAdded { flags, .. } = &run.events[1] else {
         panic!("expected FlagsAdded, got {:?}", run.events[1]);
     };
     assert_eq!(&vec![Flag::Seen], flags);
@@ -377,7 +383,7 @@ fn a_polling_watch_re_reads_instead_of_idling() {
     assert_eq!(Some("Sleep(60)"), run.next.as_deref());
     assert_eq!(uids(&run.events), [("flagged", 1)]);
 
-    let ImapMailboxWatchEvent::FlagsAdded { flags, .. } = &run.events[0] else {
+    let ImapMailboxWatchChange::FlagsAdded { flags, .. } = &run.events[0] else {
         panic!("expected FlagsAdded, got {:?}", run.events[0]);
     };
     assert_eq!(&vec![Flag::Seen], flags);
@@ -584,8 +590,11 @@ fn a_keepalive_does_not_wake_the_watch() {
     assert_eq!(Some("Read"), run.next.as_deref());
 }
 
+/// A mailbox recreated while watched is read again whole: every known
+/// message handed over as removed, every message read as added, in one
+/// batch, and the watch goes on keyed on the new UIDVALIDITY.
 #[test]
-fn a_recreated_mailbox_ends_the_watch() {
+fn a_recreated_mailbox_is_read_again() {
     let mut state = None;
     let steps = [
         Write("A1 EXAMINE INBOX\r\n"),
@@ -599,16 +608,63 @@ fn a_recreated_mailbox_ends_the_watch() {
         Read("A3 OK IDLE terminated\r\n"),
         Write("A4 EXAMINE INBOX\r\n"),
         Read(&examined("A4", UID_VALIDITY + 1)),
+        Write("A5 UID FETCH 1:* (UID FLAGS)\r\n"),
+        Read(&fetched("A5", &[(1, ""), (2, "\\Seen")])),
     ];
     let run = watch(&[], &mut state, Default::default(), &steps);
 
-    let err = run.output.unwrap().unwrap_err();
-    let ImapMailboxWatchError::UidValidityChanged { known: was, seen } = err else {
-        panic!("expected UidValidityChanged, got {err:?}");
-    };
-    assert_eq!(UID_VALIDITY, was.get());
-    assert_eq!(UID_VALIDITY + 1, seen.get());
-    assert_eq!(known(0, &[(1, Vec::new())]), state);
+    assert_eq!(Some("A6 IDLE\r\n"), run.next.as_deref());
+    let changes = [("removed", 1), ("added", 1), ("added", 2)];
+    assert_eq!(uids(&run.events), changes);
+    assert_eq!(1, run.batches);
+
+    let state = state.expect("a state");
+    assert_eq!(UID_VALIDITY + 1, state.uid_validity.get());
+    let flags = [(uid(1), Vec::new()), (uid(2), vec![Flag::Seen])];
+    assert_eq!(state.flags, flags.into_iter().collect());
+}
+
+/// A resumed watch whose mailbox was recreated meanwhile opens, reads it
+/// again whole and goes on; on the QRESYNC path, the resync point the
+/// server names is taken once the read is complete.
+#[test]
+fn a_resumed_watch_on_a_recreated_mailbox_reads_it_again() {
+    let mut state = known(0, &[(1, Vec::new())]);
+    let steps = [
+        Write("A1 EXAMINE INBOX\r\n"),
+        Read(&examined("A1", UID_VALIDITY + 1)),
+        Write("A2 UID FETCH 1:* (UID FLAGS)\r\n"),
+        Read(&fetched("A2", &[(5, "")])),
+    ];
+    let run = watch(&[], &mut state, Default::default(), &steps);
+
+    assert!(run.opened);
+    assert_eq!(Some("A3 IDLE\r\n"), run.next.as_deref());
+    assert_eq!(uids(&run.events), [("removed", 1), ("added", 5)]);
+    assert_eq!(UID_VALIDITY + 1, state.as_ref().unwrap().uid_validity.get());
+
+    let mut state = known(42, &[(1, Vec::new())]);
+    let recreated = format!(
+        "* 1 EXISTS\r\n\
+         * OK [UIDVALIDITY {}] uid validity\r\n\
+         * OK [HIGHESTMODSEQ 7] modseq\r\n\
+         A2 OK [READ-ONLY] EXAMINE completed\r\n",
+        UID_VALIDITY + 1,
+    );
+    let steps = [
+        ENABLE,
+        ENABLED,
+        Write("A2 EXAMINE INBOX (QRESYNC (1700 42))\r\n"),
+        Read(&recreated),
+        Write("A3 UID FETCH 1:* (UID FLAGS)\r\n"),
+        Read(&fetched("A3", &[(5, "")])),
+    ];
+    let run = watch(QRESYNC, &mut state, Default::default(), &steps);
+
+    assert_eq!(uids(&run.events), [("removed", 1), ("added", 5)]);
+    let state = state.expect("a state");
+    assert_eq!(UID_VALIDITY + 1, state.uid_validity.get());
+    assert_eq!(7, state.highest_mod_seq);
 }
 
 #[test]
@@ -723,23 +779,6 @@ fn a_refused_enable_fails_the_watch_at_its_enable_step() {
     let err = ImapClientError::from(err);
     assert_eq!(Some(StatusKind::No), err.status().map(|status| status.kind));
     assert!(!err.is_connection_lost(), "{err:?}");
-}
-
-#[test]
-fn a_recreated_mailbox_never_opens_a_resumed_watch() {
-    let mut state = known(0, &[(1, Vec::new())]);
-    let steps = [
-        Write("A1 EXAMINE INBOX\r\n"),
-        Read(&examined("A1", UID_VALIDITY + 1)),
-    ];
-    let run = watch(&[], &mut state, Default::default(), &steps);
-
-    let err = run.output.unwrap().unwrap_err();
-    assert!(
-        matches!(err, ImapMailboxWatchError::UidValidityChanged { .. }),
-        "{err:?}"
-    );
-    assert!(!run.opened);
 }
 
 #[test]
@@ -908,32 +947,38 @@ fn data_with_the_continuation_request_wakes_at_once_through_a_layer() {
     ];
     let mut state = None;
     let opts = ImapMailboxWatchOptions::default();
-    let watch = imap_mailbox_watch(IO, HANDLE, &[], Mailbox::Inbox, &mut state, opts);
-    let run = run(relay(watch, 16), &steps, usize::MAX);
+    let watch = imap_mailbox_watch(IO, HANDLE, &[], INBOX, &mut state, opts, SAME);
+    let run = run(relay(watch, 16), &steps);
 
     assert_eq!(Some("DONE\r\n"), run.next.as_deref());
 }
 
 /// A layer passing every request of `inner` down, over a buffer of its
-/// own starting at `capacity`.
+/// own starting at `capacity`, and every event of `inner` up.
 async fn relay<F: Future>(inner: F, capacity: usize) -> F::Output {
     let inner = pin!(inner);
     let buffer = ReadBuffer::new(capacity, 1024 * 1024);
     let mut pump = Pump::<WatchTest, _, _>::new(inner, buffer);
 
     loop {
-        match pump.resume() {
+        let mut events = Vec::new();
+        let state = pump.resume_with(|event| events.push(event));
+
+        for event in events {
+            IO.emit(event).await;
+        }
+
+        match state {
             PumpState::Yielded { request, answer } => request.forward(IO, answer).await,
             PumpState::Complete(output) => break output,
         }
     }
 }
 
-/// The state accounts for exactly the events handed over: a watch
-/// dropped before the host took its second event emits it again once
-/// resumed.
+/// The state accounts for exactly the changes handed over, in one batch
+/// per resync: a watch dropped after it resumes emits nothing again.
 #[test]
-fn a_dropped_watch_keeps_what_it_handed_over() {
+fn a_dropped_watch_keeps_every_change_it_handed_over() {
     let mut state = known(0, &[(1, Vec::new())]);
     let steps = [
         Write("A1 EXAMINE INBOX\r\n"),
@@ -941,21 +986,22 @@ fn a_dropped_watch_keeps_what_it_handed_over() {
         Write("A2 UID FETCH 1:* (UID FLAGS)\r\n"),
         Read(&fetched("A2", &[(1, "\\Seen"), (2, "")])),
     ];
-    let opts = ImapMailboxWatchOptions::default();
-    let coroutine = imap_mailbox_watch(IO, HANDLE, &[], Mailbox::Inbox, &mut state, opts);
-    let run = run(coroutine, &steps, 2);
+    let run = watch(&[], &mut state, Default::default(), &steps);
 
     assert_eq!(uids(&run.events), [("flagged", 1), ("added", 2)]);
-    assert_eq!(known(0, &[(1, vec![Flag::Seen])]), state);
+    assert_eq!(1, run.batches);
+    assert_eq!(Some("A3 IDLE\r\n"), run.next.as_deref());
+    let flags = [(1, vec![Flag::Seen]), (2, Vec::new())];
+    assert_eq!(known(0, &flags), state);
 
     let run = watch(&[], &mut state, Default::default(), &steps);
-    assert_eq!(uids(&run.events), [("added", 2)]);
+    assert!(run.events.is_empty(), "got {:?}", run.events);
 }
 
-/// A message whose flags changed both ways keeps the first change when
-/// the watch is dropped between the two, and ends with the flags read.
+/// A message whose flags changed both ways hands both changes over in one
+/// batch, and ends with the flags read.
 #[test]
-fn a_watch_dropped_between_two_flag_changes_keeps_the_first() {
+fn a_message_flagged_and_unflagged_ends_with_the_flags_read() {
     let mut state = known(0, &[(1, vec![Flag::Seen])]);
     let steps = [
         Write("A1 EXAMINE INBOX\r\n"),
@@ -963,20 +1009,16 @@ fn a_watch_dropped_between_two_flag_changes_keeps_the_first() {
         Write("A2 UID FETCH 1:* (UID FLAGS)\r\n"),
         Read(&fetched("A2", &[(1, "\\Flagged \\Draft")])),
     ];
-    let opts = ImapMailboxWatchOptions::default();
-    let coroutine = imap_mailbox_watch(IO, HANDLE, &[], Mailbox::Inbox, &mut state, opts);
-    let run = run(coroutine, &steps, 2);
+    let run = watch(&[], &mut state, Default::default(), &steps);
 
     assert_eq!(uids(&run.events), [("flagged", 1), ("unflagged", 1)]);
-
-    let flags = vec![Flag::Seen, Flag::Flagged, Flag::Draft];
-    assert_eq!(known(0, &[(1, flags)]), state);
-
-    let run = watch(&[], &mut state, Default::default(), &steps);
-    assert_eq!(uids(&run.events), [("unflagged", 1)]);
+    assert_eq!(1, run.batches);
 
     let flags = vec![Flag::Flagged, Flag::Draft];
     assert_eq!(known(0, &[(1, flags)]), state);
+
+    let run = watch(&[], &mut state, Default::default(), &steps);
+    assert!(run.events.is_empty(), "got {:?}", run.events);
 }
 
 /// The EXAMINE (CONDSTORE) reply of a mailbox announcing `code`.

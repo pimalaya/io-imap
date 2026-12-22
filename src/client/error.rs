@@ -317,8 +317,6 @@ impl From<ImapStartTlsError> for ImapClientError {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU32;
-
     use alloc::{boxed::Box, string::String, vec::Vec};
     extern crate std;
 
@@ -691,7 +689,6 @@ mod tests {
         let octets = || Secret::new(Box::from(&b"* ?"[..]));
         let text = || String::from("going down");
         let cram = SaslMechanism::CramMd5;
-        let uid = NonZeroU32::MIN;
 
         let logout = |answer: &[u8]| {
             Client::Logout(
@@ -878,13 +875,6 @@ mod tests {
                 LOST,
             ),
             (Client::MailboxWatch(Watch::MissingUidValidity), KEPT),
-            (
-                Client::MailboxWatch(Watch::UidValidityChanged {
-                    known: uid,
-                    seen: uid,
-                }),
-                KEPT,
-            ),
             (
                 Client::MailboxWatch(Watch::Idle(Idle::UnexpectedTagged)),
                 KEPT,

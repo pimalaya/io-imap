@@ -31,24 +31,26 @@
 //! EXAMINE (CONDSTORE), until the server names a HIGHESTMODSEQ after a
 //! complete re-read; the watch then resyncs from it with QRESYNC.
 //!
-//! Both paths re-EXAMINE before resyncing, so a UIDVALIDITY change ends
-//! the watch rather than keying deltas on UIDs that now mean something
-//! else. The caller reconnects and rebaselines.
+//! Both paths re-EXAMINE before resyncing. A mailbox recreated meanwhile
+//! (its UIDVALIDITY changed) is read again whole: every known message is
+//! handed over as removed, every message read as added, and the watch
+//! goes on keyed on the new UIDVALIDITY.
 //!
 //! What the watch knows of its mailbox lives with the caller, lent to
-//! [`imap_mailbox_watch`] and kept up to date as each event is handed
+//! [`imap_mailbox_watch`] and kept up to date as each batch is handed
 //! over, so it outlives the watch however it ends (an error, a lost
 //! connection, the coroutine dropped). A new watch lent it resumes from
 //! there: it starts at the resync, so what changed meanwhile is emitted.
 //!
 //! Beside the reads, writes and tags of every command, the watch asks the
 //! host's clock ([`TimeNow`](io_time::TimeNow) for the IDLE refresh,
-//! [`TimeSleep`] between two re-reads of a polling watch), hands each
-//! change over with [`ImapMailboxWatchEmit`], and tells once with
-//! [`ImapMailboxWatchOpen`] that its mailbox is open, which tells an
-//! established watch from one its EXAMINE is about to end. These two fill
-//! the [`ImapMailboxWatch`] slot of a catalogue, served by a module of the
-//! application.
+//! [`TimeSleep`] between two re-reads of a polling watch). It emits io-free
+//! events, never suspended by them: once that its mailbox is open
+//! ([`ImapMailboxWatchEvent::Opened`]), which tells an established watch
+//! from one its EXAMINE is about to end, then each batch of changes
+//! ([`ImapMailboxWatchEvent::Changes`]). The caller maps each to the event
+//! it emits, so that an application running a watch of a higher level
+//! (io-pim's) declares that level's events only.
 //!
 //! The connection is dedicated, and the watch owns no stop flag: the host
 //! ends it by interrupting the pending read or sleep. Waiting, the watch
@@ -66,6 +68,7 @@
 //!
 //! ```rust,no_run
 //! use std::{
+//!     convert,
 //!     io::{ErrorKind, Read, Write},
 //!     net::TcpStream,
 //!     pin::pin,
@@ -83,9 +86,7 @@
 //! use io_imap::{
 //!     rfc2177::idle::imap_idle_done,
 //!     types::response::Capability,
-//!     watch::{
-//!         ImapMailboxWatchEmit, ImapMailboxWatchOpen, imap_mailbox_watch,
-//!     },
+//!     watch::{ImapMailboxWatchEvent, imap_mailbox_watch},
 //! };
 //! use io_net::{
 //!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
@@ -99,9 +100,8 @@
 //!         Random(io_random::RandomBytes),
 //!         Now(TimeNow),
 //!         Sleep(TimeSleep),
-//!         Emit(ImapMailboxWatchEmit),
-//!         Open(ImapMailboxWatchOpen),
 //!     }
+//!     events: ImapMailboxWatchEvent
 //! }
 //!
 //! static STOP: AtomicBool = AtomicBool::new(false);
@@ -120,8 +120,9 @@
 //!         let mailbox = "INBOX".try_into().unwrap();
 //!         let opts = Default::default();
 //!         let caps = &capability;
+//!         let emit = convert::identity;
 //!         let watch = imap_mailbox_watch(
-//!             io, handle, caps, mailbox, &mut state, opts,
+//!             io, handle, caps, mailbox, &mut state, opts, emit,
 //!         );
 //!
 //!         if let Some(idling) = watch.await? {
@@ -134,7 +135,8 @@
 //!     let mut pump = Pump::<App, _, _>::new(coroutine, buffer);
 //!
 //!     let output = loop {
-//!         let (request, mut answer) = match pump.resume() {
+//!         let printed = |event| println!("{event:?}");
+//!         let (request, mut answer) = match pump.resume_with(printed) {
 //!             PumpState::Yielded { request, answer } => (request, answer),
 //!             PumpState::Complete(output) => break output,
 //!         };
@@ -177,14 +179,6 @@
 //!                 thread::sleep(duration);
 //!                 answer.reply(AppOutput::Sleep(Ok(())));
 //!             }
-//!             AppYield::Emit(event) => {
-//!                 println!("{event:?}");
-//!                 answer.reply(AppOutput::Emit(()));
-//!             }
-//!             AppYield::Open(()) => {
-//!                 println!("mailbox open");
-//!                 answer.reply(AppOutput::Open(()));
-//!             }
 //!         }
 //!     };
 //!
@@ -195,7 +189,6 @@
 use core::{
     error::Error,
     fmt,
-    future::Future,
     num::{NonZeroU32, NonZeroU64},
     time::Duration,
 };
@@ -218,13 +211,9 @@ use imap_codec::imap_types::{
     sequence::{Sequence, SequenceSet},
 };
 use io_free::{
-    buffer::{Handle, HostBuffers},
-    forward::{self, Forward},
+    buffer::Handle,
     io::Io,
-    pump::Answer,
-    slot::Route,
-    vocab,
-    vocab::{Request, Yields},
+    vocab::{Emits, Yields},
 };
 use io_time::{TimeAsk, TimeSleep};
 use log::{debug, trace};
@@ -249,14 +238,6 @@ pub enum ImapMailboxWatchError {
     /// The EXAMINE response carried no UIDVALIDITY, so deltas cannot be
     /// keyed safely.
     MissingUidValidity,
-    /// The mailbox was recreated under the same name, so every known UID
-    /// now means something else and the watch cannot continue.
-    UidValidityChanged {
-        /// The UIDVALIDITY the shadow was keyed on.
-        known: NonZeroU32,
-        /// The UIDVALIDITY the server reports now.
-        seen: NonZeroU32,
-    },
     /// The initial or QRESYNC EXAMINE failed.
     Examine(ImapCommandError),
     /// The baseline FETCH failed.
@@ -275,7 +256,7 @@ impl ImapMailboxWatchError {
             Self::Fetch(err) => err.status(),
             Self::Idle(err) => err.status(),
             Self::Enable(err) => err.status(),
-            Self::MissingUidValidity | Self::UidValidityChanged { .. } => None,
+            Self::MissingUidValidity => None,
         }
     }
 
@@ -287,7 +268,7 @@ impl ImapMailboxWatchError {
             Self::Fetch(err) => err.is_bye(),
             Self::Idle(err) => err.ends_session(),
             Self::Enable(err) => err.is_bye(),
-            Self::MissingUidValidity | Self::UidValidityChanged { .. } => false,
+            Self::MissingUidValidity => false,
         }
     }
 }
@@ -297,9 +278,6 @@ impl fmt::Display for ImapMailboxWatchError {
         match self {
             Self::MissingUidValidity => {
                 f.write_str("IMAP server did not return UIDVALIDITY in EXAMINE response")
-            }
-            Self::UidValidityChanged { known, seen } => {
-                write!(f, "IMAP mailbox UIDVALIDITY changed from {known} to {seen}")
             }
             Self::Examine(_) => f.write_str("IMAP EXAMINE error"),
             Self::Fetch(_) => f.write_str("IMAP FETCH error"),
@@ -316,7 +294,7 @@ impl Error for ImapMailboxWatchError {
             Self::Fetch(err) => Some(err),
             Self::Idle(err) => Some(err),
             Self::Enable(err) => Some(err),
-            _ => None,
+            Self::MissingUidValidity => None,
         }
     }
 }
@@ -333,84 +311,34 @@ impl From<ImapIdleError> for ImapMailboxWatchError {
     }
 }
 
-/// Hands a mailbox change to the host; the watch goes on.
-pub enum ImapMailboxWatchEmit {}
+/// What a watch asks: an IDLE's, and a sleep for polling.
+pub trait ImapMailboxWatchIo: ImapIdleIo + Yields<TimeSleep> {}
 
-impl Request for ImapMailboxWatchEmit {
-    type Params = ImapMailboxWatchEvent;
-    type Output<'a> = ();
+impl<V> ImapMailboxWatchIo for V where V: ImapIdleIo + Yields<TimeSleep> {}
+
+/// What a watch emitting its own events asks: the vocabulary of
+/// [`ImapWatchRun`](crate::client::ImapWatchRun), whose app declares an
+/// events module taking [`ImapMailboxWatchEvent`].
+pub trait ImapMailboxWatchEmitIo: ImapMailboxWatchIo + Emits<ImapMailboxWatchEvent> {}
+
+impl<V> ImapMailboxWatchEmitIo for V where V: ImapMailboxWatchIo + Emits<ImapMailboxWatchEvent> {}
+
+/// What a watch hands over, mapped by its caller to the event it emits.
+#[derive(Clone, Debug)]
+pub enum ImapMailboxWatchEvent {
+    /// The watch opened its mailbox: its first EXAMINE succeeded and
+    /// passed the watch's checks. Emitted once.
+    Opened,
+    /// What one resync found, in order, applied to the state once emitted.
+    Changes(Vec<ImapMailboxWatchChange>),
 }
 
-impl Route for ImapMailboxWatchEmit {
-    type Slot = ImapMailboxWatch;
-}
-
-/// An event goes up as is: a layer passes the request one level down.
-impl Forward for ImapMailboxWatchEmit {
-    fn forward<V, W, B>(
-        io: Io<V>,
-        ask: ImapMailboxWatchEvent,
-        answer: Answer<'_, W, B>,
-    ) -> impl Future<Output = ()>
-    where
-        V: Yields<Self>,
-        W: Yields<Self>,
-        B: HostBuffers,
-    {
-        forward::owned::<Self, _, _, _, _>(io, ask, answer)
-    }
-}
-
-/// Tells the host, once, that the watch opened its mailbox: its first
-/// EXAMINE succeeded and passed the watch's checks.
-pub enum ImapMailboxWatchOpen {}
-
-impl Request for ImapMailboxWatchOpen {
-    type Params = ();
-    type Output<'a> = ();
-}
-
-impl Route for ImapMailboxWatchOpen {
-    type Slot = ImapMailboxWatch;
-}
-
-/// The opening goes up as is: a layer passes the request one level down.
-impl Forward for ImapMailboxWatchOpen {
-    fn forward<V, W, B>(io: Io<V>, ask: (), answer: Answer<'_, W, B>) -> impl Future<Output = ()>
-    where
-        V: Yields<Self>,
-        W: Yields<Self>,
-        B: HostBuffers,
-    {
-        forward::owned::<Self, _, _, _, _>(io, ask, answer)
-    }
-}
-
-vocab! {
-    ImapMailboxWatch, ImapMailboxWatchYield, ImapMailboxWatchOutput {
-        Emit(ImapMailboxWatchEmit),
-        Open(ImapMailboxWatchOpen),
-    }
-}
-
-/// What a watch asks: an IDLE's, a sleep for polling, its events and its
-/// opening.
-pub trait ImapMailboxWatchIo:
-    ImapIdleIo + Yields<TimeSleep> + Yields<ImapMailboxWatchEmit> + Yields<ImapMailboxWatchOpen>
-{
-}
-
-impl<V> ImapMailboxWatchIo for V where
-    V: ImapIdleIo + Yields<TimeSleep> + Yields<ImapMailboxWatchEmit> + Yields<ImapMailboxWatchOpen>
-{
-}
-
-/// UID-keyed mailbox change emitted by the watcher.
+/// UID-keyed mailbox change found by the watcher.
 ///
 /// `FlagsAdded`/`FlagsRemoved` are pre-diffed against the internal
 /// shadow; each `flags` vector lists only the changed flags.
 #[derive(Clone, Debug)]
-pub enum ImapMailboxWatchEvent {
+pub enum ImapMailboxWatchChange {
     /// A message appeared in the mailbox.
     EnvelopeAdded {
         /// The UID of the new message.
@@ -472,30 +400,35 @@ pub struct ImapMailboxWatchOptions {
     pub poll: Option<Duration>,
 }
 
-/// Watches `mailbox` until the host interrupts its wait, handing every
-/// change over with [`ImapMailboxWatchEmit`].
+/// Watches `mailbox` until the host interrupts its wait, emitting what
+/// `emit` makes of each [`ImapMailboxWatchEvent`].
 ///
 /// The path follows `capability`: QRESYNC when the server advertises it
 /// and its ENABLED lists it, the whole-mailbox fallback otherwise.
 ///
 /// `state` is what the watch knows of its mailbox. Given `None`, the watch
-/// takes a baseline and sets it; given the state a previous watch of the
-/// same mailbox left, it starts at the resync instead and emits what
-/// changed since, or ends with [`ImapMailboxWatchError::UidValidityChanged`]
-/// when the mailbox was recreated meanwhile. Each change is applied to it
-/// once the host took it, so however the watch ends, `state` accounts for
-/// every event handed over, ready to resume from.
+/// takes a baseline and sets it, emitting no change; given the state a
+/// previous watch of the same mailbox left, it starts at the resync
+/// instead and emits what changed since, the whole mailbox read again
+/// when it was recreated meanwhile. Each batch is applied to it once
+/// emitted, with no suspension between the two, so however the watch
+/// ends, `state` accounts for every change handed over, ready to resume
+/// from.
 ///
 /// Returns the IDLE still running when the host interrupted it, nothing
 /// when it interrupted the sleep of a polling watch.
-pub async fn imap_mailbox_watch<V: ImapMailboxWatchIo>(
+pub async fn imap_mailbox_watch<V, E>(
     io: Io<V>,
     handle: Handle,
     capability: &[Capability<'_>],
     mailbox: Mailbox<'_>,
     state: &mut Option<ImapMailboxWatchState>,
     opts: ImapMailboxWatchOptions,
-) -> Result<Option<ImapIdling>, ImapMailboxWatchError> {
+    emit: fn(ImapMailboxWatchEvent) -> E,
+) -> Result<Option<ImapIdling>, ImapMailboxWatchError>
+where
+    V: ImapMailboxWatchIo + Emits<E>,
+{
     let qresync = match capability.contains(&Capability::QResync) {
         true => enable_qresync(io, handle).await?,
         false => {
@@ -509,6 +442,7 @@ pub async fn imap_mailbox_watch<V: ImapMailboxWatchIo>(
         mailbox,
         qresync,
         opened: false,
+        emit,
     };
 
     let known = match state {
@@ -576,16 +510,17 @@ async fn enable_qresync<V: ImapMailboxWatchIo>(
 }
 
 /// The mailbox a watch reads, and how.
-struct Watch<'m> {
+struct Watch<'m, E> {
     handle: Handle,
     mailbox: Mailbox<'m>,
     qresync: bool,
     opened: bool,
+    emit: fn(ImapMailboxWatchEvent) -> E,
 }
 
-impl Watch<'_> {
+impl<E> Watch<'_, E> {
     /// Examines the mailbox and reads every UID and flags.
-    async fn baseline<V: ImapMailboxWatchIo>(
+    async fn baseline<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,
         io: Io<V>,
     ) -> Result<ImapMailboxWatchState, ImapMailboxWatchError> {
@@ -645,7 +580,7 @@ impl Watch<'_> {
     /// Re-reads what changed since `known` and hands it over: QRESYNC when
     /// the server can name what changed since a resync point, a whole
     /// re-read when not.
-    async fn resync<V: ImapMailboxWatchIo>(
+    async fn resync<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,
         io: Io<V>,
         known: &mut ImapMailboxWatchState,
@@ -667,8 +602,12 @@ impl Watch<'_> {
         }];
 
         let examined = self.examine(io, parameters).await?;
-        check_uid_validity(known.uid_validity, &examined.data)?;
         self.open(io).await;
+
+        if let Some(seen) = recreated(known, &examined.data) {
+            let named = examined.data.highest_mod_seq;
+            return self.rebase(io, known, seen, named).await;
+        }
 
         if examined.data.no_mod_seq {
             debug!("mailbox keeps no modseq any more, dropping the resync point");
@@ -684,7 +623,7 @@ impl Watch<'_> {
         let highest_mod_seq = data.highest_mod_seq;
 
         let deltas = qresync_deltas(&known.flags, data);
-        hand_over(io, known, deltas).await;
+        self.hand_over(io, known, deltas).await;
 
         match highest_mod_seq {
             Some(modseq) if complete => known.highest_mod_seq = modseq,
@@ -703,7 +642,7 @@ impl Watch<'_> {
     /// re-read, that value covers every change the re-read saw, so the
     /// first QRESYNC loses none, and one it reports again agrees with the
     /// known flags.
-    async fn reread<V: ImapMailboxWatchIo>(
+    async fn reread<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,
         io: Io<V>,
         known: &mut ImapMailboxWatchState,
@@ -714,26 +653,68 @@ impl Watch<'_> {
         };
 
         let examined = self.examine(io, parameters).await?;
-        check_uid_validity(known.uid_validity, &examined.data)?;
         self.open(io).await;
 
-        self.read_whole(io, known, examined.data.highest_mod_seq)
-            .await
+        let named = examined.data.highest_mod_seq;
+
+        match recreated(known, &examined.data) {
+            Some(seen) => self.rebase(io, known, seen, named).await,
+            None => self.read_whole(io, known, named).await,
+        }
+    }
+
+    /// Reads a mailbox recreated since `known` was taken: every known
+    /// message is handed over as removed and every message read as added,
+    /// in one batch, after which `known` is keyed on `uid_validity`.
+    async fn rebase<V: ImapMailboxWatchIo + Emits<E>>(
+        &mut self,
+        io: Io<V>,
+        known: &mut ImapMailboxWatchState,
+        uid_validity: NonZeroU32,
+        named: Option<u64>,
+    ) -> Result<(), ImapMailboxWatchError> {
+        debug!("mailbox recreated, reading it again");
+        trace!("uid_validity: {} → {uid_validity}", known.uid_validity);
+
+        let (snapshot, complete) = self.snapshot(io).await?;
+        let mut deltas: Vec<_> = known.flags.keys().map(|uid| Delta::removed(*uid)).collect();
+        deltas.extend(snapshot_deltas(&BTreeMap::new(), snapshot, complete));
+        self.hand_over(io, known, deltas).await;
+
+        known.uid_validity = uid_validity;
+        known.highest_mod_seq = 0;
+        self.adopt(known, named, complete);
+
+        Ok(())
     }
 
     /// Reads every UID and flags of the examined mailbox and hands over
     /// what differs from `known`, taking `named` as the resync point on the
     /// QRESYNC path once the read was complete.
-    ///
-    /// The FETCH places the lines of a reply carrying an EXPUNGE or a
-    /// VANISHED by the numbers once the reply ended; a line it cannot
-    /// place comes back skipped, and the read then counts as incomplete.
-    async fn read_whole<V: ImapMailboxWatchIo>(
+    async fn read_whole<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,
         io: Io<V>,
         known: &mut ImapMailboxWatchState,
         named: Option<u64>,
     ) -> Result<(), ImapMailboxWatchError> {
+        let (snapshot, complete) = self.snapshot(io).await?;
+        let deltas = snapshot_deltas(&known.flags, snapshot, complete);
+        self.hand_over(io, known, deltas).await;
+        self.adopt(known, named, complete);
+
+        Ok(())
+    }
+
+    /// Reads every UID and flags of the examined mailbox, and whether the
+    /// read was complete.
+    ///
+    /// The FETCH places the lines of a reply carrying an EXPUNGE or a
+    /// VANISHED by the numbers once the reply ended; a line it cannot
+    /// place comes back skipped, and the read then counts as incomplete.
+    async fn snapshot<V: ImapMailboxWatchIo + Emits<E>>(
+        &self,
+        io: Io<V>,
+    ) -> Result<(Snapshot, bool), ImapMailboxWatchError> {
         let fetched = fetch_uid_flags(io, self.handle).await?;
         let unreadable = Unreadable::of(&fetched.partial);
         let mut snapshot = BTreeMap::new();
@@ -752,9 +733,12 @@ impl Watch<'_> {
         trace!("uids: {}", snapshot.len());
 
         let complete = fetched.skipped.is_empty() && unreadable.is_empty();
-        let deltas = snapshot_deltas(&known.flags, snapshot, complete);
-        hand_over(io, known, deltas).await;
+        Ok((snapshot, complete))
+    }
 
+    /// Takes `named` as the resync point on the QRESYNC path, once a
+    /// re-read was complete.
+    fn adopt(&self, known: &mut ImapMailboxWatchState, named: Option<u64>, complete: bool) {
         match (self.qresync, named) {
             (true, Some(modseq)) if complete => {
                 debug!("adopted the resync point the server named");
@@ -764,12 +748,35 @@ impl Watch<'_> {
             (true, Some(_)) => debug!("incomplete re-read, no resync point yet"),
             _ => {}
         }
+    }
 
-        Ok(())
+    /// Emits every change in one batch, then applies it to `known`, with
+    /// no suspension between the two: the state accounts for exactly what
+    /// was handed over.
+    async fn hand_over<V: ImapMailboxWatchIo + Emits<E>>(
+        &self,
+        io: Io<V>,
+        known: &mut ImapMailboxWatchState,
+        deltas: Vec<Delta>,
+    ) {
+        if deltas.is_empty() {
+            return;
+        }
+
+        let changes = deltas.iter().map(|delta| delta.event.clone()).collect();
+        io.emit((self.emit)(ImapMailboxWatchEvent::Changes(changes)))
+            .await;
+
+        for Delta { uid, flags, .. } in deltas {
+            match flags {
+                Some(flags) => known.flags.insert(uid, flags),
+                None => known.flags.remove(&uid),
+            };
+        }
     }
 
     /// Examines the mailbox with `parameters`.
-    async fn examine<V: ImapMailboxWatchIo>(
+    async fn examine<V: ImapMailboxWatchIo + Emits<E>>(
         &self,
         io: Io<V>,
         parameters: Vec<SelectParameter>,
@@ -781,10 +788,10 @@ impl Watch<'_> {
     }
 
     /// Tells the host the mailbox is open, the first time.
-    async fn open<V: ImapMailboxWatchIo>(&mut self, io: Io<V>) {
+    async fn open<V: ImapMailboxWatchIo + Emits<E>>(&mut self, io: Io<V>) {
         if !self.opened {
             self.opened = true;
-            io.r#yield::<ImapMailboxWatchOpen, _, _>((), |()| ()).await;
+            io.emit((self.emit)(ImapMailboxWatchEvent::Opened)).await;
         }
     }
 }
@@ -857,11 +864,14 @@ async fn fetch_uid_flags<V: ImapMailboxWatchIo>(
     imap_message_fetch(io, handle, sequence_set, items, opts).await
 }
 
-/// An event, and the flags its message has once the event is handed over,
+/// Every message read by a whole re-read, by UID.
+type Snapshot = BTreeMap<NonZeroU32, Vec<MessageDataItem<'static>>>;
+
+/// A change, and the flags its message has once the event is handed over,
 /// `None` when it left the mailbox.
 struct Delta {
     uid: NonZeroU32,
-    event: ImapMailboxWatchEvent,
+    event: ImapMailboxWatchChange,
     flags: Option<Vec<Flag<'static>>>,
 }
 
@@ -873,7 +883,7 @@ impl Delta {
     ) -> Self {
         Self {
             uid,
-            event: ImapMailboxWatchEvent::EnvelopeAdded { uid, items },
+            event: ImapMailboxWatchChange::EnvelopeAdded { uid, items },
             flags: Some(flags),
         }
     }
@@ -881,41 +891,16 @@ impl Delta {
     fn removed(uid: NonZeroU32) -> Self {
         Self {
             uid,
-            event: ImapMailboxWatchEvent::EnvelopeRemoved { uid },
+            event: ImapMailboxWatchChange::EnvelopeRemoved { uid },
             flags: None,
         }
     }
 }
 
-/// Hands every event over, each applied to `known` once the host took it,
-/// so the state accounts for exactly what was handed over.
-async fn hand_over<V: ImapMailboxWatchIo>(
-    io: Io<V>,
-    known: &mut ImapMailboxWatchState,
-    deltas: Vec<Delta>,
-) {
-    for Delta { uid, event, flags } in deltas {
-        io.r#yield::<ImapMailboxWatchEmit, _, _>(event, |()| ())
-            .await;
-
-        match flags {
-            Some(flags) => known.flags.insert(uid, flags),
-            None => known.flags.remove(&uid),
-        };
-    }
-}
-
-/// Refuses a resync keyed on UIDs the server no longer means.
-fn check_uid_validity(
-    known: NonZeroU32,
-    data: &ImapMailboxSelectData,
-) -> Result<(), ImapMailboxWatchError> {
-    match data.uid_validity {
-        Some(seen) if seen != known => {
-            Err(ImapMailboxWatchError::UidValidityChanged { known, seen })
-        }
-        _ => Ok(()),
-    }
+/// The UIDVALIDITY the server announced when it differs from the one
+/// `known` is keyed on: the mailbox was recreated meanwhile.
+fn recreated(known: &ImapMailboxWatchState, data: &ImapMailboxSelectData) -> Option<NonZeroU32> {
+    data.uid_validity.filter(|seen| *seen != known.uid_validity)
 }
 
 /// Pushes the flag events between two states of one message, and nothing
@@ -937,7 +922,7 @@ fn flag_deltas(
 
         deltas.push(Delta {
             uid,
-            event: ImapMailboxWatchEvent::FlagsAdded { uid, flags: added },
+            event: ImapMailboxWatchChange::FlagsAdded { uid, flags: added },
             flags: Some(flags),
         });
     }
@@ -945,7 +930,7 @@ fn flag_deltas(
     if !removed.is_empty() {
         deltas.push(Delta {
             uid,
-            event: ImapMailboxWatchEvent::FlagsRemoved {
+            event: ImapMailboxWatchChange::FlagsRemoved {
                 uid,
                 flags: removed,
             },
@@ -1139,12 +1124,12 @@ mod tests {
         NonZeroU32::new(n).expect("non-zero")
     }
 
-    fn uids(events: &[ImapMailboxWatchEvent]) -> Vec<(&'static str, u32)> {
+    fn uids(events: &[ImapMailboxWatchChange]) -> Vec<(&'static str, u32)> {
         let uids = events.iter().map(|event| match event {
-            ImapMailboxWatchEvent::EnvelopeAdded { uid, .. } => ("added", uid.get()),
-            ImapMailboxWatchEvent::FlagsAdded { uid, .. } => ("flagged", uid.get()),
-            ImapMailboxWatchEvent::FlagsRemoved { uid, .. } => ("unflagged", uid.get()),
-            ImapMailboxWatchEvent::EnvelopeRemoved { uid } => ("removed", uid.get()),
+            ImapMailboxWatchChange::EnvelopeAdded { uid, .. } => ("added", uid.get()),
+            ImapMailboxWatchChange::FlagsAdded { uid, .. } => ("flagged", uid.get()),
+            ImapMailboxWatchChange::FlagsRemoved { uid, .. } => ("unflagged", uid.get()),
+            ImapMailboxWatchChange::EnvelopeRemoved { uid } => ("removed", uid.get()),
         });
 
         uids.collect()

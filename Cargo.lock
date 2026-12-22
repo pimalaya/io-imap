@@ -654,7 +654,6 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#9d148f647e81f9846a3351a60282d9ee69a75654"
 
 [[package]]
 name = "io-fs"
@@ -774,12 +773,12 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#de826dd6e4a183584190e6e768d20ea0c9ede2df"
 dependencies = [
  "chrono",
  "io-free",
  "io-process",
  "io-sasl",
+ "io-time",
  "mime-rs",
  "pimalaya-config",
  "secrecy",
