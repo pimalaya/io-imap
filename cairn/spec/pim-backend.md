@@ -103,10 +103,16 @@ The `pim` feature SHALL enable `scram`, so that the binding builds without the d
 
 ### Requirement: The binding watches a mailbox
 
-`ImapPimConfig` SHALL implement io-pim's `PimWatch` with `type Cursor = ImapMailboxWatchState`, its options' `idle_timeout` taken from `PimWatchParams::idle` and its poll interval from `PimWatchParams::poll`. Without IDLE on the server and without a poll interval, it SHALL fail coded `unsupported`. It SHALL emit `PimEvent::Session(Watching)` for the opening and `PimEvent::Changes` for each batch, keyed by UID, flags as `PimFlag::from_raw` of their IMAP spelling. An interrupted wait or command SHALL end it with `Ok`, the session marked lost after an interrupted IDLE; a failure the network caused SHALL be coded `disconnected`. A session connect or start the network failed SHALL be coded `disconnected` rather than `session`.
+`ImapPimConfig` SHALL implement io-pim's `PimWatch` with `type Cursor = ImapMailboxWatchState`, its options' `idle_timeout` taken from `PimWatchParams::idle` and its poll interval from `PimWatchParams::poll`. Given other than one collection of the mail domain, it SHALL fail coded `unsupported`, a session having one mailbox selected at a time. Without IDLE on the server and without a poll interval, it SHALL fail coded `unsupported`. It SHALL emit `PimEvent::Session(Watching)` for the opening and `PimEvent::Changes` for each batch, naming the mailbox as the params do, keyed by UID, flags as `PimFlag::from_raw` of their IMAP spelling. An interrupted wait or command SHALL end it with `PimWatchEnd::Interrupted`, the only end it gives, the session marked lost after an interrupted IDLE; a failure the network caused SHALL be coded `disconnected`. A failure coded `disconnected`, `rate-limited` or `busy` SHALL keep the cursor, any other SHALL take it away. A session connect or start the network failed SHALL be coded `disconnected` rather than `session`.
 
 #### Scenario: No IDLE and no poll
 
 - **GIVEN** a session whose capabilities lack `IDLE`
 - **WHEN** `watch` runs without a poll interval
 - **THEN** it fails coded `unsupported` without writing a line
+
+#### Scenario: A refusal while watching
+
+- **GIVEN** a watch resumed from a cursor
+- **WHEN** the server answers its EXAMINE `NO [NOPERM]`
+- **THEN** it fails coded `permission-denied` and the cursor is gone

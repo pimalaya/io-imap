@@ -199,7 +199,7 @@ On the QRESYNC path, an EXAMINE naming no HIGHESTMODSEQ (a mailbox never written
 
 ### Requirement: The watch emits through io.emit
 
-The watch SHALL ask its host for no request of its own beyond an IDLE's and a sleep: it SHALL emit through `io.emit`, never suspended by it, what the function `emit` its caller gives makes of each `ImapMailboxWatchEvent`, `Opened` once then one `Changes` per resync that found any, each batch applied to the state once emitted.
+The watch SHALL ask its host for no request of its own beyond an IDLE's and a sleep: it SHALL emit through `io.emit`, never suspended by it, what the closure `emit` its caller gives makes of each `ImapMailboxWatchEvent`, `Opened` once then one `Changes` per resync that found any, each batch applied to the state once emitted.
 
 #### Scenario: Events mapped by the caller
 

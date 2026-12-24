@@ -417,17 +417,18 @@ pub struct ImapMailboxWatchOptions {
 ///
 /// Returns the IDLE still running when the host interrupted it, nothing
 /// when it interrupted the sleep of a polling watch.
-pub async fn imap_mailbox_watch<V, E>(
+pub async fn imap_mailbox_watch<V, E, F>(
     io: Io<V>,
     handle: Handle,
     capability: &[Capability<'_>],
     mailbox: Mailbox<'_>,
     state: &mut Option<ImapMailboxWatchState>,
     opts: ImapMailboxWatchOptions,
-    emit: fn(ImapMailboxWatchEvent) -> E,
+    emit: F,
 ) -> Result<Option<ImapIdling>, ImapMailboxWatchError>
 where
     V: ImapMailboxWatchIo + Emits<E>,
+    F: Fn(ImapMailboxWatchEvent) -> E,
 {
     let qresync = match capability.contains(&Capability::QResync) {
         true => enable_qresync(io, handle).await?,
@@ -510,15 +511,15 @@ async fn enable_qresync<V: ImapMailboxWatchIo>(
 }
 
 /// The mailbox a watch reads, and how.
-struct Watch<'m, E> {
+struct Watch<'m, F> {
     handle: Handle,
     mailbox: Mailbox<'m>,
     qresync: bool,
     opened: bool,
-    emit: fn(ImapMailboxWatchEvent) -> E,
+    emit: F,
 }
 
-impl<E> Watch<'_, E> {
+impl<E, F: Fn(ImapMailboxWatchEvent) -> E> Watch<'_, F> {
     /// Examines the mailbox and reads every UID and flags.
     async fn baseline<V: ImapMailboxWatchIo + Emits<E>>(
         &mut self,

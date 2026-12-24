@@ -41,7 +41,7 @@ use io_free::{buffer::Handle, io::Io, vocab::Emits};
 use io_net::{NetAsk, NetError};
 use io_pim::{
     capability::{
-        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimCapabilities, PimCapability as C, PimDomain, PimSearchOption as O,
         PimSupport::{self, Full, None as Not, Partial, Server},
     },
     error::{PimError, PimErrorCode, Result},
@@ -74,7 +74,9 @@ use io_pim::{
     },
     sasl::PimSasl,
     session::{PimBackend, PimSession, PimSessionOpen},
-    watch::{PimChange, PimEvent, PimWatch, PimWatchParams, PimWatchSession},
+    watch::{
+        PimChange, PimChanges, PimEvent, PimWatch, PimWatchEnd, PimWatchParams, PimWatchSession,
+    },
 };
 use log::debug;
 use mime::{header::marker::MESSAGE_ID, tree::cst::MimeCst};
@@ -1101,30 +1103,72 @@ where
     /// point and the flags of every message.
     type Cursor = ImapMailboxWatchState;
 
-    /// Watches the mailbox, a role other than the inbox read off the
-    /// listing, with IDLE (RFC 2177) renewed every `idle` (the watch's
+    /// Watches the one mailbox of `params`, a role other than the inbox
+    /// read off the listing, with IDLE (RFC 2177) renewed every `idle` (the watch's
     /// default when `None`), or re-reads it every `poll`; the changes are
     /// keyed by UID. Without IDLE on the server and without `poll`,
-    /// `unsupported`.
+    /// `unsupported`; so is any other set of collections, a session having
+    /// one mailbox selected at a time.
     ///
     /// An interrupted wait ends the watch, the session lost so that it is
     /// closed rather than reused while still idling; so does a read
     /// interrupted in the middle of a command. A failure the network
-    /// caused is coded `disconnected`.
+    /// caused is coded `disconnected` and keeps the cursor, as one asking
+    /// to wait does (`rate-limited`, `busy`); any other takes it away, the
+    /// next watch reading the mailbox again.
     async fn watch(
         &self,
         io: Io<V>,
         session: &mut ImapSession,
         params: &PimWatchParams<'_>,
         cursor: &mut Option<ImapMailboxWatchState>,
-    ) -> Result<()> {
+    ) -> Result<PimWatchEnd> {
+        let [collection] = params.collections else {
+            let text = "IMAP watches one mailbox per session";
+            return Err(PimError::new(PimErrorCode::Unsupported, text));
+        };
+
+        if collection.domain != PimDomain::Mail {
+            let text = "IMAP watches mailboxes only";
+            return Err(PimError::new(PimErrorCode::Unsupported, text));
+        }
+
         let idles = session.capability.contains(&Capability::Idle);
         if !idles && params.poll.is_none() {
             let text = "IMAP server without IDLE, watch it with a poll interval";
             return Err(PimError::new(PimErrorCode::Unsupported, text));
         }
 
-        let name = self.resolve(io, session, params.collection).await?;
+        let watched = self
+            .follow(io, session, collection.name, params, cursor)
+            .await;
+
+        if let Err(err) = &watched {
+            match err.code {
+                PimErrorCode::Disconnected | PimErrorCode::RateLimited | PimErrorCode::Busy => {}
+                _ => *cursor = None,
+            }
+        }
+
+        watched.map(|()| PimWatchEnd::Interrupted)
+    }
+}
+
+impl ImapPimConfig {
+    /// Watches the mailbox `collection` names until the host interrupts
+    /// it.
+    async fn follow<V>(
+        &self,
+        io: Io<V>,
+        session: &mut ImapSession,
+        collection: &str,
+        params: &PimWatchParams<'_>,
+        cursor: &mut Option<ImapMailboxWatchState>,
+    ) -> Result<()>
+    where
+        V: ImapRunIo + ImapMailboxWatchIo + Emits<PimEvent>,
+    {
+        let name = self.resolve(io, session, collection).await?;
         let mailbox = parse_mailbox(&name)?;
         let capability = session.capability.clone();
         let opts = ImapMailboxWatchOptions {
@@ -1139,7 +1183,7 @@ where
             mailbox,
             cursor,
             opts,
-            pim_event,
+            |event| pim_event(collection, event),
         );
 
         match session.run(watch).await {
@@ -1158,9 +1202,9 @@ where
     }
 }
 
-/// The PIM event of a watch event: its opening reads as watching, its
-/// changes keyed by UID.
-fn pim_event(event: ImapMailboxWatchEvent) -> PimEvent {
+/// The PIM event of a watch event on the mailbox `collection` names: its
+/// opening reads as watching, its changes keyed by UID.
+fn pim_event(collection: &str, event: ImapMailboxWatchEvent) -> PimEvent {
     let changes = match event {
         ImapMailboxWatchEvent::Opened => return PimEvent::Session(PimWatchSession::Watching),
         ImapMailboxWatchEvent::Changes(changes) => changes,
@@ -1189,7 +1233,11 @@ fn pim_event(event: ImapMailboxWatchEvent) -> PimEvent {
         },
     });
 
-    PimEvent::Changes(changes.collect())
+    PimEvent::Changes(PimChanges {
+        domain: PimDomain::Mail,
+        collection: String::from(collection),
+        changes: changes.collect(),
+    })
 }
 
 /// Whether the host interrupted a read of `err`'s command.
@@ -2001,7 +2049,7 @@ mod tests {
         },
         sasl::PimSasl,
         session::{PimSession, PimSessionOpen},
-        watch::{PimChange, PimEvent, PimWatch, PimWatchParams},
+        watch::{PimChange, PimEvent, PimWatch, PimWatchCollection, PimWatchEnd, PimWatchParams},
     };
     use io_random::RandomBytes;
     use io_time::{TimeNow, TimeSleep};
@@ -2986,10 +3034,24 @@ mod tests {
         session: &mut ImapSession,
         reads: &[&str],
         cursor: &mut Option<ImapMailboxWatchState>,
-    ) -> (Result<()>, Vec<String>, Vec<String>) {
+    ) -> (Result<PimWatchEnd>, Vec<String>, Vec<String>) {
+        let inbox = PimWatchCollection {
+            domain: PimDomain::Mail,
+            name: "INBOX",
+        };
+        watched_all(session, reads, cursor, &[inbox])
+    }
+
+    /// Watches `collections` as [`watched`] does INBOX.
+    fn watched_all(
+        session: &mut ImapSession,
+        reads: &[&str],
+        cursor: &mut Option<ImapMailboxWatchState>,
+        collections: &[PimWatchCollection<'_>],
+    ) -> (Result<PimWatchEnd>, Vec<String>, Vec<String>) {
         let (config, _) = backend(&[]);
         let params = PimWatchParams {
-            collection: "INBOX",
+            collections,
             poll: None,
             idle: None,
         };
@@ -3037,8 +3099,9 @@ mod tests {
     fn named(event: PimEvent) -> String {
         match event {
             PimEvent::Session(session) => format!("{session:?}"),
-            PimEvent::Changes(changes) => {
-                let changes = changes.iter().map(|change| match change {
+            PimEvent::Changes(batch) => {
+                assert_eq!("INBOX", batch.collection);
+                let changes = batch.changes.iter().map(|change| match change {
                     PimChange::Added(id) => format!("+{id}"),
                     PimChange::Removed(id) => format!("-{id}"),
                     PimChange::Edited(id) => format!("~{id}"),
@@ -3086,15 +3149,63 @@ mod tests {
         assert_eq!(2, cursor.unwrap().flags.len());
     }
 
-    /// The stream ending in a command fails the watch `disconnected`.
+    /// What a watch of INBOX knows, one message read.
+    fn known() -> ImapMailboxWatchState {
+        let (_, mut session) = backend(&["IDLE"]);
+        let mut cursor = None;
+        let first = examined("A1");
+        let reads = [
+            first.as_str(),
+            "* 1 FETCH (UID 1 FLAGS ())\r\nA2 OK done\r\n",
+        ];
+        let _ = watched(&mut session, &reads, &mut cursor);
+        cursor.unwrap()
+    }
+
+    /// The stream ending in a command fails the watch `disconnected`, its
+    /// cursor kept.
     #[test]
     fn a_watch_losing_its_stream_fails_disconnected() {
         let (_, mut session) = backend(&["IDLE"]);
-        let (output, _, events) = watched(&mut session, &[""], &mut None);
+        let mut cursor = Some(known());
+        let (output, _, events) = watched(&mut session, &[""], &mut cursor);
 
         assert_eq!("disconnected", output.unwrap_err().code.name());
         assert!(events.is_empty());
         assert!(session.is_lost());
+        assert!(cursor.is_some());
+    }
+
+    /// A refusal takes the cursor away, the next watch reading the mailbox
+    /// again.
+    #[test]
+    fn a_watch_refused_drops_its_cursor() {
+        let (_, mut session) = backend(&["IDLE"]);
+        let mut cursor = Some(known());
+        let reads = ["A1 NO [NOPERM] denied\r\n"];
+        let (output, _, _) = watched(&mut session, &reads, &mut cursor);
+
+        assert_eq!("permission-denied", output.unwrap_err().code.name());
+        assert!(cursor.is_none());
+    }
+
+    /// Two mailboxes, or a collection that is none, are not one session's
+    /// watch.
+    #[test]
+    fn a_watch_of_other_than_one_mailbox_is_unsupported() {
+        let collection = |domain, name| PimWatchCollection { domain, name };
+        let two = [
+            collection(PimDomain::Mail, "INBOX"),
+            collection(PimDomain::Mail, "Sent"),
+        ];
+        let calendar = [collection(PimDomain::Calendar, "Home")];
+
+        for collections in [&two[..], &calendar[..], &[]] {
+            let (_, mut session) = backend(&["IDLE"]);
+            let (output, lines, _) = watched_all(&mut session, &[], &mut None, collections);
+            assert_eq!("unsupported", output.unwrap_err().code.name());
+            assert!(lines.is_empty());
+        }
     }
 
     /// A server without IDLE is watched only with a poll interval.

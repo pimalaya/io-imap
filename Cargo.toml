@@ -99,7 +99,7 @@ io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-pim.path = "../io-pim"
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
 io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
 io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
