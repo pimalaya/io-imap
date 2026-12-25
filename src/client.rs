@@ -35,7 +35,7 @@ use core::{
     num::{NonZeroU32, NonZeroU64},
 };
 
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
 use imap_codec::imap_types::{
     command::SelectParameter,
@@ -101,6 +101,17 @@ pub struct ImapSession {
     /// The capabilities advertised once the session opened, empty when
     /// opened elsewhere.
     pub capability: Vec<Capability<'static>>,
+    /// Whether QRESYNC is on for the session (see
+    /// [`ImapSessionOpenOptions::qresync`]).
+    pub qresync: bool,
+    /// The mailbox selected, by which a sync spares selecting it again;
+    /// `None` when unknown.
+    ///
+    /// The SELECT, EXAMINE, CLOSE and UNSELECT of [`ImapRun`] forget it: a
+    /// caller running their coroutines on the session itself does too.
+    pub selected: Option<String>,
+    #[cfg(feature = "pim")]
+    pub(crate) sync: crate::pim::sync::ImapSyncState,
     lost: bool,
 }
 
@@ -111,6 +122,10 @@ impl ImapSession {
             handle,
             pre_authenticated: false,
             capability: Vec::new(),
+            qresync: false,
+            selected: None,
+            #[cfg(feature = "pim")]
+            sync: Default::default(),
             lost: false,
         }
     }
@@ -165,12 +180,10 @@ async fn imap_client_session_open<V: ImapRunIo>(
 
     match imap_session_start(io, handle, transport, sasl, opts).await {
         Ok(data) => {
-            let session = ImapSession {
-                handle,
-                pre_authenticated: data.pre_authenticated,
-                capability: data.capability.clone(),
-                lost: false,
-            };
+            let mut session = ImapSession::new(handle);
+            session.pre_authenticated = data.pre_authenticated;
+            session.capability = data.capability.clone();
+            session.qresync = data.qresync;
 
             Ok((session, data.capability))
         }
@@ -385,7 +398,10 @@ run_traits! {
         mailbox: Mailbox<'_>,
         opts: ImapMailboxSelectOptions,
     ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapClientError> {
-        session.run(imap_mailbox_select(io, session.handle, mailbox, opts))
+        async move {
+            session.selected = None;
+            session.run(imap_mailbox_select(io, session.handle, mailbox, opts)).await
+        }
     }
 
     /// `SELECT <mailbox> (QRESYNC ...)`.
@@ -403,6 +419,7 @@ run_traits! {
         async move {
             let parameters = qresync_parameters(uid_validity, highest_mod_seq, capability)?;
             let opts = ImapMailboxSelectOptions { parameters };
+            session.selected = None;
             session.run(imap_mailbox_select(io, session.handle, mailbox, opts)).await
         }
     }
@@ -413,17 +430,26 @@ run_traits! {
         mailbox: Mailbox<'_>,
         opts: ImapMailboxExamineOptions,
     ) -> Result<ImapCommandOutput<ImapMailboxSelectData>, ImapClientError> {
-        session.run(imap_mailbox_examine(io, session.handle, mailbox, opts))
+        async move {
+            session.selected = None;
+            session.run(imap_mailbox_examine(io, session.handle, mailbox, opts)).await
+        }
     }
 
     /// `CLOSE`; expunges deleted messages and unselects the mailbox.
     fn imap_mailbox_close(session: &mut ImapSession) -> Result<(), ImapClientError> {
-        session.run(imap_mailbox_close(io, session.handle))
+        async move {
+            session.selected = None;
+            session.run(imap_mailbox_close(io, session.handle)).await
+        }
     }
 
     /// `UNSELECT`; unselects the mailbox without expunging.
     fn imap_mailbox_unselect(session: &mut ImapSession) -> Result<(), ImapClientError> {
-        session.run(imap_mailbox_unselect(io, session.handle))
+        async move {
+            session.selected = None;
+            session.run(imap_mailbox_unselect(io, session.handle)).await
+        }
     }
 
     /// `CHECK`; requests a mailbox checkpoint and returns the updates the
@@ -659,7 +685,7 @@ run_traits! {
 }
 
 /// Validates a QRESYNC SELECT against the advertised capabilities.
-fn qresync_parameters(
+pub(crate) fn qresync_parameters(
     uid_validity: NonZeroU32,
     highest_mod_seq: u64,
     capability: &[Capability<'_>],

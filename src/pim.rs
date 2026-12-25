@@ -9,7 +9,10 @@
 //! note (io-pim's `PimCapabilities`), the others answered `Unsupported`.
 //! It opens the session with the secret given in clear, keeps it alive
 //! with `NOOP` and closes it with `LOGOUT` (`PimSessionOpen`); a session a
-//! failure lost is never reopened, its commands failing.
+//! failure lost is never reopened, its commands failing. [`sync`] lists the
+//! mailboxes for a caller keeping a copy of them.
+
+pub mod sync;
 
 use core::{error::Error, num::NonZeroU32, str};
 
@@ -249,7 +252,7 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
                 true => PimErrorCode::Disconnected,
                 false => PimErrorCode::Session,
             };
-            PimError::caused(code, &err)
+            PimError::originated(code, err)
         };
         let handle = imap_session_connect(io, transport, opts)
             .await
@@ -260,6 +263,7 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
             Ok(data) => {
                 let mut session = ImapSession::new(handle);
                 session.capability = data.capability;
+                session.qresync = data.qresync;
                 return Ok(session);
             }
             Err(err) => err,
@@ -283,7 +287,10 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
         };
 
         match refused {
-            true => Err(PimError::caused(PimErrorCode::Secret, &err)),
+            true => {
+                let err = ImapClientError::from(err);
+                Err(PimError::originated(PimErrorCode::Secret, err))
+            }
             false => Err(session(err)),
         }
     }
@@ -1176,6 +1183,7 @@ impl ImapPimConfig {
             poll: params.poll,
         };
 
+        session.selected = None;
         let watch = imap_mailbox_watch(
             io,
             session.handle,
@@ -1306,8 +1314,12 @@ async fn select<V: ImapRunIo>(
 ) -> Result<ImapMailboxSelectData> {
     let selected = parse_mailbox(mailbox)?;
     let select = imap_mailbox_select(io, session.handle, selected, Default::default());
+    session.selected = None;
     match session.run(select).await {
-        Ok(selected) => Ok(selected.into_data("SELECT")),
+        Ok(selected) => {
+            session.selected = Some(mailbox.to_string());
+            Ok(selected.into_data("SELECT"))
+        }
         Err(err) => Err(refused(io, session, mailbox, err).await),
     }
 }
@@ -1481,7 +1493,7 @@ async fn delimiter<V: ImapRunIo>(io: Io<V>, session: &mut ImapSession) -> Result
     Ok(delimiter.map(|delimiter| delimiter.inner()))
 }
 
-/// A command that failed, its causes kept: `disconnected` when it lost the
+/// A command that failed, kept as the origin: `disconnected` when it lost the
 /// connection (the stream ended, the network failed, a timeout), else
 /// `permission-denied` on `NOPERM`, `quota-exceeded` on `OVERQUOTA` (RFC
 /// 5530 section 3), else `backend`.
@@ -1494,7 +1506,7 @@ fn failed(err: ImapClientError) -> PimError {
         Some(Code::OverQuota) => PimErrorCode::QuotaExceeded,
         _ => PimErrorCode::Backend,
     };
-    PimError::caused(code, &err)
+    PimError::originated(code, err)
 }
 
 /// The envelope of one `FETCH` row (RFC 3501 section 7.4.2), as the

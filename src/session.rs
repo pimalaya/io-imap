@@ -89,10 +89,15 @@ use core::{error::Error, fmt};
 
 #[cfg(feature = "url")]
 use alloc::format;
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use imap_codec::imap_types::{
-    core::{IString, NString},
+    core::{Atom, IString, NString, Vec1},
+    extensions::enable::CapabilityEnable,
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
@@ -116,9 +121,10 @@ use crate::rfc7677::auth_scram_sha_256::*;
 use crate::{
     coroutine::ImapSessionIo,
     rfc3501::{authenticate::*, capability::*, greeting::*, login::*, starttls::*},
+    rfc5161::enable::imap_extension_enable,
     rfc7628::auth_oauthbearer::*,
     sasl::{auth_anonymous::*, auth_login::*, auth_plain::*, auth_xoauth2::*},
-    send::ImapStatusError,
+    send::{ImapCommandError, ImapStatusError},
 };
 
 /// Failure causes while opening an IMAP session.
@@ -157,6 +163,8 @@ pub enum ImapSessionOpenError {
     Greeting(ImapGreetingGetError),
     /// The CAPABILITY coroutine failed.
     Capability(ImapCapabilityGetError),
+    /// The ENABLE of [`ImapSessionOpenOptions::qresync`] failed.
+    Enable(ImapCommandError),
     /// The LOGIN coroutine failed.
     Login(ImapLoginError),
     /// The SASL ANONYMOUS coroutine failed.
@@ -176,10 +184,11 @@ pub enum ImapSessionOpenError {
 
 impl ImapSessionOpenError {
     /// The status of the NO or BAD that refused the CAPABILITY, the
-    /// LOGIN or the mechanism.
+    /// ENABLE, the LOGIN or the mechanism.
     pub(crate) fn status(&self) -> Option<&ImapStatusError> {
         match self {
             Self::Capability(err) => err.status(),
+            Self::Enable(err) => err.status(),
             Self::Login(err) => err.status(),
             Self::AuthAnonymous(err) => err.status(),
             Self::AuthLogin(err) => err.status(),
@@ -207,6 +216,7 @@ impl ImapSessionOpenError {
             Self::StartTls(err) => err.ends_session(),
             Self::Greeting(err) => err.ends_session(),
             Self::Capability(err) => err.is_bye(),
+            Self::Enable(err) => err.is_bye(),
             Self::Login(err) => err.is_bye(),
             Self::AuthAnonymous(err) => err.is_bye(),
             Self::AuthLogin(err) => err.is_bye(),
@@ -254,6 +264,7 @@ impl fmt::Display for ImapSessionOpenError {
             Self::StartTls(err) => fmt::Display::fmt(err, f),
             Self::Greeting(err) => fmt::Display::fmt(err, f),
             Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::Enable(err) => fmt::Display::fmt(err, f),
             Self::Login(err) => fmt::Display::fmt(err, f),
             Self::AuthAnonymous(err) => fmt::Display::fmt(err, f),
             Self::AuthLogin(err) => fmt::Display::fmt(err, f),
@@ -273,6 +284,7 @@ impl Error for ImapSessionOpenError {
             Self::StartTls(err) => err.source(),
             Self::Greeting(err) => err.source(),
             Self::Capability(err) => err.source(),
+            Self::Enable(err) => err.source(),
             Self::Login(err) => err.source(),
             Self::AuthAnonymous(err) => err.source(),
             Self::AuthLogin(err) => err.source(),
@@ -486,6 +498,12 @@ pub struct ImapSessionOpenOptions {
     /// The network settings the connection opens with, as the
     /// application numbers them; the host maps it to its TLS and proxy.
     pub profile: NetProfile,
+    /// Whether to `ENABLE` CONDSTORE and QRESYNC (RFC 7162) once
+    /// authenticated, on a server advertising it: only possible before a
+    /// mailbox is selected, and needed for a SELECT to tell what changed.
+    ///
+    /// The server then sends `VANISHED` where it sent `EXPUNGE`.
+    pub qresync: bool,
 }
 
 /// An opened IMAP session.
@@ -497,6 +515,9 @@ pub struct ImapSessionOpenData {
     /// Whether the greeting was `PREAUTH`: the session opened already
     /// authenticated, so the SASL step was skipped.
     pub pre_authenticated: bool,
+    /// Whether QRESYNC is on: asked for and named by `ENABLED`. A server
+    /// may advertise it and enable nothing (iCloud).
+    pub qresync: bool,
 }
 
 /// Opens an IMAP session: connects as `transport` says, then starts the
@@ -549,7 +570,8 @@ pub async fn imap_session_connect<V: ImapSessionIo>(
 
 /// Starts the session on the connection `handle`: STARTTLS and the
 /// capabilities re-read over TLS when `opts.starttls`, the greeting
-/// otherwise, then authentication with `sasl`.
+/// otherwise, then authentication with `sasl`, and QRESYNC enabled when
+/// `opts.qresync`.
 ///
 /// The greeting precedes STARTTLS, which discards it, and RFC 3501
 /// §6.2.1 invalidates the capabilities read before the upgrade, so they
@@ -581,6 +603,7 @@ pub async fn imap_session_start<V: ImapSessionIo>(
             ImapSessionOpenData {
                 capability: imap_capability_get(io, handle).await?,
                 pre_authenticated: false,
+                qresync: false,
             }
         }
         None => {
@@ -593,19 +616,44 @@ pub async fn imap_session_start<V: ImapSessionIo>(
             ImapSessionOpenData {
                 capability: greeting.capability,
                 pre_authenticated: greeting.pre_authenticated,
+                qresync: false,
             }
         }
     };
 
-    if data.pre_authenticated {
-        return Ok(data);
-    }
-
-    if let Some(sasl) = sasl {
+    let qresync = opts.qresync;
+    if let (false, Some(sasl)) = (data.pre_authenticated, sasl) {
         data.capability = auth(io, handle, sasl.into(), &data.capability, opts).await?;
     }
 
+    if qresync && data.capability.contains(&Capability::QResync) {
+        data.qresync = qresync_enable(io, handle).await?;
+    }
+
     Ok(data)
+}
+
+/// `ENABLE`s CONDSTORE and QRESYNC: whether `ENABLED` names the latter.
+async fn qresync_enable<V: ImapSessionIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<bool, ImapSessionOpenError> {
+    let atom = Atom::try_from("QRESYNC").expect("`QRESYNC` is a valid IMAP atom");
+    let capabilities = vec![CapabilityEnable::CondStore, CapabilityEnable::from(atom)];
+    let capabilities = Vec1::try_from(capabilities).expect("the capabilities are two");
+
+    debug!("enable QRESYNC");
+    let enabled = imap_extension_enable(io, handle, capabilities).await;
+    let enabled = enabled.map_err(ImapSessionOpenError::Enable)?;
+    let enabled = enabled.unwrap_or_default();
+    let named = |cap: &CapabilityEnable<'_>| cap.to_string().eq_ignore_ascii_case("QRESYNC");
+    let qresync = enabled.iter().any(named);
+
+    if !qresync {
+        debug!("server advertises QRESYNC and did not enable it");
+    }
+
+    Ok(qresync)
 }
 
 /// The host name to upgrade the connection with STARTTLS, when asked.

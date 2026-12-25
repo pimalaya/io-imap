@@ -110,6 +110,43 @@ fn preauth_greeting_skips_the_sasl_step() {
     assert!(data.pre_authenticated);
 }
 
+/// QRESYNC is on only once `ENABLED` names it: iCloud advertises it, answers
+/// a bare OK, then reports no change to a SELECT asking them.
+#[test]
+fn qresync_is_on_once_the_server_names_it_enabled() {
+    let transport = || ImapSessionTransport::Unix("/run/sirup.sock".to_string());
+    let opts = |qresync| ImapSessionOpenOptions {
+        qresync,
+        ..Default::default()
+    };
+    let connect = || Connect(NetEndpoint::Unix("/run/sirup.sock".to_string()));
+    let greeting = Read(b"* PREAUTH [CAPABILITY IMAP4REV1 QRESYNC] ready\r\n");
+    let enable = Write(b"A1 ENABLE CONDSTORE QRESYNC\r\n");
+
+    for (answer, on) in [
+        (&b"* ENABLED CONDSTORE qresync\r\nA1 OK done\r\n"[..], true),
+        (b"* ENABLED CONDSTORE\r\nA1 OK done\r\n", false),
+        (b"A1 OK done\r\n", false),
+    ] {
+        let steps = [connect(), greeting.clone(), enable.clone(), Read(answer)];
+        let (_, data) = open(transport(), None, opts(true), &steps).unwrap();
+        assert_eq!(on, data.qresync);
+    }
+
+    let steps = [connect(), greeting.clone()];
+    let (_, data) = open(transport(), None, opts(false), &steps).unwrap();
+    assert!(!data.qresync, "nothing is asked unless told");
+
+    let bare = Read(b"* PREAUTH [CAPABILITY IMAP4REV1] ready\r\n");
+    let (_, data) = open(transport(), None, opts(true), &[connect(), bare]).unwrap();
+    assert!(!data.qresync, "nor of a server not advertising it");
+
+    let refused = Read(b"A1 NO not now\r\n");
+    let steps = [connect(), greeting, enable, refused];
+    let err = open(transport(), None, opts(true), &steps).unwrap_err();
+    assert!(matches!(err, ImapSessionOpenError::Enable(_)));
+}
+
 /// The connection asks the profile of the options, so the host opens
 /// it with the network settings of this session's own configuration.
 #[test]

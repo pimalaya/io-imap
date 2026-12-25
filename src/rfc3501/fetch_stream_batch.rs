@@ -433,7 +433,7 @@ pub async fn imap_message_fetch_stream_batch<V: ImapMessageFetchStreamBatchIo>(
 /// `* 12 FETCH (UID 34 BODY[] {1234}`. Scans for a `UID` token (word
 /// boundary left, whitespace and digits right); `None` when absent or
 /// unparseable.
-fn parse_uid(line: &[u8]) -> Option<u32> {
+pub(crate) fn parse_uid(line: &[u8]) -> Option<u32> {
     let mut i = 0;
     while i + 3 <= line.len() {
         let is_uid = line[i..i + 3].eq_ignore_ascii_case(b"UID");

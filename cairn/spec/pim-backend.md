@@ -116,3 +116,54 @@ The `pim` feature SHALL enable `scram`, so that the binding builds without the d
 - **GIVEN** a watch resumed from a cursor
 - **WHEN** the server answers its EXAMINE `NO [NOPERM]`
 - **THEN** it fails coded `permission-denied` and the cursor is gone
+
+### Requirement: The session enables QRESYNC on demand
+
+With `ImapSessionOpenOptions::qresync`, off by default, a session opening on a server advertising QRESYNC SHALL send `ENABLE CONDSTORE QRESYNC` once authenticated, before any mailbox is selected, and `qresync` SHALL be true only when the `ENABLED` response names it (RFC 5161): a server advertising it and answering a bare OK did not enable it. A refused ENABLE SHALL fail the opening (`ImapSessionOpenError::Enable`). `ImapSession` SHALL keep `qresync` and the mailbox the binding selected (`selected`), forgotten by every command that selects or closes one, and before a select is answered.
+
+#### Scenario: Advertised, not enabled
+
+- **GIVEN** a server advertising QRESYNC
+- **WHEN** it answers the ENABLE with a bare OK
+- **THEN** the session opens with `qresync` false
+
+### Requirement: The binding lists a mailbox for a sync
+
+`ImapPimConfig` SHALL implement io-pim's `PimSync` for the mail domain, any other coded `unsupported`. A checkpoint SHALL be the UIDVALIDITY and the HIGHESTMODSEQ of the mailbox, 12 octets.
+
+- A delta SHALL be a `SELECT` with the QRESYNC parameter, the ids it says vanished being gone; without QRESYNC enabled or a modseq in the checkpoint it SHALL be the first page of a round.
+- A round SHALL search the UIDs once, list them newest first, close on what arrived while it ran, and resume from its cursor on another session. A scope SHALL become `SINCE` and `BEFORE`, every UID of the mailbox then coming with the last page.
+- A message the caller holds SHALL be listed with its flags alone, any other with its header fields, its size and its attachment mark.
+- A UIDVALIDITY other than the checkpoint's SHALL answer `Renumbered`, whatever the listing.
+- A row that does not decode SHALL fail the page.
+
+#### Scenario: Nothing changed
+
+- **GIVEN** a checkpoint and a server with QRESYNC enabled
+- **WHEN** a delta is asked on a mailbox that did not move
+- **THEN** one `SELECT` is written, no `FETCH`, and the page is empty
+
+#### Scenario: A round resumed
+
+- **GIVEN** a cursor of a round cut on another session
+- **WHEN** the next page is asked
+- **THEN** the UIDs are searched again and only those the round did not list are read
+
+### Requirement: Bodies are streamed for a sync
+
+`fetch` SHALL read a batch with one `UID FETCH`, on the mailbox selected already when it is the one asked, each body handed over in pieces through io-pim's `PimSyncBody` requests under the UID its own row names. A UID the server says it no longer holds SHALL be answered gone. A failure in the middle of a response SHALL mark the session lost.
+
+#### Scenario: Two batches of one mailbox
+
+- **GIVEN** a session whose last select was `INBOX`
+- **WHEN** `fetch` reads two batches of it
+- **THEN** no `SELECT` is written
+
+### Requirement: A failure keeps its origin
+
+A failure the binding builds from a command or an opening SHALL keep its `ImapClientError` as the origin of the `PimError`, so that a caller tells what the code does not.
+
+#### Scenario: A refused sign-in
+
+- **WHEN** the server refuses the credentials
+- **THEN** the error is coded `secret` and its origin is the login's or the AUTHENTICATE's error

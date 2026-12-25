@@ -59,6 +59,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
+- Added io-pim's sync to `pim::ImapPimConfig` (`PimSync`): a mailbox listed page by page, as what changed since a checkpoint (QRESYNC) or whole, and its bodies streamed.
+- **BREAKING**: Added `ImapSessionOpenOptions::qresync`, off by default, which enables QRESYNC once the session is authenticated on a server advertising it, `ImapSessionData::qresync`, whether the server enabled it, and `ImapSessionOpenError::Enable`.
+- Added `client::ImapSession::qresync` and `client::ImapSession::selected`, the mailbox the `pim` binding selected.
+- Added the `ImapClientError` behind a failure of the `pim` binding as the origin of its `PimError`.
 - Added io-pim's watch to `pim::ImapPimConfig`: one mailbox, over IDLE or a poll every `poll`, any other set of collections refused `unsupported`. The cursor `watch::ImapMailboxWatchState` is kept when the connection is lost or the server asks to wait, and taken away on any other failure; a lost connection is coded `disconnected`.
 - Added `pim::imap_pim_envelope`, the io-pim envelope of one `FETCH` row the envelope listing and search give, for an application printing the envelopes of its own `FETCH`.
 - Added `client::ImapRun` and `client::ImapRunAsync`, io-free's `Run` and `RunAsync` extended with the session and its commands by `run_traits!`, for every catalogue answering a session's requests and `NetClose` (`client::ImapRunIo`); `client::ImapBodyRun` and `ImapBodyRunAsync`, the streamed FETCHes and APPEND, for a catalogue with a body module; `client::ImapWatchRun` and `ImapWatchRunAsync`, the mailbox watch, for a catalogue with a clock and a watch module.
