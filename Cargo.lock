@@ -667,7 +667,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#5ea5ac9d63f2ba219358a373210d4ca5ce3deb0d"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#dc189e8d636ff1cda6570cb0da4f0b8db8eb224e"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -753,7 +753,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#f06d12e5ad5b102d319e8b336d09a9a554fbcdc7"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#b1922bc4f383f0c794cd1260f38662cc2afe5362"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -774,7 +774,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#8da74e0722f94923b363cce645c0fd32ae72a1ff"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#9d419b2fc720468434dfbc0116d672d2fa62639d"
 dependencies = [
  "chrono",
  "io-free",
@@ -1104,7 +1104,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-config"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#34a32133b2e612f7259f2757c549dab4cca665c6"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#a6cdb3e08bb593d84e895510a9efb4a3978cecc5"
 dependencies = [
  "io-env",
  "io-free",
