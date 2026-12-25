@@ -22,8 +22,9 @@ use io_imap::{
     server::*,
     types::{
         command::{Command, CommandBody},
+        core::Text,
         mailbox::Mailbox,
-        response::{Capability, Response},
+        response::{Bye, Capability, Code, CodeOther, Response},
     },
 };
 #[cfg(feature = "client")]
@@ -73,6 +74,7 @@ struct Link {
     writes: Vec<String>,
     commands: Vec<&'static str>,
     idle_push: Vec<&'static str>,
+    refusal: ImapServerVerdict,
     events: Vec<&'static str>,
     closed: bool,
     greeting: String,
@@ -89,6 +91,7 @@ impl Link {
             writes: Vec::new(),
             commands: Vec::new(),
             idle_push: Vec::new(),
+            refusal: ImapServerVerdict::Reject,
             events: Vec::new(),
             closed: false,
             greeting: String::new(),
@@ -184,11 +187,17 @@ impl Link {
                 ImapServerYield::Login(params) => {
                     let ok = params.username == "alice"
                         && matches!(params.password.expose_secret(), "pencil" | "pässwörd");
-                    answer.reply(ImapServerOutput::Login(ok));
+                    answer.reply(ImapServerOutput::Login(match ok {
+                        true => ImapServerVerdict::Accept,
+                        false => self.refusal.clone(),
+                    }));
                 }
                 ImapServerYield::Authenticate(creds) => {
                     let ok = creds.authcid == "alice" && creds.password.expose_secret() == "pencil";
-                    answer.reply(ImapServerOutput::Authenticate(ok));
+                    answer.reply(ImapServerOutput::Authenticate(match ok {
+                        true => ImapServerVerdict::Accept,
+                        false => self.refusal.clone(),
+                    }));
                 }
                 ImapServerYield::Idle(()) => {
                     self.events.push("idle");
@@ -422,6 +431,46 @@ fn authenticate_plain_with_and_without_initial_response() {
         "A1 NO [AUTHENTICATIONFAILED] Authentication failed\r\n",
         out
     );
+}
+
+/// The wrong credentials of a LOGIN and of an AUTHENTICATE.
+const WRONG: [&[u8]; 2] = [
+    b"A1 LOGIN alice wrong\r\nA2 NOOP\r\n",
+    b"A1 AUTHENTICATE PLAIN AGFsaWNlAHdyb25n\r\nA2 NOOP\r\n",
+];
+
+#[test]
+fn a_host_unable_to_check_credentials_says_why() {
+    for input in WRONG {
+        let mut link = Link::plain();
+        link.refusal = ImapServerVerdict::No {
+            code: Some(Code::Other(CodeOther::unvalidated(b"UNAVAILABLE"))),
+            text: Text::unvalidated("Try again later"),
+        };
+
+        assert_eq!(
+            "A1 NO [UNAVAILABLE] Try again later\r\nA2 OK NOOP completed\r\n",
+            link.send(input)
+        );
+        assert_eq!(&ImapServerState::NotAuthenticated, link.server.state());
+        assert!(!link.closed);
+    }
+}
+
+#[test]
+fn a_host_ends_the_session_on_credentials() {
+    for input in WRONG {
+        let mut link = Link::plain();
+        link.refusal = ImapServerVerdict::Bye(Bye {
+            code: None,
+            text: Text::unvalidated("Too many failed sign-ins"),
+        });
+
+        assert_eq!("* BYE Too many failed sign-ins\r\n", link.send(input));
+        assert_eq!(&ImapServerState::Logout, link.server.state());
+        assert!(link.commands.is_empty());
+        assert!(link.closed);
+    }
 }
 
 #[test]

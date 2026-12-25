@@ -20,7 +20,7 @@ use io_imap::{
     server::*,
     types::{
         core::Text,
-        response::{Capability, Data, Response, Status, StatusBody, StatusKind, Tagged},
+        response::{Bye, Capability, Data, Response, Status, StatusBody, StatusKind, Tagged},
     },
 };
 use io_net::{NetAnswer, NetError, NetRead};
@@ -34,6 +34,18 @@ const HANDLE: Handle = Handle(0);
 
 /// The most resumes a target allows before giving up on an input.
 const MAX_RESUMES: usize = 100_000;
+
+/// The host's answer to credentials, each refusal in turn.
+fn judge(accept: bool, turn: usize) -> ImapServerVerdict {
+    let text = Text::unvalidated("refused");
+
+    match turn % 3 {
+        _ if accept => ImapServerVerdict::Accept,
+        0 => ImapServerVerdict::Reject,
+        1 => ImapServerVerdict::No { code: None, text },
+        _ => ImapServerVerdict::Bye(Bye { code: None, text }),
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     let Some((selector, data)) = data.split_first() else {
@@ -121,8 +133,11 @@ fuzz_target!(|data: &[u8]| {
                     let tagged = Response::Status(Status::Tagged(Tagged { tag, body }));
                     answer.reply(ImapServerOutput::CommandNext(vec![tagged]));
                 }
-                ImapServerYield::Login(_) => answer.reply(ImapServerOutput::Login(verdict)),
+                ImapServerYield::Login(_) => {
+                    answer.reply(ImapServerOutput::Login(judge(verdict, resumes)));
+                }
                 ImapServerYield::Authenticate(_) => {
+                    let verdict = judge(verdict, resumes);
                     answer.reply(ImapServerOutput::Authenticate(verdict));
                 }
                 ImapServerYield::Idle(()) => {

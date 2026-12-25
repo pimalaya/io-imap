@@ -63,12 +63,17 @@ The session SHALL answer BAD to a command invalid in the current state (RFC 9051
 
 ### Requirement: The session runs authentication up to the verdict
 
-The session SHALL run AUTHENTICATE through io-sasl for the configured mechanisms (PLAIN and LOGIN), with or without an initial response, writing each challenge base64-encoded after `+ `, and ask the verdict on the credentials with `ImapServerAuthenticate`; those of a LOGIN SHALL be asked the same way with `ImapServerLogin`. A cancelled exchange (`*`) or an undecodable response SHALL be answered BAD, rejected credentials NO with the AUTHENTICATIONFAILED code, and approved ones OK with the capabilities of the authenticated state.
+The session SHALL run AUTHENTICATE through io-sasl for the configured mechanisms (PLAIN and LOGIN), with or without an initial response, writing each challenge base64-encoded after `+ `, and ask the verdict on the credentials with `ImapServerAuthenticate`; those of a LOGIN SHALL be asked the same way with `ImapServerLogin`. A cancelled exchange (`*`) or an undecodable response SHALL be answered BAD, and the host's `ImapServerVerdict` as follows: `Accept` OK with the capabilities of the authenticated state, `Reject` NO with the AUTHENTICATIONFAILED code, `No` NO with the host's code and text (UNAVAILABLE when it cannot check credentials), the session going on, and `Bye` that BYE alone, the command left uncompleted and the session ended.
 
 #### Scenario: PLAIN with SASL-IR
 
 - **WHEN** a client sends `A1 AUTHENTICATE PLAIN` with the initial response of alice and the caller approves
 - **THEN** the session writes `A1 OK [CAPABILITY ...]` and is authenticated
+
+#### Scenario: Too many failed sign-ins
+
+- **WHEN** a client sends `A1 LOGIN` and `A2 NOOP` in one read and the host answers `Bye`
+- **THEN** the session writes the `* BYE` only, hands nothing more out and `serve` returns `Ok`
 
 #### Scenario: Cancel
 
@@ -101,6 +106,16 @@ The session SHALL answer IDLE with `+ idling` and ask `ImapServerIdle`, write th
 
 - **WHEN** the caller pushes `* 4 EXISTS` during IDLE and the client sends `DONE`
 - **THEN** the session writes `+ idling`, `* 4 EXISTS`, then the tagged `OK IDLE terminated`
+
+### Requirement: An application's catalogue holds a session
+
+Every request only the host decides SHALL route (io-free's `Route`) to `ImapServerHost`, the vocabulary of exactly these requests, the network requests keeping io-net's slot, so an `app!` or `app_async!` of a net module and of a module serving `ImapServerHost` runs `serve`. A host reacting to events of its own while the session reads pumps `serve` by hand instead, failing the pending read with `NetError::Interrupted`.
+
+#### Scenario: A catalogue over a loopback connection
+
+- **GIVEN** an `app!` of io-net-std and of a module of the host's decisions, an accepted stream attached to it
+- **WHEN** a client signs in, sends NOOP then LOGOUT
+- **THEN** the catalogue answers every request and `serve` returns `Ok`
 
 ### Requirement: Literals and lines are bounded
 

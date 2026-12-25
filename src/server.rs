@@ -20,6 +20,12 @@
 //! with `NetError::Interrupted`: the session asks what to write
 //! ([`ImapServerPush`]), then reads again.
 //!
+//! What the host decides routes to one slot, [`ImapServerHost`], so an
+//! application's catalogue (io-free's `app!`) holds a session with a net
+//! module and a module serving that slot. A host reacting to its own
+//! events while the session reads pumps it by hand, as below: it fails
+//! the pending read with `NetError::Interrupted`.
+//!
 //! Synchronising literals get their `+` continuation, or a tagged BAD
 //! when too large; non-synchronising ones (RFC 7888) are accepted when
 //! the advertised capabilities allow them. A line longer than
@@ -74,11 +80,15 @@
 //!                 answer.reply(ImapServerOutput::Write(Ok(())));
 //!             }
 //!             ImapServerYield::Login(creds) => {
-//!                 let verdict = creds.username == "alice";
+//!                 let verdict = match creds.username == "alice" {
+//!                     true => ImapServerVerdict::Accept,
+//!                     false => ImapServerVerdict::Reject,
+//!                 };
 //!                 answer.reply(ImapServerOutput::Login(verdict));
 //!             }
 //!             ImapServerYield::Authenticate(_) => {
-//!                 answer.reply(ImapServerOutput::Authenticate(false));
+//!                 let verdict = ImapServerVerdict::Reject;
+//!                 answer.reply(ImapServerOutput::Authenticate(verdict));
 //!             }
 //!             ImapServerYield::Command(params) => {
 //!                 let body = StatusBody {
@@ -138,6 +148,7 @@ use io_free::{
     buffer::{Handle, ReadBufferNone},
     io::Io,
     pump::{Pump, PumpState},
+    slot::Route,
     vocab,
     vocab::{Request, Yields},
 };
@@ -299,6 +310,25 @@ impl Request for ImapServerCommandNext {
     type Output<'a> = Vec<Response<'static>>;
 }
 
+/// The host's answer to credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImapServerVerdict {
+    /// Accepts them.
+    Accept,
+    /// Rejects them, NO with the AUTHENTICATIONFAILED code.
+    Reject,
+    /// Refuses the command for a reason of the host, NO with this code and
+    /// text: UNAVAILABLE when the host cannot check credentials, say.
+    No {
+        /// The response code (RFC 5530).
+        code: Option<Code<'static>>,
+        /// The text shown to the user.
+        text: Text<'static>,
+    },
+    /// Ends the session with this BYE, the command left uncompleted.
+    Bye(Bye<'static>),
+}
+
 /// The credentials of a LOGIN.
 #[derive(Clone, Debug)]
 pub struct ImapServerLoginParams {
@@ -313,7 +343,7 @@ pub enum ImapServerLogin {}
 
 impl Request for ImapServerLogin {
     type Params = ImapServerLoginParams;
-    type Output<'a> = bool;
+    type Output<'a> = ImapServerVerdict;
 }
 
 /// Asks whether the credentials of an AUTHENTICATE are valid.
@@ -321,7 +351,7 @@ pub enum ImapServerAuthenticate {}
 
 impl Request for ImapServerAuthenticate {
     type Params = SaslServerCredentials;
-    type Output<'a> = bool;
+    type Output<'a> = ImapServerVerdict;
 }
 
 /// Tells that IDLE started, asking the untagged responses to push first.
@@ -397,6 +427,40 @@ vocab! {
         Push(ImapServerPush),
     }
 }
+
+vocab! {
+    ImapServerHost, ImapServerHostYield, ImapServerHostOutput {
+        Command(ImapServerCommand),
+        CommandNext(ImapServerCommandNext),
+        Login(ImapServerLogin),
+        Authenticate(ImapServerAuthenticate),
+        Idle(ImapServerIdle),
+        IdleDone(ImapServerIdleDone),
+        Push(ImapServerPush),
+    }
+}
+
+/// What only the host decides goes to [`ImapServerHost`], the network
+/// requests to io-net's own slot.
+macro_rules! host_route {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl Route for $q {
+                type Slot = ImapServerHost;
+            }
+        )*
+    };
+}
+
+host_route!(
+    ImapServerCommand,
+    ImapServerCommandNext,
+    ImapServerLogin,
+    ImapServerAuthenticate,
+    ImapServerIdle,
+    ImapServerIdleDone,
+    ImapServerPush,
+);
 
 /// I/O-free IMAP server session over one client connection.
 pub struct ImapServerSession {
@@ -838,9 +902,11 @@ impl ImapServerSession {
 
                 self.flush(io, handle).await?;
 
-                match io.r#yield::<ImapServerLogin, _, _>(params, |ok| ok).await {
-                    true => self.authenticated(tag, "LOGIN completed"),
-                    false => self.rejected(tag),
+                let check = io.r#yield::<ImapServerLogin, _, _>(params, |verdict| verdict);
+
+                match check.await {
+                    ImapServerVerdict::Accept => self.authenticated(tag, "LOGIN completed"),
+                    refusal => self.refused(tag, refusal),
                 }
             }
             CommandBody::Authenticate {
@@ -1007,6 +1073,7 @@ impl ImapServerSession {
             initial
         ));
         let mut sasl = Pump::<SaslServerVocab, _, _>::new(sasl, ReadBufferNone::default());
+        let mut verdict = ImapServerVerdict::Reject;
 
         let result = loop {
             let (request, answer) = match sasl.resume() {
@@ -1036,15 +1103,18 @@ impl ImapServerSession {
                 }
                 SaslServerYield::Verify(creds) => {
                     self.flush(io, handle).await?;
-                    let check = io.r#yield::<ImapServerAuthenticate, _, _>(creds, |ok| ok);
-                    answer.reply(SaslServerReply::Verify(check.await));
+                    let check = io.r#yield::<ImapServerAuthenticate, _, _>(creds, |v| v);
+                    verdict = check.await;
+
+                    let accepted = verdict == ImapServerVerdict::Accept;
+                    answer.reply(SaslServerReply::Verify(accepted));
                 }
             }
         };
 
         match result {
             Ok(_) => self.authenticated(tag, "AUTHENTICATE completed"),
-            Err(SaslServerError::Rejected) => self.rejected(tag),
+            Err(SaslServerError::Rejected) => self.refused(tag, verdict),
             Err(SaslServerError::Cancelled) => {
                 self.status(Some(tag), StatusKind::Bad, None, "AUTHENTICATE cancelled");
             }
@@ -1160,9 +1230,27 @@ impl ImapServerSession {
         self.status(Some(tag), StatusKind::Ok, code, text);
     }
 
-    fn rejected(&mut self, tag: Tag<'static>) {
-        let code = Some(code_other("AUTHENTICATIONFAILED"));
-        self.status(Some(tag), StatusKind::No, code, "Authentication failed");
+    /// Writes the refusal of credentials, a BYE ending the session.
+    fn refused(&mut self, tag: Tag<'static>, verdict: ImapServerVerdict) {
+        let (code, text) = match verdict {
+            ImapServerVerdict::Accept | ImapServerVerdict::Reject => {
+                let code = Some(code_other("AUTHENTICATIONFAILED"));
+                (code, Text::unvalidated("Authentication failed"))
+            }
+            ImapServerVerdict::No { code, text } => (code, text),
+            ImapServerVerdict::Bye(bye) => {
+                self.respond(vec![Response::Status(Status::Bye(bye))], None);
+                return;
+            }
+        };
+
+        let body = StatusBody {
+            kind: StatusKind::No,
+            code,
+            text,
+        };
+
+        self.write(&Response::Status(Status::Tagged(Tagged { tag, body })));
     }
 
     /// Writes `responses`, a BYE ending the session, and returns the
