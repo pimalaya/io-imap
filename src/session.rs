@@ -105,8 +105,6 @@ use io_net::{
     NetAsk, NetError,
     connect::{NetEndpoint, NetProfile},
 };
-#[cfg(feature = "scram")]
-use io_sasl::rfc5802::SaslScramOptions;
 use io_sasl::{
     login::SaslLoginCreds,
     mechanism::{Sasl, SaslMechanism},
@@ -486,11 +484,10 @@ pub struct ImapSessionOpenOptions {
     /// (126.com, 163.com) advertises it falsely, and no capability
     /// inspection can predict that.
     pub sasl_ir: Option<bool>,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    ///
-    /// Defaults to those of io-sasl, 4096 to five million.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
+    /// Lowest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_min_iterations: Option<u32>,
+    /// Highest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_max_iterations: Option<u32>,
     /// The application protocols offered through ALPN on the TLS
     /// session, implicit or after STARTTLS, none skipping ALPN (see
     /// [`default_alpn`] for the IMAP one).
@@ -708,8 +705,8 @@ async fn auth<V: ImapSessionIo>(
                 initial_request,
                 ensure_capabilities,
                 auto_id,
-                #[cfg(feature = "scram")]
-                scram: opts.scram,
+                scram_min_iterations: opts.scram_min_iterations,
+                scram_max_iterations: opts.scram_max_iterations,
             };
 
             imap_authenticate(io, handle, sasl, opts).await?

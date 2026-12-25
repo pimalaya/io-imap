@@ -111,11 +111,11 @@ The session SHALL answer IDLE with `+ idling` and ask `ImapServerIdle`, write th
 
 Every request only the host decides SHALL route (io-free's `Route`) to `ImapServerHost`, the vocabulary of exactly these requests, the network requests keeping io-net's slot, so an `app!` or `app_async!` of a net module and of a module serving `ImapServerHost` runs `serve`. A host reacting to events of its own while the session reads pumps `serve` by hand instead, failing the pending read with `NetError::Interrupted`.
 
-#### Scenario: A catalogue over a loopback connection
+#### Scenario: A host with events of its own
 
-- **GIVEN** an `app!` of io-net-std and of a module of the host's decisions, an accepted stream attached to it
-- **WHEN** a client signs in, sends NOOP then LOGOUT
-- **THEN** the catalogue answers every request and `serve` returns `Ok`
+- **GIVEN** a host pumping `serve` by hand, a read pending
+- **WHEN** it fails the read with `NetError::Interrupted`
+- **THEN** the session asks `ImapServerPush`, the octets already read kept
 
 ### Requirement: Literals and lines are bounded
 

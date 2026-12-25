@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
+- **BREAKING**: Replaced the `scram` field of `rfc3501::authenticate::ImapAuthenticateOptions` and `session::ImapSessionOpenOptions` with `scram_min_iterations` and `scram_max_iterations`, present whatever the features.
+
+  The `scram` feature added a field, so enabling it anywhere in a build broke a literal naming every field. `scram: SaslScramOptions { max_iterations: Some(n), .. }` becomes `scram_max_iterations: Some(n)`.
 - **BREAKING**: Ported `server::ImapServerSession` onto io-free: `serve(io, handle)` runs a whole connection over the bound `ImapServerIo`, in place of `resume` with `ImapServerArg`. The bytes on the wire are unchanged.
 
   `ImapServerYield` is now the request sum of the `ImapServer` vocabulary, `ImapServerOutput` its answers: `Command` holds the command and the extensions turned on, `WantsResponse` becomes `CommandNext`, `StartTls` io-net's `TlsAccept`, and `Close` the end of `serve`. A host with something to push interrupts the pending read (`NetError::Interrupted`) and answers `Push`. The `server` feature pulls io-free and io-net.

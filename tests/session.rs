@@ -25,8 +25,6 @@ use io_net::{
     NetError,
     connect::{NetEndpoint, NetProfile},
 };
-#[cfg(feature = "scram")]
-use io_sasl::rfc5802::SaslScramOptions;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
 
 use crate::scripted::{HANDLE, Step, Step::*, script};
@@ -356,10 +354,7 @@ fn scram_iteration_ceiling_reaches_the_mechanism() {
 
     let opts = ImapSessionOpenOptions {
         sasl_ir: Some(true),
-        scram: SaslScramOptions {
-            max_iterations: Some(8192),
-            ..Default::default()
-        },
+        scram_max_iterations: Some(8192),
         ..Default::default()
     };
 

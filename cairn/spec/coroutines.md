@@ -312,7 +312,7 @@ The errors of `ImapSessionTransport::from_url` SHALL hold and print the scheme, 
 
 ### Requirement: A SCRAM iteration count is bounded
 
-The SCRAM-SHA-256 coroutine SHALL refuse a server-first-message whose iteration count lies outside the bounds of its `scram` options, 4096 to five million by default, before deriving a key: it cancels the exchange and fails with the `IterationCountTooLow` or `IterationCountTooHigh` error of the mechanism. `ImapSessionOpenOptions` SHALL carry the same options to the coroutine, which is how the `imap_session_open` command takes them.
+The SCRAM-SHA-256 coroutine SHALL refuse a server-first-message whose iteration count lies outside the bounds of its options, 4096 to five million by default, before deriving a key: it cancels the exchange and fails with the `IterationCountTooLow` or `IterationCountTooHigh` error of the mechanism. `ImapAuthenticateOptions` and `ImapSessionOpenOptions` SHALL carry them to the coroutine as `scram_min_iterations` and `scram_max_iterations`, which is how the `imap_session_open` command takes them. Both fields exist whatever the features, so that a feature enabled elsewhere in a build adds no field to a literal.
 
 #### Scenario: Count above the ceiling
 

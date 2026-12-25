@@ -250,9 +250,10 @@ pub struct ImapAuthenticateOptions {
     /// Chain an RFC 2971 ID round-trip right after authentication, as
     /// required by some providers; an empty list sends ID NIL.
     pub auto_id: Option<Vec<(IString<'static>, NString<'static>)>>,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
+    /// Lowest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_min_iterations: Option<u32>,
+    /// Highest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_max_iterations: Option<u32>,
 }
 
 /// Runs `AUTHENTICATE` with the mechanism `sasl` names, returning the
@@ -269,12 +270,13 @@ pub async fn imap_authenticate<V: ImapIo>(
     sasl: Sasl,
     opts: ImapAuthenticateOptions,
 ) -> Result<Vec<Capability<'static>>, ImapAuthenticateError> {
+    #[cfg_attr(not(feature = "scram"), allow(unused_variables))]
     let ImapAuthenticateOptions {
         initial_request,
         ensure_capabilities,
         auto_id,
-        #[cfg(feature = "scram")]
-        scram,
+        scram_min_iterations,
+        scram_max_iterations,
     } = opts;
 
     debug!("authenticate with {}", sasl.mechanism().as_str());
@@ -343,7 +345,10 @@ pub async fn imap_authenticate<V: ImapIo>(
                 initial_request,
                 ensure_capabilities,
                 auto_id,
-                scram,
+                scram: SaslScramOptions {
+                    min_iterations: scram_min_iterations,
+                    max_iterations: scram_max_iterations,
+                },
             };
 
             imap_auth_scram_sha256(io, handle, creds, opts).await?
