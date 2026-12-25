@@ -88,6 +88,8 @@ app.imap_logout(&mut session)?;
 
 A catalogue naming a `body` module (`io_imap::body::ImapMessageBodies` over a sink of yours) runs the streamed FETCHes and APPEND of `ImapBodyRun`; one naming a time module and a watch module of yours runs the mailbox watch of `ImapWatchRun`. An async catalogue (`app_async!`) runs the same commands through `ImapRunAsync`, each a `Send` future.
 
+The IMAP types are those of imap-codec and imap-types, re-exported as `io_imap::codec` and `io_imap::types`. Both are pre-releases whose alphas can break one another: name them through these modules only, and keep a lock file.
+
 See documentation at [docs.rs](https://docs.rs/io-imap/latest/io_imap).
 
 ## Examples

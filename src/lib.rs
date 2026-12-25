@@ -237,6 +237,10 @@ pub mod watch;
 
 /// The imap-codec crate this version of io-imap builds on, re-exported
 /// so consumers encode and decode with the exact same codec version.
+///
+/// imap-codec and imap-types are pre-releases whose alphas can break one
+/// another: name their types through [`codec`] and [`types`] only, and
+/// keep a lock file.
 pub use imap_codec as codec;
 
 /// The imap-types crate matching [`codec`], re-exported for the same
