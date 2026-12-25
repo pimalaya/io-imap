@@ -8,6 +8,13 @@
 #[path = "reads.rs"]
 mod reads;
 
+use std::pin::pin;
+
+use io_free::{
+    buffer::{Handle, ReadBuffer},
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_imap::{
     codec::{GreetingCodec, ResponseCodec, decode::Decoder},
     server::*,
@@ -16,9 +23,14 @@ use io_imap::{
         response::{Capability, Data, Response, Status, StatusBody, StatusKind, Tagged},
     },
 };
+use io_net::{NetAnswer, NetError, NetRead};
 use libfuzzer_sys::fuzz_target;
 
 use crate::reads::Reads;
+
+const IO: Io<ImapServer> = Io::new();
+
+const HANDLE: Handle = Handle(0);
 
 /// The most resumes a target allows before giving up on an input.
 const MAX_RESUMES: usize = 100_000;
@@ -53,55 +65,88 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let verdict = selector & 0b100_0000 != 0;
+    let interrupts = selector & 0b1000_0000 != 0;
     let mut session = ImapServerSession::new(opts);
     let mut reads = Reads::new(data);
     let mut written = Vec::new();
-    let mut arg = None;
     let mut closed = false;
 
-    for _ in 0..MAX_RESUMES {
-        match session.resume(arg.take()) {
-            ImapServerYield::Write(bytes) => {
-                assert!(!bytes.is_empty());
-                written.extend(bytes);
-            }
-            ImapServerYield::WantsRead => arg = Some(ImapServerArg::Read(reads.next())),
-            ImapServerYield::Command(command) => {
-                let body = StatusBody {
-                    kind: if verdict {
-                        StatusKind::Ok
-                    } else {
-                        StatusKind::No
-                    },
-                    code: None,
-                    text: Text::unvalidated("done"),
-                };
-                let tagged = Tagged {
-                    tag: command.tag,
-                    body,
-                };
-                let exists = Response::Data(Data::Exists(1));
-                let responses = vec![exists, Response::Status(Status::Tagged(tagged))];
-                arg = Some(ImapServerArg::Respond(responses));
-            }
-            ImapServerYield::Login { .. }
-            | ImapServerYield::Authenticate(_)
-            | ImapServerYield::WantsVerdict => arg = Some(ImapServerArg::Verdict(verdict)),
-            ImapServerYield::Idle => {
-                let push = vec![Response::Data(Data::Recent(1))];
-                arg = Some(ImapServerArg::Respond(push));
-            }
-            ImapServerYield::WantsResponse => panic!("command left without completion"),
-            ImapServerYield::StartTls | ImapServerYield::IdleDone => {}
-            ImapServerYield::Close => {
-                closed = true;
-                break;
+    {
+        let mut buffer = ReadBuffer::new(2048, 64 * 1024);
+        let serve = pin!(session.serve(IO, HANDLE));
+        let mut pump = Pump::<ImapServer, _, _>::new(serve, &mut buffer);
+
+        for resumes in 0..MAX_RESUMES {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(result) => {
+                    result.expect("a session no host failed ends well");
+                    closed = true;
+                    break;
+                }
+            };
+
+            match request {
+                ImapServerYield::Write(params) => {
+                    assert!(!params.bytes.is_empty());
+                    written.extend(params.bytes);
+                    answer.reply(ImapServerOutput::Write(Ok(())));
+                }
+                ImapServerYield::Read(_) if interrupts && resumes % 5 == 0 => {
+                    answer.fail::<NetRead>(NetError::Interrupted);
+                }
+                ImapServerYield::Read(params) => {
+                    let bytes = reads.next();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(params.handle, bytes.len());
+                }
+                ImapServerYield::TlsAccept(_) => {
+                    answer.reply(ImapServerOutput::TlsAccept(Ok(())));
+                }
+                ImapServerYield::Command(_) => {
+                    let exists = Response::Data(Data::Exists(1));
+                    answer.reply(ImapServerOutput::Command(vec![exists]));
+                }
+                ImapServerYield::CommandNext(tag) => {
+                    let body = StatusBody {
+                        kind: if verdict {
+                            StatusKind::Ok
+                        } else {
+                            StatusKind::No
+                        },
+                        code: None,
+                        text: Text::unvalidated("done"),
+                    };
+                    let tagged = Response::Status(Status::Tagged(Tagged { tag, body }));
+                    answer.reply(ImapServerOutput::CommandNext(vec![tagged]));
+                }
+                ImapServerYield::Login(_) => answer.reply(ImapServerOutput::Login(verdict)),
+                ImapServerYield::Authenticate(_) => {
+                    answer.reply(ImapServerOutput::Authenticate(verdict));
+                }
+                ImapServerYield::Idle(()) => {
+                    let recent = Response::Data(Data::Recent(1));
+                    answer.reply(ImapServerOutput::Idle(vec![recent]));
+                }
+                ImapServerYield::IdleDone(()) => answer.reply(ImapServerOutput::IdleDone(())),
+                ImapServerYield::Push(()) => {
+                    let exists = Response::Data(Data::Exists(2));
+                    answer.reply(ImapServerOutput::Push(vec![exists]));
+                }
             }
         }
     }
 
     assert!(closed, "session never closed on a finite input");
-    assert!(matches!(session.resume(None), ImapServerYield::Close));
+
+    let mut buffer = ReadBuffer::new(2048, 64 * 1024);
+    let serve = pin!(session.serve(IO, HANDLE));
+    let mut pump = Pump::<ImapServer, _, _>::new(serve, &mut buffer);
+    assert!(matches!(
+        pump.resume(),
+        PumpState::Complete(Err(ImapServerError::Closed))
+    ));
 
     let (mut rest, _) = GreetingCodec::new()
         .decode(&written)

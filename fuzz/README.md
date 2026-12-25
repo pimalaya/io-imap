@@ -8,7 +8,7 @@ The `stream_batch` target drives the batched FETCH body stream the way a consume
 
 The `fetch_line` target reads each input as the rest of a `* 1 FETCH (` line, so it explores the recovery of a FETCH response that does not decode whole: the scanner splitting its top level into items, then each item decoded alone. On top of never panicking and completing, it checks that every failed item it names starts with its name and is bytes the server sent.
 
-The `server` target feeds the bytes to `server::ImapServerSession`, its first byte picking the options (LITERAL+ or LITERAL-, QRESYNC, PREAUTH, STARTTLS, LOGINDISABLED, the verdict), under small limits (1 KiB lines, 4 KiB literals). A fake store answers every command with an EXISTS and a tagged completion. On top of never panicking, it checks that the session closes once the input is used up, stays closed, and writes only a greeting followed by responses a client decodes.
+The `server` target feeds the bytes to `server::ImapServerSession`, its first byte picking the options (LITERAL+ or LITERAL-, QRESYNC, PREAUTH, STARTTLS, LOGINDISABLED, the verdict, interrupted reads), under small limits (1 KiB lines, 4 KiB literals). A fake store answers every command with an EXISTS, then a tagged completion. On top of never panicking, it checks that the session closes once the input is used up, serves no more, and writes only a greeting followed by responses a client decodes.
 
 cargo-fuzz needs a nightly toolchain (for the `-Z` sanitizer flags). The `fuzz` devShell of the repository flake carries both, nightly via fenix plus cargo-fuzz:
 

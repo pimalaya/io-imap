@@ -6,7 +6,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE ANONYMOUS` command, the
 //! continuation request, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslAnonymous`] what to put in each response.
+//! follow-ups, and asks [`sasl_anonymous`] what to put in each response.
 //! So the trace token, and the refusal of a challenge once it has been
 //! sent, are the mechanism's business.
 //!
@@ -88,12 +88,12 @@ use imap_codec::imap_types::{
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
-use io_sasl::rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds, SaslAnonymousError};
+use io_sasl::rfc4505::anonymous::{SaslAnonymousCreds, SaslAnonymousError, sasl_anonymous};
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
 };
 
@@ -183,7 +183,7 @@ impl From<ImapCapabilityGetError> for ImapAuthAnonymousError {
     }
 }
 
-impl ImapAuthFailure<SaslAnonymous> for ImapAuthAnonymousError {
+impl ImapAuthFailure<SaslAnonymousError> for ImapAuthAnonymousError {
     const COMMAND: &'static str = "AUTHENTICATE ANONYMOUS";
 
     fn expected_continuation() -> Self {
@@ -222,9 +222,11 @@ pub async fn imap_auth_anonymous<V: ImapIo>(
     message: Option<&str>,
     opts: ImapAuthAnonymousOptions,
 ) -> Result<Vec<Capability<'static>>, ImapAuthAnonymousError> {
-    let mechanism = SaslAnonymous::new(SaslAnonymousCreds {
+    let creds = SaslAnonymousCreds {
         message: message.map(ToString::to_string),
-    });
+    };
+
+    let mechanism = sasl_anonymous(SASL, creds);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,

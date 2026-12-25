@@ -6,7 +6,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE OAUTHBEARER` command, the
 //! continuation requests, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslOauthbearer`] what to put in each
+//! follow-ups, and asks [`sasl_oauthbearer`] what to put in each
 //! response. The error dance is the mechanism's too: a challenge
 //! carrying the rejection JSON is answered with the single `%x01` of
 //! RFC 7628 section 3.2.3, and the JSON comes back out when the
@@ -97,16 +97,13 @@ use imap_codec::imap_types::{
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
-use io_sasl::{
-    coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState},
-    rfc7628::oauthbearer::{SaslOauthbearer, SaslOauthbearerCreds, SaslOauthbearerError},
-};
+use io_sasl::rfc7628::oauthbearer::{SaslOauthbearerCreds, SaslOauthbearerError, sasl_oauthbearer};
 use secrecy::SecretString;
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapCommandFailure, ImapStatusError},
 };
 
@@ -207,16 +204,19 @@ impl From<ImapCapabilityGetError> for ImapAuthOauthbearerError {
     }
 }
 
-impl ImapAuthFailure<SaslOauthbearer> for ImapAuthOauthbearerError {
+impl ImapAuthFailure<SaslOauthbearerError> for ImapAuthOauthbearerError {
     const COMMAND: &'static str = "AUTHENTICATE OAUTHBEARER";
 
     /// Turns a NO into the reason the mechanism holds, when it holds
     /// one: the JSON explaining a rejected token was sent in a
     /// challenge, and the mechanism gives it up once told the exchange
     /// is over.
-    fn refused(mechanism: &mut SaslOauthbearer, status: ImapStatusError) -> Self {
-        match mechanism.resume(SaslArg::Done) {
-            SaslCoroutineState::Complete(Err(SaslOauthbearerError::Rejected(err))) => {
+    fn refused(
+        cause: impl FnOnce() -> Option<SaslOauthbearerError>,
+        status: ImapStatusError,
+    ) -> Self {
+        match cause() {
+            Some(SaslOauthbearerError::Rejected(err)) => {
                 let info = status.text;
                 Self::NoWithError { info, err }
             }
@@ -269,12 +269,14 @@ pub async fn imap_auth_oauthbearer<V: ImapIo>(
     token: &str,
     opts: ImapAuthOauthbearerOptions,
 ) -> Result<Vec<Capability<'static>>, ImapAuthOauthbearerError> {
-    let mechanism = SaslOauthbearer::new(SaslOauthbearerCreds {
+    let creds = SaslOauthbearerCreds {
         username: user.to_string(),
         host: host.to_string(),
         port,
         token: SecretString::from(token),
-    });
+    };
+
+    let mechanism = sasl_oauthbearer(SASL, creds);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,

@@ -6,7 +6,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE LOGIN` command, the
 //! continuation requests, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslLogin`] what to put in each response. So
+//! follow-ups, and asks [`sasl_login`] what to put in each response. So
 //! the two prompts, their order and the refusal of a third one are the
 //! mechanism's business, and nothing here knows LOGIN sends a username
 //! before a password.
@@ -88,13 +88,13 @@ use imap_codec::imap_types::{
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
-use io_sasl::login::{SaslLogin, SaslLoginCreds, SaslLoginError};
+use io_sasl::login::{SaslLoginCreds, SaslLoginError, sasl_login};
 use secrecy::SecretString;
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
 };
 
@@ -184,7 +184,7 @@ impl From<ImapCapabilityGetError> for ImapAuthLoginError {
     }
 }
 
-impl ImapAuthFailure<SaslLogin> for ImapAuthLoginError {
+impl ImapAuthFailure<SaslLoginError> for ImapAuthLoginError {
     const COMMAND: &'static str = "AUTHENTICATE LOGIN";
 
     fn expected_continuation() -> Self {
@@ -228,10 +228,12 @@ pub async fn imap_auth_login<V: ImapIo>(
     password: &str,
     opts: ImapAuthLoginOptions,
 ) -> Result<Vec<Capability<'static>>, ImapAuthLoginError> {
-    let mechanism = SaslLogin::new(SaslLoginCreds {
+    let creds = SaslLoginCreds {
         username: user.to_string(),
         password: SecretString::from(password),
-    });
+    };
+
+    let mechanism = sasl_login(SASL, creds);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,

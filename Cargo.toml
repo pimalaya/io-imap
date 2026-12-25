@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["client", "scram", "url"]
 client = ["dep:base64-codec", "dep:chrono", "dep:io-free", "dep:io-net", "dep:io-random", "dep:io-time", "dep:mime-rs", "io-sasl/client"]
-server = ["io-sasl/server"]
+server = ["dep:io-free", "dep:io-net", "io-sasl/server"]
 scram = ["client", "io-sasl/scram"]
 pim = ["client", "dep:io-pim", "mime-rs/parser", "scram"]
 url = ["dep:url"]
@@ -103,6 +103,7 @@ io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
 io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
 io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "coroutine-v2" }
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }

@@ -6,7 +6,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE PLAIN` command, the
 //! continuation request, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslPlain`] what to put in each response. So
+//! follow-ups, and asks [`sasl_plain`] what to put in each response. So
 //! the NUL-separated triple, and the refusal of a challenge once it has
 //! been sent, are the mechanism's business, and nothing here knows what
 //! PLAIN puts on the wire.
@@ -90,13 +90,13 @@ use imap_codec::imap_types::{
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
-use io_sasl::rfc4616::plain::{SaslPlain, SaslPlainCreds, SaslPlainError};
+use io_sasl::rfc4616::plain::{SaslPlainCreds, SaslPlainError, sasl_plain};
 use secrecy::SecretString;
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
 };
 
@@ -186,7 +186,7 @@ impl From<ImapCapabilityGetError> for ImapAuthPlainError {
     }
 }
 
-impl ImapAuthFailure<SaslPlain> for ImapAuthPlainError {
+impl ImapAuthFailure<SaslPlainError> for ImapAuthPlainError {
     const COMMAND: &'static str = "AUTHENTICATE PLAIN";
 
     fn expected_continuation() -> Self {
@@ -230,11 +230,13 @@ pub async fn imap_auth_plain<V: ImapIo>(
     password: &str,
     opts: ImapAuthPlainOptions,
 ) -> Result<Vec<Capability<'static>>, ImapAuthPlainError> {
-    let mechanism = SaslPlain::new(SaslPlainCreds {
+    let creds = SaslPlainCreds {
         authzid: authzid.map(ToString::to_string),
         authcid: authcid.to_string(),
         passwd: SecretString::from(password),
-    });
+    };
+
+    let mechanism = sasl_plain(SASL, creds);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,

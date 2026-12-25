@@ -816,11 +816,11 @@ dependencies = [
 [[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#183834693d7721172fbe35d4bd0618d2941750ce"
 dependencies = [
  "base64-codec",
  "hmac",
+ "io-free",
  "log",
  "pbkdf2",
  "secrecy",

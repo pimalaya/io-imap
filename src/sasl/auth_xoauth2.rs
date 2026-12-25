@@ -9,7 +9,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE XOAUTH2` command, the
 //! continuation requests, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslXoauth2`] what to put in each response.
+//! follow-ups, and asks [`sasl_xoauth2`] what to put in each response.
 //! The error dance is the mechanism's too: a challenge carrying the
 //! rejection JSON is answered with the empty response Google documents,
 //! and the JSON comes back out when the exchange is declared over.
@@ -95,16 +95,13 @@ use imap_codec::imap_types::{
     response::Capability,
 };
 use io_free::{buffer::Handle, io::Io};
-use io_sasl::{
-    coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState},
-    xoauth2::{SaslXoauth2, SaslXoauth2Creds, SaslXoauth2Error},
-};
+use io_sasl::xoauth2::{SaslXoauth2Creds, SaslXoauth2Error, sasl_xoauth2};
 use secrecy::SecretString;
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapCommandFailure, ImapStatusError},
 };
 
@@ -205,16 +202,16 @@ impl From<ImapCapabilityGetError> for ImapAuthXoauth2Error {
     }
 }
 
-impl ImapAuthFailure<SaslXoauth2> for ImapAuthXoauth2Error {
+impl ImapAuthFailure<SaslXoauth2Error> for ImapAuthXoauth2Error {
     const COMMAND: &'static str = "AUTHENTICATE XOAUTH2";
 
     /// Turns a NO into the reason the mechanism holds, when it holds
     /// one: the JSON explaining a rejected token was sent in a
     /// challenge, and the mechanism gives it up once told the exchange
     /// is over.
-    fn refused(mechanism: &mut SaslXoauth2, status: ImapStatusError) -> Self {
-        match mechanism.resume(SaslArg::Done) {
-            SaslCoroutineState::Complete(Err(SaslXoauth2Error::Rejected(err))) => {
+    fn refused(cause: impl FnOnce() -> Option<SaslXoauth2Error>, status: ImapStatusError) -> Self {
+        match cause() {
+            Some(SaslXoauth2Error::Rejected(err)) => {
                 let info = status.text;
                 Self::NoWithError { info, err }
             }
@@ -263,10 +260,12 @@ pub async fn imap_auth_xoauth2<V: ImapIo>(
     token: &str,
     opts: ImapAuthXoauth2Options,
 ) -> Result<Vec<Capability<'static>>, ImapAuthXoauth2Error> {
-    let mechanism = SaslXoauth2::new(SaslXoauth2Creds {
+    let creds = SaslXoauth2Creds {
         username: user.to_string(),
         token: SecretString::from(token),
-    });
+    };
+
+    let mechanism = sasl_xoauth2(SASL, creds);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,

@@ -7,6 +7,8 @@
 //!
 //! Refs: <https://datatracker.ietf.org/doc/html/rfc3501#section-6.2.2>
 
+use core::pin::{Pin, pin};
+
 use alloc::{boxed::Box, string::ToString, vec::Vec};
 
 use imap_codec::{
@@ -19,8 +21,12 @@ use imap_codec::{
         secret::Secret,
     },
 };
-use io_free::{buffer::Handle, io::Io};
-use io_sasl::coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield};
+use io_free::{
+    buffer::{Handle, ReadBufferNone},
+    io::Io,
+    pump::{Pump, PumpState},
+};
+use io_sasl::exchange::{SaslAnswer, SaslExchange, SaslResponse};
 use log::{debug, trace};
 
 use crate::{
@@ -37,22 +43,29 @@ use crate::{
 /// `ID NIL`.
 pub(crate) type ImapAutoId = Option<Vec<(IString<'static>, NString<'static>)>>;
 
-/// How the error of an AUTHENTICATE coroutine reports its failures.
+/// The token of a mechanism, which asks the exchange and nothing else.
+pub(crate) const SASL: Io<SaslExchange> = Io::new();
+
+/// A mechanism run step by step, as the responses of the server come.
+type SaslPump<'f, F> = Pump<'f, SaslExchange, F, ReadBufferNone>;
+
+/// How the error of an AUTHENTICATE coroutine reports its failures, `M`
+/// being the error of its mechanism.
 ///
 /// The failure of the command itself, and of the ID chained after it,
 /// converts into it.
-pub(crate) trait ImapAuthFailure<M: SaslCoroutine>:
-    From<ImapCommandError> + From<M::Error> + From<ImapCapabilityGetError>
+pub(crate) trait ImapAuthFailure<M>:
+    From<ImapCommandError> + From<M> + From<ImapCapabilityGetError>
 {
     /// The command as its failure names it, such as `AUTHENTICATE PLAIN`.
     const COMMAND: &'static str;
 
     /// The server refused the exchange with NO.
     ///
-    /// A mechanism holding why (the JSON of a rejected token, sent in a
-    /// challenge) gives it up once told the exchange is over.
-    fn refused(mechanism: &mut M, status: ImapStatusError) -> Self {
-        let _ = mechanism;
+    /// `cause` ends the mechanism: one holding why (the JSON of a rejected
+    /// token, sent in a challenge) gives it up then.
+    fn refused(cause: impl FnOnce() -> Option<M>, status: ImapStatusError) -> Self {
+        let _ = cause;
 
         Self::from(ImapCommandError {
             command: Self::COMMAND,
@@ -103,18 +116,20 @@ pub(crate) struct ImapAuthPolicy {
 /// mechanism is told the exchange ended rather than dropped, so that a
 /// mechanism with something left to verify refuses a success it cannot
 /// prove.
-pub(crate) async fn imap_authenticate<V, M, E>(
+pub(crate) async fn imap_authenticate<V, F, M, E>(
     io: Io<V>,
     handle: Handle,
     name: AuthMechanism<'static>,
-    mut mechanism: M,
+    mechanism: F,
     policy: ImapAuthPolicy,
 ) -> Result<Vec<Capability<'static>>, E>
 where
     V: ImapIo,
-    M: SaslCoroutine,
+    F: Future<Output = Result<(), M>>,
     E: ImapAuthFailure<M>,
 {
+    let mechanism = pin!(mechanism);
+    let mut mechanism = sasl_pump(mechanism);
     let budget = ImapSendBudget::PRE_AUTH;
     let failed = |failure| {
         E::from(ImapCommandError {
@@ -123,7 +138,7 @@ where
         })
     };
 
-    let payload = sasl_resume::<M, E>(&mut mechanism, SaslArg::None)?;
+    let payload = sasl_next(&mut mechanism, None)?;
 
     let (initial_response, mut pending) = match payload {
         Some(payload) if policy.initial_request => (Some(Secret::new(payload.into())), None),
@@ -150,10 +165,16 @@ where
         if let Some(cr) = out.continuation_request.take() {
             let payload = match pending.take() {
                 Some(payload) => payload,
-                None => match sasl_resume::<M, E>(&mut mechanism, SaslArg::Input(&challenge(cr))) {
-                    Ok(payload) => payload.unwrap_or_default(),
-                    Err(err) => return Err(auth_cancel(io, handle, out.tag, err).await),
-                },
+                None => {
+                    let input = SaslAnswer::Input(challenge(cr));
+
+                    match sasl_next(&mut mechanism, Some(input)) {
+                        Ok(payload) => payload.unwrap_or_default(),
+                        Err(err) => {
+                            return Err(auth_cancel(io, handle, out.tag, err.into()).await);
+                        }
+                    }
+                }
             };
 
             debug!("send authentication data");
@@ -179,7 +200,8 @@ where
             StatusKind::Ok => {}
             StatusKind::No => {
                 let status = tagged.body.clone().into();
-                return Err(E::refused(&mut mechanism, status));
+                let cause = || sasl_next(&mut mechanism, Some(SaslAnswer::Done)).err();
+                return Err(E::refused(cause, status));
             }
             StatusKind::Bad => {
                 let status = Box::new(tagged.body.clone().into());
@@ -187,7 +209,7 @@ where
             }
         }
 
-        sasl_resume::<M, E>(&mut mechanism, SaslArg::Done)?;
+        sasl_next(&mut mechanism, Some(SaslAnswer::Done))?;
 
         let observed = capability_from(tagged.body.code.as_ref(), &out);
         let ensure = policy.ensure_capabilities;
@@ -229,16 +251,31 @@ where
     Ok(capability)
 }
 
-/// Resumes a mechanism, returning the payload it wants written.
-pub(crate) fn sasl_resume<M, E>(mechanism: &mut M, arg: SaslArg<'_>) -> Result<Option<Vec<u8>>, E>
+/// Wraps a pinned mechanism, not started yet.
+fn sasl_pump<F: Future>(auth: Pin<&mut F>) -> SaslPump<'_, F> {
+    Pump::new(auth, ReadBufferNone::default())
+}
+
+/// Gives `answer` to the mechanism, `None` to start it, and runs it to
+/// the next payload to write: `None` when it has none, or once it is
+/// over.
+fn sasl_next<F, M>(
+    auth: &mut SaslPump<'_, F>,
+    answer: Option<SaslAnswer>,
+) -> Result<Option<Vec<u8>>, M>
 where
-    M: SaslCoroutine,
-    E: From<M::Error>,
+    F: Future<Output = Result<(), M>>,
 {
-    match mechanism.resume(arg) {
-        SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => Ok(Some(payload)),
-        SaslCoroutineState::Yielded(SaslYield::WantsRead) => Ok(None),
-        SaslCoroutineState::Complete(result) => result.map(|()| None).map_err(Into::into),
+    if let Some((asked, answer)) = auth.answer().zip(answer) {
+        asked.reply(answer);
+    }
+
+    match auth.resume() {
+        PumpState::Yielded { request, .. } => match request {
+            SaslResponse::Send(payload) => Ok(Some(payload)),
+            SaslResponse::Wait => Ok(None),
+        },
+        PumpState::Complete(result) => result.map(|()| None),
     }
 }
 

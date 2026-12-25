@@ -6,7 +6,7 @@
 //! The mechanism itself lives in io-sasl: this coroutine holds the IMAP
 //! half of the exchange, the `AUTHENTICATE SCRAM-SHA-256` command, the
 //! continuation requests, the tagged response and the post-auth
-//! follow-ups, and asks [`SaslScramSha256`] what to put in each
+//! follow-ups, and asks [`sasl_scram_sha_256`] what to put in each
 //! response. The salted password, the client proof and the
 //! verification of the server signature are the mechanism's, and so is
 //! the refusal of an exchange that ends before that verification ran.
@@ -109,16 +109,14 @@ use imap_codec::imap_types::{
 use io_free::{buffer::Handle, io::Io};
 use io_random::{RandomAsk, RandomError};
 use io_sasl::{
-    coroutine::SaslCoroutine,
-    mechanism::SaslMechanism,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
-    rfc7677::scram_sha_256::SaslScramSha256,
+    rfc7677::scram_sha_256::sasl_scram_sha_256,
 };
 
 use crate::{
     coroutine::ImapIo,
     rfc3501::capability::ImapCapabilityGetError,
-    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, imap_authenticate},
+    sasl::exchange::{ImapAuthFailure, ImapAuthPolicy, SASL, imap_authenticate},
     send::{ImapCommandError, ImapStatusError},
 };
 
@@ -227,7 +225,7 @@ impl From<ImapCapabilityGetError> for ImapAuthScramSha256Error {
     }
 }
 
-impl ImapAuthFailure<SaslScramSha256> for ImapAuthScramSha256Error {
+impl ImapAuthFailure<SaslScramError> for ImapAuthScramSha256Error {
     const COMMAND: &'static str = "AUTHENTICATE SCRAM-SHA-256";
 
     fn expected_continuation() -> Self {
@@ -289,12 +287,12 @@ pub async fn imap_auth_scram_sha256<V: ImapIo>(
         Base64Codec::default().encode_vec(&random, &mut creds.nonce);
     }
 
-    let mechanism = SaslScramSha256::new(creds, opts.scram);
-
-    let name = match mechanism.mechanism() {
-        SaslMechanism::ScramSha256Plus => AuthMechanism::ScramSha256Plus,
-        _ => AuthMechanism::ScramSha256,
+    let name = match creds.channel_binding.is_bound() {
+        true => AuthMechanism::ScramSha256Plus,
+        false => AuthMechanism::ScramSha256,
     };
+
+    let mechanism = sasl_scram_sha_256(SASL, creds, opts.scram);
 
     let policy = ImapAuthPolicy {
         initial_request: opts.initial_request,
