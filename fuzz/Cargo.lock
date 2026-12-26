@@ -147,36 +147,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
+
+[[package]]
 name = "io-imap"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "base64-codec",
  "chrono",
  "imap-codec",
+ "io-free",
+ "io-net",
+ "io-random",
  "io-sasl",
+ "io-time",
  "log",
  "mime-rs",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
 name = "io-imap-fuzz"
 version = "0.0.0"
 dependencies = [
+ "io-free",
  "io-imap",
+ "io-net",
+ "io-random",
  "libfuzzer-sys",
- "nom",
+]
+
+[[package]]
+name = "io-net"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net?branch=master#0f97a92d90a4729e8025904fd48b141738e3d796"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-random"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-random?branch=master#9b68e8591bbe0475b0860e6f8bc7d771485ab8fc"
+dependencies = [
+ "io-free",
 ]
 
 [[package]]
 name = "io-sasl"
-version = "0.2.0"
+version = "0.3.0"
+source = "git+https://github.com/pimalaya/io-sasl?branch=master#812853fece9ff195572b6350837151317298c556"
 dependencies = [
+ "io-free",
  "log",
  "secrecy",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "io-time"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time?branch=master#d8c82562506af158540662bf785f60129a9ef510"
+dependencies = [
+ "io-free",
 ]
 
 [[package]]

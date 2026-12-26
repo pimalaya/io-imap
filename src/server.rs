@@ -1,20 +1,30 @@
+//! # IMAP server
+//!
 //! I/O-free IMAP server session.
 //!
-//! [`ImapServerSession`] is the server mirror of the client coroutines:
-//! it owns no socket and no mailbox store. The caller feeds it the bytes
-//! a client sent and writes back the bytes it yields; in between, the
-//! session frames lines and literals, enforces the size limits, decodes
-//! commands with imap-codec, rejects commands invalid in the current
-//! state, and hands every command it cannot answer alone to the caller
-//! as [`ImapServerYield::Command`].
+//! [`ImapServerSession::serve`] runs the server side of one connection:
+//! it reads and writes the stream, frames lines and literals, enforces
+//! the size limits, decodes commands with imap-codec, rejects commands
+//! invalid in the current state, and asks the host for what only it
+//! knows: the answer to a command ([`ImapServerCommand`]), the verdict
+//! on credentials, the changes to push.
 //!
 //! The session answers CAPABILITY, LOGOUT, STARTTLS, ENABLE and IDLE
 //! itself, and runs LOGIN and AUTHENTICATE (PLAIN and LOGIN through
-//! io-sasl, with SASL-IR) up to the credentials, which the caller
-//! checks and answers with a verdict. It tracks the connection state
-//! (RFC 9051 §3) from the completions the caller writes: a tagged OK to
-//! SELECT or EXAMINE selects the mailbox, a tagged OK to CLOSE or
-//! UNSELECT deselects it.
+//! io-sasl, with SASL-IR) up to the credentials, which the host judges.
+//! It tracks the connection state (RFC 9051 §3) from the completions the
+//! host gives: a tagged OK to SELECT or EXAMINE selects the mailbox, a
+//! tagged OK to CLOSE or UNSELECT deselects it.
+//!
+//! A host with something to push interrupts the pending read, failing it
+//! with `NetError::Interrupted`: the session asks what to write
+//! ([`ImapServerPush`]), then reads again.
+//!
+//! What the host decides routes to one slot, [`ImapServerHost`], so an
+//! application's catalogue (io-free's `app!`) holds a session with a net
+//! module and a module serving that slot. A host reacting to its own
+//! events while the session reads pumps it by hand, as below: it fails
+//! the pending read with `NetError::Interrupted`.
 //!
 //! Synchronising literals get their `+` continuation, or a tagged BAD
 //! when too large; non-synchronising ones (RFC 7888) are accepted when
@@ -28,8 +38,14 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpListener,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
 //!     server::*,
 //!     types::{
@@ -37,50 +53,73 @@
 //!         response::{Response, Status, StatusBody, StatusKind, Tagged},
 //!     },
 //! };
+//! use io_net::NetAnswer;
 //!
 //! let listener = TcpListener::bind("127.0.0.1:1143").unwrap();
 //! let (mut stream, _) = listener.accept().unwrap();
 //!
-//! let opts = ImapServerSessionOptions {
+//! let mut session = ImapServerSession::new(ImapServerSessionOptions {
 //!     login_disabled: false,
 //!     ..Default::default()
+//! });
+//!
+//! let mut buffer = ReadBuffer::new(4096, 64 * 1024);
+//! let serve = pin!(session.serve(Io::<ImapServer>::new(), Handle(0)));
+//! let mut pump = Pump::<ImapServer, _, _>::new(serve, &mut buffer);
+//!
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, mut answer } => match request {
+//!             ImapServerYield::Read(params) => {
+//!                 let spare = answer.spare(params.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(params.handle, n);
+//!             }
+//!             ImapServerYield::Write(params) => {
+//!                 stream.write_all(&params.bytes).unwrap();
+//!                 answer.reply(ImapServerOutput::Write(Ok(())));
+//!             }
+//!             ImapServerYield::Login(creds) => {
+//!                 let verdict = match creds.username == "alice" {
+//!                     true => ImapServerVerdict::Accept,
+//!                     false => ImapServerVerdict::Reject,
+//!                 };
+//!                 answer.reply(ImapServerOutput::Login(verdict));
+//!             }
+//!             ImapServerYield::Authenticate(_) => {
+//!                 let verdict = ImapServerVerdict::Reject;
+//!                 answer.reply(ImapServerOutput::Authenticate(verdict));
+//!             }
+//!             ImapServerYield::Command(params) => {
+//!                 let body = StatusBody {
+//!                     kind: StatusKind::No,
+//!                     code: None,
+//!                     text: Text::unvalidated("Not implemented"),
+//!                 };
+//!                 let tagged = Tagged {
+//!                     tag: params.command.tag,
+//!                     body,
+//!                 };
+//!                 let responses =
+//!                     vec![Response::Status(Status::Tagged(tagged))];
+//!                 answer.reply(ImapServerOutput::Command(responses));
+//!             }
+//!             ImapServerYield::Idle(()) => {
+//!                 answer.reply(ImapServerOutput::Idle(Vec::new()));
+//!             }
+//!             ImapServerYield::IdleDone(()) => {
+//!                 answer.reply(ImapServerOutput::IdleDone(()));
+//!             }
+//!             _ => unreachable!("neither TLS nor interrupted reads"),
+//!         },
+//!         PumpState::Complete(output) => break output,
+//!     }
 //! };
 //!
-//! let mut session = ImapServerSession::new(opts);
-//! let mut buf = [0u8; 4096];
-//! let mut n;
-//! let mut arg = None;
-//!
-//! loop {
-//!     match session.resume(arg.take()) {
-//!         ImapServerYield::Write(bytes) => stream.write_all(&bytes).unwrap(),
-//!         ImapServerYield::WantsRead => {
-//!             n = stream.read(&mut buf).unwrap();
-//!             arg = Some(ImapServerArg::Read(&buf[..n]));
-//!         }
-//!         ImapServerYield::Login { username, .. } => {
-//!             arg = Some(ImapServerArg::Verdict(username == "alice"));
-//!         }
-//!         ImapServerYield::Authenticate(_) => {
-//!             arg = Some(ImapServerArg::Verdict(false));
-//!         }
-//!         ImapServerYield::Command(command) => {
-//!             let body = StatusBody {
-//!                 kind: StatusKind::No,
-//!                 code: None,
-//!                 text: Text::unvalidated("Not implemented"),
-//!             };
-//!             let tagged = Tagged { tag: command.tag, body };
-//!             let responses = vec![Response::Status(Status::Tagged(tagged))];
-//!             arg = Some(ImapServerArg::Respond(responses));
-//!         }
-//!         ImapServerYield::Close => break,
-//!         _ => {}
-//!     }
-//! }
+//! output.unwrap();
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt, mem, pin::pin};
 
 use alloc::{
     string::{String, ToString},
@@ -105,6 +144,15 @@ use imap_codec::{
         },
     },
 };
+use io_free::{
+    buffer::{Handle, ReadBufferNone},
+    io::Io,
+    pump::{Pump, PumpState},
+    slot::Route,
+    vocab,
+    vocab::{Request, Yields},
+};
+use io_net::{NetAsk, NetError, NetRead, NetWrite, tls::NetTlsAccept};
 use io_sasl::server::*;
 use log::{debug, trace};
 use secrecy::SecretString;
@@ -146,7 +194,9 @@ pub struct ImapServerSessionOptions {
     /// authentication the bound is the lower of this and the line
     /// limit.
     pub max_literal_len: u32,
-    /// The largest command, lines and literals together.
+    /// The largest command, lines and literals together; before
+    /// authentication the bound is the lower of this and four times the
+    /// line limit.
     pub max_command_len: u32,
 }
 
@@ -200,79 +250,219 @@ pub struct ImapServerEnabled {
     pub imap4rev2: bool,
 }
 
-/// What the caller resumes an [`ImapServerSession`] with.
-pub enum ImapServerArg<'a> {
-    /// The bytes read from the client, empty on EOF.
-    Read(&'a [u8]),
-    /// Responses to write: the answer to the pending command, ending
-    /// it once its tagged completion is among them, or untagged data
-    /// pushed while idling or between commands.
-    Respond(Vec<Response<'static>>),
-    /// The verdict on the credentials of a LOGIN or AUTHENTICATE.
-    Verdict(bool),
+/// Why a session ended other than by its own close.
+#[derive(Clone, Debug)]
+pub enum ImapServerError {
+    /// The session already served its connection.
+    Closed,
+    /// The host failed a read, a write or the TLS upgrade.
+    Net(NetError),
 }
 
-impl fmt::Debug for ImapServerArg<'_> {
+impl fmt::Display for ImapServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read(bytes) => write!(f, "Read({} octets)", bytes.len()),
-            Self::Respond(responses) => write!(f, "Respond({} responses)", responses.len()),
-            Self::Verdict(verdict) => write!(f, "Verdict({verdict})"),
+            Self::Closed => f.write_str("IMAP server session already ended"),
+            Self::Net(_) => f.write_str("IMAP server session failed"),
         }
     }
 }
 
-/// What an [`ImapServerSession`] asks of the caller.
-pub enum ImapServerYield {
-    /// Write the bytes to the client, then resume.
-    Write(Vec<u8>),
-    /// Read from the client and resume with [`ImapServerArg::Read`].
-    WantsRead,
-    /// A command to answer with [`ImapServerArg::Respond`], ending with
-    /// the tagged completion carrying its tag.
-    Command(Command<'static>),
-    /// The pending command still waits for its tagged completion.
-    WantsResponse,
-    /// LOGIN credentials to answer with [`ImapServerArg::Verdict`].
-    Login {
-        /// The user name.
-        username: String,
-        /// The password.
-        password: SecretString,
+impl Error for ImapServerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Closed => None,
+            Self::Net(err) => Some(err),
+        }
+    }
+}
+
+impl From<NetError> for ImapServerError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
+}
+
+/// A command the session cannot answer alone.
+#[derive(Clone, Debug)]
+pub struct ImapServerCommandParams {
+    /// The command, whose tag its completion carries.
+    pub command: Command<'static>,
+    /// The extensions the client turned on so far.
+    pub enabled: ImapServerEnabled,
+}
+
+/// Asks the answer to a command.
+///
+/// The command ends with the tagged completion carrying its tag: as long
+/// as it is not among the responses, [`ImapServerCommandNext`] asks for
+/// more.
+pub enum ImapServerCommand {}
+
+impl Request for ImapServerCommand {
+    type Params = ImapServerCommandParams;
+    type Output<'a> = Vec<Response<'static>>;
+}
+
+/// Asks what follows in the answer to the command of this tag.
+pub enum ImapServerCommandNext {}
+
+impl Request for ImapServerCommandNext {
+    type Params = Tag<'static>;
+    type Output<'a> = Vec<Response<'static>>;
+}
+
+/// The host's answer to credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImapServerVerdict {
+    /// Accepts them.
+    Accept,
+    /// Rejects them, NO with the AUTHENTICATIONFAILED code.
+    Reject,
+    /// Refuses the command for a reason of the host, NO with this code and
+    /// text: UNAVAILABLE when the host cannot check credentials, say.
+    No {
+        /// The response code (RFC 5530).
+        code: Option<Code<'static>>,
+        /// The text shown to the user.
+        text: Text<'static>,
     },
-    /// AUTHENTICATE credentials to answer with
-    /// [`ImapServerArg::Verdict`].
-    Authenticate(SaslServerCredentials),
-    /// The credentials still wait for a verdict.
-    WantsVerdict,
-    /// Negotiate TLS on the connection, then resume.
-    StartTls,
-    /// IDLE started: push untagged responses with
-    /// [`ImapServerArg::Respond`] while reading the client.
-    Idle,
-    /// The client ended IDLE, whose completion is written already.
-    IdleDone,
-    /// Close the connection.
-    Close,
+    /// Ends the session with this BYE, the command left uncompleted.
+    Bye(Bye<'static>),
 }
 
-impl fmt::Debug for ImapServerYield {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Write(bytes) => write!(f, "Write({} octets)", bytes.len()),
-            Self::WantsRead => f.write_str("WantsRead"),
-            Self::Command(command) => write!(f, "Command({})", command.body.name()),
-            Self::WantsResponse => f.write_str("WantsResponse"),
-            Self::Login { username, .. } => write!(f, "Login({username})"),
-            Self::Authenticate(creds) => write!(f, "Authenticate({})", creds.authcid),
-            Self::WantsVerdict => f.write_str("WantsVerdict"),
-            Self::StartTls => f.write_str("StartTls"),
-            Self::Idle => f.write_str("Idle"),
-            Self::IdleDone => f.write_str("IdleDone"),
-            Self::Close => f.write_str("Close"),
-        }
+/// The credentials of a LOGIN.
+#[derive(Clone, Debug)]
+pub struct ImapServerLoginParams {
+    /// The user name.
+    pub username: String,
+    /// The password.
+    pub password: SecretString,
+}
+
+/// Asks whether the credentials of a LOGIN are valid.
+pub enum ImapServerLogin {}
+
+impl Request for ImapServerLogin {
+    type Params = ImapServerLoginParams;
+    type Output<'a> = ImapServerVerdict;
+}
+
+/// Asks whether the credentials of an AUTHENTICATE are valid.
+pub enum ImapServerAuthenticate {}
+
+impl Request for ImapServerAuthenticate {
+    type Params = SaslServerCredentials;
+    type Output<'a> = ImapServerVerdict;
+}
+
+/// Tells that IDLE started, asking the untagged responses to push first.
+///
+/// Later ones go through [`ImapServerPush`].
+pub enum ImapServerIdle {}
+
+impl Request for ImapServerIdle {
+    type Params = ();
+    type Output<'a> = Vec<Response<'static>>;
+}
+
+/// Tells that the client ended IDLE, whose completion is written.
+pub enum ImapServerIdleDone {}
+
+impl Request for ImapServerIdleDone {
+    type Params = ();
+    type Output<'a> = ();
+}
+
+/// Asks what to write after the host interrupted a read: untagged data,
+/// or a BYE closing the connection.
+pub enum ImapServerPush {}
+
+impl Request for ImapServerPush {
+    type Params = ();
+    type Output<'a> = Vec<Response<'static>>;
+}
+
+/// What serving a session asks of a host.
+///
+/// STARTTLS asks the server side of the handshake with no ALPN protocol:
+/// the host brings its own certificate.
+pub trait ImapServerIo:
+    Yields<NetRead>
+    + Yields<NetWrite>
+    + Yields<NetTlsAccept>
+    + Yields<ImapServerCommand>
+    + Yields<ImapServerCommandNext>
+    + Yields<ImapServerLogin>
+    + Yields<ImapServerAuthenticate>
+    + Yields<ImapServerIdle>
+    + Yields<ImapServerIdleDone>
+    + Yields<ImapServerPush>
+{
+}
+
+impl<V> ImapServerIo for V where
+    V: Yields<NetRead>
+        + Yields<NetWrite>
+        + Yields<NetTlsAccept>
+        + Yields<ImapServerCommand>
+        + Yields<ImapServerCommandNext>
+        + Yields<ImapServerLogin>
+        + Yields<ImapServerAuthenticate>
+        + Yields<ImapServerIdle>
+        + Yields<ImapServerIdleDone>
+        + Yields<ImapServerPush>
+{
+}
+
+vocab! {
+    ImapServer, ImapServerYield, ImapServerOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        TlsAccept(NetTlsAccept),
+        Command(ImapServerCommand),
+        CommandNext(ImapServerCommandNext),
+        Login(ImapServerLogin),
+        Authenticate(ImapServerAuthenticate),
+        Idle(ImapServerIdle),
+        IdleDone(ImapServerIdleDone),
+        Push(ImapServerPush),
     }
 }
+
+vocab! {
+    ImapServerHost, ImapServerHostYield, ImapServerHostOutput {
+        Command(ImapServerCommand),
+        CommandNext(ImapServerCommandNext),
+        Login(ImapServerLogin),
+        Authenticate(ImapServerAuthenticate),
+        Idle(ImapServerIdle),
+        IdleDone(ImapServerIdleDone),
+        Push(ImapServerPush),
+    }
+}
+
+/// What only the host decides goes to [`ImapServerHost`], the network
+/// requests to io-net's own slot.
+macro_rules! host_route {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl Route for $q {
+                type Slot = ImapServerHost;
+            }
+        )*
+    };
+}
+
+host_route!(
+    ImapServerCommand,
+    ImapServerCommandNext,
+    ImapServerLogin,
+    ImapServerAuthenticate,
+    ImapServerIdle,
+    ImapServerIdleDone,
+    ImapServerPush,
+);
 
 /// I/O-free IMAP server session over one client connection.
 pub struct ImapServerSession {
@@ -280,17 +470,16 @@ pub struct ImapServerSession {
     state: ImapServerState,
     enabled: ImapServerEnabled,
     tls: bool,
-    phase: Phase,
     fragmentizer: Fragmentizer,
     line_start: usize,
     in_literal: bool,
     eof: bool,
+    served: bool,
     outbound: Vec<u8>,
-    notify: Option<ImapServerYield>,
 }
 
 impl ImapServerSession {
-    /// Builds a session whose first yield writes the greeting.
+    /// Builds a session; serving it writes the greeting first.
     pub fn new(opts: ImapServerSessionOptions) -> Self {
         let state = if opts.preauth {
             ImapServerState::Authenticated
@@ -304,12 +493,11 @@ impl ImapServerSession {
             opts,
             state,
             enabled: ImapServerEnabled::default(),
-            phase: Phase::Greeting,
             line_start: 0,
             in_literal: false,
             eof: false,
+            served: false,
             outbound: Vec::new(),
-            notify: None,
         }
     }
 
@@ -348,58 +536,103 @@ impl ImapServerSession {
         caps
     }
 
-    /// Resumes the session: `None` first and after a write or any
-    /// yield taking no argument.
-    pub fn resume(&mut self, arg: Option<ImapServerArg<'_>>) -> ImapServerYield {
-        match arg {
-            None => {}
-            Some(ImapServerArg::Read([])) => {
-                debug!("client closed the connection");
-                self.eof = true;
-            }
-            Some(ImapServerArg::Read(bytes)) => {
-                trace!("read {} octets", bytes.len());
-                self.fragmentizer.enqueue_bytes(bytes);
-            }
-            Some(ImapServerArg::Respond(responses)) => self.respond(responses),
-            Some(ImapServerArg::Verdict(verdict)) => self.verdict(verdict),
+    /// Serves the connection of `handle` until either side ends it: a
+    /// LOGOUT, a BYE or the client closing the stream.
+    ///
+    /// A session serves once: serving it again fails with
+    /// [`ImapServerError::Closed`], asking nothing.
+    pub async fn serve<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), ImapServerError> {
+        if mem::replace(&mut self.served, true) {
+            return Err(ImapServerError::Closed);
         }
 
-        loop {
-            if !self.outbound.is_empty() {
-                return ImapServerYield::Write(mem::take(&mut self.outbound));
-            }
+        self.greet();
 
-            if let Some(notify) = self.notify.take() {
-                return notify;
-            }
+        while let Received::Message = self.receive(io, handle, true).await? {
+            self.command(io, handle).await?;
+        }
 
-            match &self.phase {
-                Phase::Greeting => self.greet(),
-                Phase::Pending { .. } => return ImapServerYield::WantsResponse,
-                Phase::Verdict { .. } => return ImapServerYield::WantsVerdict,
-                Phase::Closing => {
-                    debug!("closing the connection");
-                    self.phase = Phase::Closed;
-                    return ImapServerYield::Close;
+        self.flush(io, handle).await?;
+        debug!("closing the connection");
+        Ok(())
+    }
+
+    /// Receives one message, a command when `literals` are allowed or else
+    /// a lone line, writing what is pending before each read.
+    async fn receive<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        literals: bool,
+    ) -> Result<Received, ImapServerError> {
+        while self.state != ImapServerState::Logout {
+            match self.frame(literals) {
+                Frame::Message => return Ok(Received::Message),
+                Frame::Invalid => return Ok(Received::Invalid),
+                Frame::Abuse(text) => {
+                    debug!("client abuse: {text}");
+                    self.bye(text);
                 }
-                Phase::Closed => return ImapServerYield::Close,
-                Phase::Command | Phase::Sasl { .. } | Phase::Idle { .. } => match self.frame() {
-                    Frame::Message => self.dispatch(),
-                    Frame::Invalid => self.invalid(),
-                    Frame::Wait if !self.outbound.is_empty() => {}
-                    Frame::Wait if self.eof => {
-                        self.phase = Phase::Closed;
-                        return ImapServerYield::Close;
+                Frame::Wait => {
+                    self.flush(io, handle).await?;
+
+                    if self.eof {
+                        break;
                     }
-                    Frame::Wait => return ImapServerYield::WantsRead,
-                    Frame::Abuse(text) => {
-                        debug!("client abuse: {text}");
-                        self.bye(text);
-                    }
-                },
+
+                    self.read(io, handle).await?;
+                }
             }
         }
+
+        Ok(Received::End)
+    }
+
+    async fn read<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), ImapServerError> {
+        let fragmentizer = &mut self.fragmentizer;
+
+        let read = io.read(handle, |mut view| {
+            let bytes = view.data();
+            trace!("read {} octets", bytes.len());
+            fragmentizer.enqueue_bytes(bytes);
+            view.consume(bytes.len());
+            view.eof()
+        });
+
+        match read.await {
+            Ok(eof) => {
+                if eof {
+                    debug!("client closed the connection");
+                }
+
+                self.eof = eof;
+            }
+            Err(NetError::Interrupted) => {
+                let push = io.r#yield::<ImapServerPush, _, _>((), |responses| responses);
+                let responses = push.await;
+                self.respond(responses, None);
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        Ok(())
+    }
+
+    /// Writes what is pending, if anything.
+    async fn flush<V: ImapServerIo>(&mut self, io: Io<V>, handle: Handle) -> Result<(), NetError> {
+        if self.outbound.is_empty() {
+            return Ok(());
+        }
+
+        io.write_owned(handle, mem::take(&mut self.outbound)).await
     }
 
     fn not_authenticated_capabilities(&self) -> Vec<Capability<'static>> {
@@ -455,7 +688,6 @@ impl ImapServerSession {
         debug!("greet the client");
         self.outbound
             .extend(GreetingCodec::new().encode(&greeting).dump());
-        self.phase = Phase::Command;
     }
 
     fn write(&mut self, response: &Response<'_>) {
@@ -492,10 +724,9 @@ impl ImapServerSession {
 
         self.write(&Response::Status(Status::Bye(bye)));
         self.state = ImapServerState::Logout;
-        self.phase = Phase::Closing;
     }
 
-    fn frame(&mut self) -> Frame {
+    fn frame(&mut self, literals: bool) -> Frame {
         let max_line_len = self.opts.max_line_len as usize;
 
         loop {
@@ -534,22 +765,25 @@ impl ImapServerSession {
                         return Frame::Message;
                     };
 
-                    if !matches!(self.phase, Phase::Command) {
+                    if !literals {
                         self.fragmentizer.skip_message();
                         self.line_start = 0;
                         return Frame::Invalid;
                     }
 
                     let length = announcement.length;
-                    let max_literal_len = match self.state {
+                    let (max_literal_len, max_command_len) = match self.state {
                         ImapServerState::NotAuthenticated => {
-                            self.opts.max_literal_len.min(self.opts.max_line_len)
+                            let lines = self.opts.max_line_len.saturating_mul(4);
+                            (
+                                self.opts.max_literal_len.min(self.opts.max_line_len),
+                                self.opts.max_command_len.min(lines),
+                            )
                         }
-                        _ => self.opts.max_literal_len,
+                        _ => (self.opts.max_literal_len, self.opts.max_command_len),
                     };
                     let total = self.fragmentizer.message_bytes().len() as u64 + length as u64;
-                    let too_large =
-                        length > max_literal_len || total > self.opts.max_command_len as u64;
+                    let too_large = length > max_literal_len || total > max_command_len as u64;
                     let tag = self.fragmentizer.decode_tag().map(IntoStatic::into_static);
 
                     match announcement.mode {
@@ -592,63 +826,18 @@ impl ImapServerSession {
         }
     }
 
-    fn invalid(&mut self) {
-        match mem::replace(&mut self.phase, Phase::Command) {
-            Phase::Sasl { tag, .. } => {
-                self.status(Some(tag), StatusKind::Bad, None, "Invalid SASL response")
-            }
-            Phase::Idle { tag } => self.status(Some(tag), StatusKind::Bad, None, "Expected DONE"),
-            phase => self.phase = phase,
-        }
-    }
-
-    fn dispatch(&mut self) {
-        match mem::replace(&mut self.phase, Phase::Command) {
-            Phase::Command => self.dispatch_command(),
-            Phase::Sasl { tag, sasl } => {
-                let data = self
-                    .fragmentizer
-                    .decode_message(&AuthenticateDataCodec::new())
-                    .map(|data| match data {
-                        AuthenticateData::Continue(data) => {
-                            SaslServerArg::Response(data.declassify().to_vec())
-                        }
-                        AuthenticateData::Cancel => SaslServerArg::Cancel,
-                    });
-
-                match data {
-                    Ok(arg) => self.sasl(tag, sasl, arg),
-                    Err(_) => {
-                        debug!("invalid SASL response");
-                        self.status(Some(tag), StatusKind::Bad, None, "Invalid SASL response");
-                    }
-                }
-            }
-            Phase::Idle { tag } => {
-                let done = self.fragmentizer.decode_message(&IdleDoneCodec::new());
-
-                if done.is_err() {
-                    debug!("invalid IDLE termination");
-                    self.status(Some(tag), StatusKind::Bad, None, "Expected DONE");
-                    return;
-                }
-
-                debug!("idle done");
-                self.status(Some(tag), StatusKind::Ok, None, "IDLE terminated");
-                self.notify = Some(ImapServerYield::IdleDone);
-            }
-            phase => self.phase = phase,
-        }
-    }
-
-    fn dispatch_command(&mut self) {
+    async fn command<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<(), ImapServerError> {
         let command = match self.fragmentizer.decode_message(&CommandCodec::new()) {
             Ok(command) => command.into_static(),
             Err(_) => {
                 let tag = self.fragmentizer.decode_tag().map(IntoStatic::into_static);
                 debug!("invalid command");
                 self.status(tag, StatusKind::Bad, None, "Invalid command");
-                return;
+                return Ok(());
             }
         };
 
@@ -658,7 +847,7 @@ impl ImapServerSession {
             debug!("command {} invalid in this state", command.body.name());
             let tag = Some(command.tag);
             self.status(tag, StatusKind::Bad, None, "Command invalid in this state");
-            return;
+            return Ok(());
         }
 
         let Command { tag, body } = command;
@@ -677,21 +866,25 @@ impl ImapServerSession {
             CommandBody::StartTLS => {
                 if !self.opts.starttls || self.tls {
                     self.status(Some(tag), StatusKind::Bad, None, "STARTTLS unavailable");
-                    return;
+                    return Ok(());
                 }
 
                 self.status(Some(tag), StatusKind::Ok, None, "Begin TLS negotiation now");
                 self.fragmentizer = Fragmentizer::new(self.opts.max_command_len);
                 self.line_start = 0;
                 self.in_literal = false;
+
+                self.flush(io, handle).await?;
+                io.tls_accept(handle, Vec::new()).await?;
+
+                debug!("stream upgraded to TLS");
                 self.tls = true;
-                self.notify = Some(ImapServerYield::StartTls);
             }
             CommandBody::Login { username, password } => {
                 if self.login_disabled() {
                     let code = Some(code_other("PRIVACYREQUIRED"));
                     self.status(Some(tag), StatusKind::No, code, "LOGIN disabled");
-                    return;
+                    return Ok(());
                 }
 
                 let username = String::from_utf8(username.as_ref().to_vec());
@@ -704,17 +897,22 @@ impl ImapServerSession {
                         None,
                         "Credentials are not UTF-8",
                     );
-                    return;
+                    return Ok(());
                 };
 
-                self.phase = Phase::Verdict {
-                    tag,
-                    check: Check::Login,
-                };
-                self.notify = Some(ImapServerYield::Login {
+                let params = ImapServerLoginParams {
                     username,
                     password: SecretString::from(password),
-                });
+                };
+
+                self.flush(io, handle).await?;
+
+                let check = io.r#yield::<ImapServerLogin, _, _>(params, |verdict| verdict);
+
+                match check.await {
+                    ImapServerVerdict::Accept => self.authenticated(tag, "LOGIN completed"),
+                    refusal => self.refused(tag, refusal),
+                }
             }
             CommandBody::Authenticate {
                 mechanism,
@@ -726,18 +924,18 @@ impl ImapServerSession {
 
                 let Some(mechanism) = mechanism else {
                     self.status(Some(tag), StatusKind::No, None, "Unsupported mechanism");
-                    return;
+                    return Ok(());
                 };
 
                 if self.login_disabled() {
                     let code = Some(code_other("PRIVACYREQUIRED"));
                     self.status(Some(tag), StatusKind::No, code, "AUTHENTICATE disabled");
-                    return;
+                    return Ok(());
                 }
 
                 let initial_response = initial_response.map(|ir| ir.declassify().to_vec());
-                let sasl = SaslServer::new(mechanism, initial_response);
-                self.sasl(tag, sasl, SaslServerArg::None);
+                self.authenticate(io, handle, tag, mechanism, initial_response)
+                    .await?;
             }
             CommandBody::Enable { capabilities } => {
                 let enabled = self.enable(capabilities.into_inner());
@@ -751,8 +949,7 @@ impl ImapServerSession {
                 let cont = CommandContinuationRequest::basic(None, "idling")
                     .unwrap_or(CommandContinuationRequest::base64(Vec::new()));
                 self.write(&Response::CommandContinuationRequest(cont));
-                self.phase = Phase::Idle { tag };
-                self.notify = Some(ImapServerYield::Idle);
+                self.idle(io, handle, tag).await?;
             }
             body => {
                 let transition = match &body {
@@ -768,12 +965,182 @@ impl ImapServerSession {
                     _ => Transition::None,
                 };
 
-                self.phase = Phase::Pending {
-                    tag: tag.clone(),
-                    transition,
-                };
-                self.notify = Some(ImapServerYield::Command(Command { tag, body }));
+                self.answer(io, handle, Command { tag, body }, transition)
+                    .await?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Has the host answer `command` up to its tagged completion, then
+    /// moves the connection state.
+    async fn answer<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        command: Command<'static>,
+        transition: Transition,
+    ) -> Result<(), ImapServerError> {
+        self.flush(io, handle).await?;
+
+        let tag = command.tag.clone();
+        let enabled = self.enabled;
+        let params = ImapServerCommandParams { command, enabled };
+        let first = io.r#yield::<ImapServerCommand, _, _>(params, |responses| responses);
+        let mut responses = first.await;
+
+        let body = loop {
+            if let Some(body) = self.respond(responses, Some(&tag)) {
+                break body;
+            }
+
+            if self.state == ImapServerState::Logout {
+                return Ok(());
+            }
+
+            self.flush(io, handle).await?;
+
+            let tag = tag.clone();
+            let next = io.r#yield::<ImapServerCommandNext, _, _>(tag, |responses| responses);
+            responses = next.await;
+        };
+
+        if self.state == ImapServerState::Logout {
+            return Ok(());
+        }
+
+        match (transition, body.kind) {
+            (Transition::Select { mailbox, read_only }, StatusKind::Ok) => {
+                let read_only = read_only || matches!(body.code, Some(Code::ReadOnly));
+                debug!("mailbox selected");
+                self.state = ImapServerState::Selected { mailbox, read_only };
+            }
+            (Transition::Select { .. }, StatusKind::No)
+            | (Transition::Deselect, StatusKind::Ok) => {
+                debug!("mailbox deselected");
+                self.state = ImapServerState::Authenticated;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Idles until the client sends a line, DONE or not.
+    async fn idle<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        tag: Tag<'static>,
+    ) -> Result<(), ImapServerError> {
+        self.flush(io, handle).await?;
+
+        let start = io.r#yield::<ImapServerIdle, _, _>((), |responses| responses);
+        let responses = start.await;
+        self.respond(responses, None);
+
+        let done = match self.receive(io, handle, false).await? {
+            Received::End => return Ok(()),
+            Received::Invalid => false,
+            Received::Message => {
+                let done = self.fragmentizer.decode_message(&IdleDoneCodec::new());
+                done.is_ok()
+            }
+        };
+
+        if !done {
+            debug!("invalid IDLE termination");
+            self.status(Some(tag), StatusKind::Bad, None, "Expected DONE");
+            return Ok(());
+        }
+
+        debug!("idle done");
+        self.status(Some(tag), StatusKind::Ok, None, "IDLE terminated");
+        self.flush(io, handle).await?;
+        io.r#yield::<ImapServerIdleDone, _, _>((), |()| ()).await;
+        Ok(())
+    }
+
+    /// Runs a SASL exchange, one continuation request and one line per
+    /// challenge, up to the verdict of the host.
+    async fn authenticate<V: ImapServerIo>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+        tag: Tag<'static>,
+        mechanism: SaslServerMechanism,
+        initial: Option<Vec<u8>>,
+    ) -> Result<(), ImapServerError> {
+        let sasl = pin!(sasl_server(
+            Io::<SaslServerVocab>::new(),
+            mechanism,
+            initial
+        ));
+        let mut sasl = Pump::<SaslServerVocab, _, _>::new(sasl, ReadBufferNone::default());
+        let mut verdict = ImapServerVerdict::Reject;
+
+        let result = loop {
+            let (request, answer) = match sasl.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(result) => break result,
+            };
+
+            match request {
+                SaslServerYield::Challenge(challenge) => {
+                    trace!("send a SASL challenge");
+                    let cont = CommandContinuationRequest::base64(challenge);
+                    self.write(&Response::CommandContinuationRequest(cont));
+
+                    let response = match self.receive(io, handle, false).await? {
+                        Received::End => return Ok(()),
+                        Received::Invalid => None,
+                        Received::Message => self.sasl_response(),
+                    };
+
+                    let Some(response) = response else {
+                        debug!("invalid SASL response");
+                        self.status(Some(tag), StatusKind::Bad, None, "Invalid SASL response");
+                        return Ok(());
+                    };
+
+                    answer.reply(SaslServerReply::Challenge(response));
+                }
+                SaslServerYield::Verify(creds) => {
+                    self.flush(io, handle).await?;
+                    let check = io.r#yield::<ImapServerAuthenticate, _, _>(creds, |v| v);
+                    verdict = check.await;
+
+                    let accepted = verdict == ImapServerVerdict::Accept;
+                    answer.reply(SaslServerReply::Verify(accepted));
+                }
+            }
+        };
+
+        match result {
+            Ok(_) => self.authenticated(tag, "AUTHENTICATE completed"),
+            Err(SaslServerError::Rejected) => self.refused(tag, verdict),
+            Err(SaslServerError::Cancelled) => {
+                self.status(Some(tag), StatusKind::Bad, None, "AUTHENTICATE cancelled");
+            }
+            Err(err) => {
+                debug!("{err}");
+                self.status(Some(tag), StatusKind::Bad, None, "Invalid SASL response");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Decodes the received line as a SASL response, `None` when it is not.
+    fn sasl_response(&mut self) -> Option<SaslClientResponse> {
+        let codec = AuthenticateDataCodec::new();
+
+        match self.fragmentizer.decode_message(&codec).ok()? {
+            AuthenticateData::Continue(data) => {
+                Some(SaslClientResponse::Response(data.declassify().to_vec()))
+            }
+            AuthenticateData::Cancel => Some(SaslClientResponse::Cancel),
         }
     }
 
@@ -861,36 +1228,6 @@ impl ImapServerSession {
         enabled
     }
 
-    fn sasl(&mut self, tag: Tag<'static>, mut sasl: SaslServer, arg: SaslServerArg) {
-        match sasl.resume(arg) {
-            SaslServerState::Challenge(challenge) => {
-                trace!("send a SASL challenge");
-                let cont = CommandContinuationRequest::base64(challenge);
-                self.write(&Response::CommandContinuationRequest(cont));
-                self.phase = Phase::Sasl { tag, sasl };
-            }
-            SaslServerState::Verify(credentials) => {
-                self.phase = Phase::Verdict {
-                    tag,
-                    check: Check::Sasl(sasl),
-                };
-                self.notify = Some(ImapServerYield::Authenticate(credentials));
-            }
-            SaslServerState::Success { .. } => self.authenticated(tag, "AUTHENTICATE completed"),
-            SaslServerState::Failure(SaslServerError::Rejected) => {
-                let code = Some(code_other("AUTHENTICATIONFAILED"));
-                self.status(Some(tag), StatusKind::No, code, "Authentication failed");
-            }
-            SaslServerState::Failure(SaslServerError::Cancelled) => {
-                self.status(Some(tag), StatusKind::Bad, None, "AUTHENTICATE cancelled");
-            }
-            SaslServerState::Failure(err) => {
-                debug!("{err}");
-                self.status(Some(tag), StatusKind::Bad, None, "Invalid SASL response");
-            }
-        }
-    }
-
     fn authenticated(&mut self, tag: Tag<'static>, text: &'static str) {
         debug!("client authenticated");
         self.state = ImapServerState::Authenticated;
@@ -898,99 +1235,67 @@ impl ImapServerSession {
         self.status(Some(tag), StatusKind::Ok, code, text);
     }
 
-    fn verdict(&mut self, verdict: bool) {
-        match mem::replace(&mut self.phase, Phase::Command) {
-            Phase::Verdict {
-                tag,
-                check: Check::Login,
-            } => {
-                if verdict {
-                    self.authenticated(tag, "LOGIN completed");
-                } else {
-                    let code = Some(code_other("AUTHENTICATIONFAILED"));
-                    self.status(Some(tag), StatusKind::No, code, "Authentication failed");
-                }
+    /// Writes the refusal of credentials, a BYE ending the session.
+    fn refused(&mut self, tag: Tag<'static>, verdict: ImapServerVerdict) {
+        let (code, text) = match verdict {
+            ImapServerVerdict::Accept | ImapServerVerdict::Reject => {
+                let code = Some(code_other("AUTHENTICATIONFAILED"));
+                (code, Text::unvalidated("Authentication failed"))
             }
-            Phase::Verdict {
-                tag,
-                check: Check::Sasl(sasl),
-            } => self.sasl(tag, sasl, SaslServerArg::Verdict(verdict)),
-            phase => {
-                debug!("ignore a verdict nothing waits for");
-                self.phase = phase;
+            ImapServerVerdict::No { code, text } => (code, text),
+            ImapServerVerdict::Bye(bye) => {
+                self.respond(vec![Response::Status(Status::Bye(bye))], None);
+                return;
             }
-        }
+        };
+
+        let body = StatusBody {
+            kind: StatusKind::No,
+            code,
+            text,
+        };
+
+        self.write(&Response::Status(Status::Tagged(Tagged { tag, body })));
     }
 
-    fn respond(&mut self, responses: Vec<Response<'static>>) {
+    /// Writes `responses`, a BYE ending the session, and returns the
+    /// completion of the pending command when it is among them.
+    fn respond(
+        &mut self,
+        responses: Vec<Response<'static>>,
+        pending: Option<&Tag<'static>>,
+    ) -> Option<StatusBody<'static>> {
+        let mut completion = None;
+
         for response in responses {
             self.write(&response);
 
             match response {
                 Response::Status(Status::Bye(_)) => {
-                    debug!("caller said bye");
+                    debug!("host said bye");
                     self.state = ImapServerState::Logout;
-                    self.phase = Phase::Closing;
                 }
-                Response::Status(Status::Tagged(tagged)) => self.complete(tagged),
+                Response::Status(Status::Tagged(tagged))
+                    if completion.is_none() && pending == Some(&tagged.tag) =>
+                {
+                    completion = Some(tagged.body);
+                }
                 _ => {}
             }
         }
-    }
 
-    fn complete(&mut self, tagged: Tagged<'static>) {
-        let Phase::Pending { tag, .. } = &self.phase else {
-            return;
-        };
-
-        if *tag != tagged.tag {
-            return;
-        }
-
-        let Phase::Pending { transition, .. } = mem::replace(&mut self.phase, Phase::Command)
-        else {
-            return;
-        };
-
-        match (transition, tagged.body.kind) {
-            (Transition::Select { mailbox, read_only }, StatusKind::Ok) => {
-                let read_only = read_only || matches!(tagged.body.code, Some(Code::ReadOnly));
-                debug!("mailbox selected");
-                self.state = ImapServerState::Selected { mailbox, read_only };
-            }
-            (Transition::Select { .. }, StatusKind::No) => {
-                debug!("mailbox deselected");
-                self.state = ImapServerState::Authenticated;
-            }
-            (Transition::Deselect, StatusKind::Ok) => {
-                debug!("mailbox deselected");
-                self.state = ImapServerState::Authenticated;
-            }
-            _ => {}
-        }
+        completion
     }
 }
 
-enum Phase {
-    Greeting,
-    Command,
-    Pending {
-        tag: Tag<'static>,
-        transition: Transition,
-    },
-    Verdict {
-        tag: Tag<'static>,
-        check: Check,
-    },
-    Sasl {
-        tag: Tag<'static>,
-        sasl: SaslServer,
-    },
-    Idle {
-        tag: Tag<'static>,
-    },
-    Closing,
-    Closed,
+/// What [`ImapServerSession::receive`] received.
+enum Received {
+    /// A whole message, left in the fragmentizer.
+    Message,
+    /// A line announcing a literal where none is allowed.
+    Invalid,
+    /// Nothing more: the session is over.
+    End,
 }
 
 enum Transition {
@@ -1002,11 +1307,6 @@ enum Transition {
     Deselect,
 }
 
-enum Check {
-    Login,
-    Sasl(SaslServer),
-}
-
 enum Frame {
     Message,
     Invalid,
@@ -1016,4 +1316,21 @@ enum Frame {
 
 fn code_other(code: &'static str) -> Code<'static> {
     Code::Other(CodeOther::unvalidated(code.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use io_free::{buffer::Handle, io::Io};
+
+    use crate::server::*;
+
+    /// A multi-thread runtime moves a session between threads while it
+    /// waits.
+    #[test]
+    fn serving_is_send() {
+        fn send<T: Send>(_: &T) {}
+
+        let mut session = ImapServerSession::new(ImapServerSessionOptions::default());
+        send(&session.serve(Io::<ImapServer>::new(), Handle(0)));
+    }
 }

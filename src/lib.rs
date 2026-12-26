@@ -5,23 +5,21 @@
 //! # io-imap
 //!
 //! I/O-free IMAP client coroutines and server session built on
-//! [imap-codec](https://docs.rs/imap-codec): every command exchange is
-//! a resumable state machine emitting tag, read and write requests
-//! instead of performing I/O itself, so the caller owns the socket and pumps
-//! the coroutine (see the `std` feature for a ready-made
-//! std-blocking pump). imap-codec is re-exported as [`codec`], with
-//! imap-types as [`types`], so consumers encode and decode with the
-//! exact same codec version.
+//! [imap-codec](https://docs.rs/imap-codec): every command exchange is an
+//! `async fn` asking its host for reads, writes and random octets instead of
+//! performing I/O itself, on the [io-free](io_free) core, so the
+//! application's catalogue owns the sockets and runs the coroutine.
+//! imap-codec is re-exported as [`codec`], with imap-types as [`types`],
+//! so consumers encode and decode with the exact same codec version.
 //!
-//! The crate ships the three standard Pimalaya layers: the I/O-free
-//! client coroutines (no_std, `client` feature, on by default), a light
-//! std client (`std` feature) wrapping a caller-provided stream, and a
-//! full std client (`rustls-ring` default, `rustls-aws`, `native-tls`)
-//! that also opens TCP, negotiates TLS and authenticates. The `server`
+//! The crate is no_std whatever the features, and builds no host: the
+//! `client` feature (on by default) gates the coroutines and the commands
+//! an application runs on its io-free catalogue ([`client`]); the `server`
 //! feature adds the I/O-free server side: the `server` module holds a
 //! session framing, checking and answering what a client sends, the
-//! mailbox store left to the caller. The types and the codec
-//! re-exports are always compiled.
+//! mailbox store left to the caller; the `pim` feature binds the client
+//! to io-pim's contract ([`pim`]). The types and the codec re-exports are
+//! always compiled.
 //!
 //! ## Layout: one module per RFC
 //!
@@ -36,71 +34,75 @@
 //! surface as parameters and response fields of the [`rfc3501`]
 //! select, examine and fetch coroutines, and power [`watch`]. Code
 //! spanning several RFC modules lives at the crate root: [`send`],
-//! [`session`], [`watch`], [`client`] and [`coroutine`].
+//! [`session`], [`watch`], [`body`], [`client`] and [`coroutine`].
 //!
-//! Public types follow the Imap-Target-Verb naming scheme
-//! (`ImapMailboxCreate`, `ImapMessageFetchStream`) with Options, Error,
-//! Yield and Event companions; every coroutine keeps a private State
-//! enum, of one variant when it sends a single command.
+//! Public functions follow the Imap-Target-Verb naming scheme in snake
+//! case (`imap_mailbox_create`, `imap_message_fetch_stream`), their
+//! types in camel case with Options, Error and Output companions
+//! (`ImapMessageFetchError`).
 //!
 //! ## The coroutine contract
 //!
-//! Every coroutine implements [`coroutine::ImapCoroutine`]. Unlike the
-//! sibling io-* crates, resume takes two arguments besides self: a
-//! borrowed `Fragmentizer` (the connection-wide parser buffer, shared
-//! across every coroutine run on that connection so partial reads
-//! survive between commands) and the optional input bytes. It returns
-//! [`coroutine::ImapCoroutineState`]: either a yield or the terminal
-//! result. The [`imap_try!`] macro is the coroutine equivalent of `?`.
+//! The crate runs on [io-free](io_free): every client coroutine is an
+//! `async fn` taking an [`Io`](io_free::io::Io) token and the
+//! [`Handle`](io_free::buffer::Handle) of the stream it runs on, and
+//! asking its host requests instead of performing I/O: network reads and
+//! writes ([io-net](io_net)), and random bytes ([io-random](io_random)),
+//! which the tag of each command is drawn from, and a SCRAM client nonce
+//! left empty; the mailbox watch also asks the host's clock
+//! ([io-time](io_time)). The [`coroutine::ImapIo`] and
+//! [`coroutine::ImapSessionIo`] bounds name what they ask, so they run
+//! over the [`coroutine::Imap`] vocabulary or over any application
+//! vocabulary holding those requests: one host answers IMAP and the
+//! application's other protocols in one match.
 //!
-//! The standard yield is [`coroutine::ImapYield`]: WantsTag (the caller
-//! feeds back the tag of the next command), WantsRead (the caller reads
-//! more bytes and feeds them back, `Some(&[])` on EOF) or WantsWrite
-//! (the caller writes the given bytes). Coroutines never generate tags,
-//! which keeps the core free of randomness and std; only raw commands
-//! carry the tags their caller wrote. Coroutines that
-//! need richer signals declare their own yield enum: the IDLE and
-//! mailbox-watch coroutines add an Event variant, and the streaming
-//! APPEND and FETCH coroutines add WantsStream / BodyChunk variants so
-//! message bodies move straight between socket and caller storage
-//! without landing in memory whole.
+//! Coroutines never draw random bytes themselves, which keeps the core
+//! free of std, and keep no state between commands; only raw commands
+//! carry the tags their caller wrote. The bytes a host reads stay in its
+//! read buffer, lent to the coroutines: an exchange consumes the
+//! responses of its own command, and the bytes past them reach the next
+//! one on the stream.
 //!
-//! ## The send primitive
+//! ## The command exchange
 //!
-//! Every command-shaped coroutine delegates to one shared primitive:
-//! [`send::ImapSend`]. [`send::ImapSend::command`] first asks for the
-//! tag, then serialises the command through imap-codec (handling
-//! synchronising literals by pausing until the server continuation,
-//! and yielding each literal as a write of its own, uncopied), then
-//! collects the response: data and untagged status lines
-//! accumulate, the tagged completion of its own command, a bye or a
-//! continuation request terminates, and undecodable untagged lines and
-//! the tagged completions of other commands are skipped. A FETCH line
-//! that does not decode is split into its items by a scanner of its own,
-//! each decoded alone: the items that decode join the data, and the
-//! others are named in a [`send::ImapFetchPartial`]. What
-//! accumulates is bounded by [`send::ImapSendBudget`], tight for the
-//! commands sent before authentication. Its terminal
-//! value is [`send::ImapSendOutput`]; failures surface as
-//! [`send::ImapSendError`]. A command returning data hands it back in
-//! a [`send::ImapOutput`], beside the alerts, the skipped lines and the
-//! FETCH lines recovered in part of its response. Messages without a tag of their own (SASL
-//! continuations, IDLE DONE) go through [`send::ImapSend::new`] with
-//! the tag of the command they continue, and the receive-only
-//! [`send::ImapSend::receive`] parses the response of a request whose
-//! bytes were written out of band (used by the streamed APPEND).
+//! Every command goes through one exchange, [`send::imap_send`]: it
+//! draws its tag, serialises the command through imap-codec (a
+//! synchronising literal waiting for the server's continuation request,
+//! each literal written as a request of its own, uncopied), then collects
+//! the response: data and untagged status lines accumulate, the tagged
+//! completion of its own command, a BYE or a continuation request ends
+//! it, and undecodable untagged lines and the tagged completions of other
+//! commands are skipped. A FETCH line that does not decode is split into
+//! its items by a scanner of its own, each decoded alone: the items that
+//! decode join the data, and the others are named in a
+//! [`send::ImapFetchPartial`]. What accumulates is bounded by
+//! [`send::ImapSendBudget`], tight for the commands sent before
+//! authentication. It returns [`send::ImapSendOutput`], or fails with
+//! [`send::ImapSendError`]. A command returning data hands it back in a
+//! [`send::ImapCommandOutput`], beside the alerts, the skipped lines and
+//! the FETCH lines recovered in part of its response. Messages without a
+//! tag of their own (SASL continuations, IDLE DONE) go through
+//! [`send::imap_send_message`] with the tag of the command they continue,
+//! and [`send::imap_receive`] reads the response of a command whose bytes
+//! were written apart (the streamed APPEND).
+//!
+//! A command with no failure of its own fails with
+//! [`send::ImapCommandError`], which names the command and holds how it
+//! failed, a [`send::ImapCommandFailure`]: a NO or BAD, a BYE, a missing
+//! completion, or the exchange. A command with a failure of its own
+//! declares an error holding that one in a `Command` variant.
 //!
 //! ## Authentication
 //!
 //! Each SASL mechanism is its own coroutine supporting both the non-IR
-//! and SASL-IR (RFC 4959) flows. Every auth and login coroutine offers
-//! an optional auto_id chaining an RFC 2971 ID round-trip right after
-//! authentication, required by providers such as mail.qq.com and
-//! Fastmail. Secrets ride in imap-types `Secret` wrappers, whose
-//! `Debug` redacts in release builds only, so this crate formats none:
-//! it logs the commands carrying credentials by name, and the `Debug`
-//! of [`coroutine::ImapYield`] prints the length of a write, not its
-//! bytes. A caller logging the bytes it writes logs the credentials.
+//! and SASL-IR (RFC 4959) flows, over one AUTHENTICATE exchange shared by
+//! all. Every auth and login coroutine offers an optional auto_id
+//! chaining an RFC 2971 ID round-trip right after authentication,
+//! required by providers such as mail.qq.com and Fastmail. Secrets ride
+//! in imap-types `Secret` wrappers, whose `Debug` redacts in release
+//! builds only, so this crate formats none: it logs the commands carrying
+//! credentials by name, and the requests of its vocabulary have no
+//! `Debug`. A host logging the bytes it writes logs the credentials.
 //!
 //! Which flow to use is decided by [`session`], not by any client: it
 //! follows the advertised `SASL-IR` capability unless
@@ -109,46 +111,49 @@
 //!
 //! ## Opening a session
 //!
-//! [`session`] provides `ImapSessionOpen`, the composite coroutine
-//! covering everything between an address and an authenticated session:
-//! transport selection, the optional STARTTLS upgrade, the greeting,
-//! PREAUTH detection, the SASL-IR policy and the SASL exchange. It
-//! yields transport requests (connect this socket, upgrade that one)
-//! alongside the usual tag, read and write requests, so a caller on any runtime
-//! answers them with its own sockets and inherits the ordering and the
-//! provider quirks. The `connect` of the std client is a pump over it.
+//! [`session::imap_session_open`] covers everything between an address
+//! and an authenticated session: the connection, the optional STARTTLS
+//! upgrade, the greeting, PREAUTH detection, the SASL-IR policy and the
+//! SASL exchange. It asks transport requests (connect this socket,
+//! upgrade that one) alongside the usual random, read and write requests, so
+//! a host on any runtime answers them with its own sockets and inherits
+//! the ordering and the provider quirks. It runs
+//! [`session::imap_session_connect`], then [`session::imap_session_start`]
+//! on the handle the connection gave, for a host that closes that handle
+//! when the start fails.
 //!
 //! ## Watching a mailbox
 //!
-//! [`watch`] provides `ImapMailboxWatch`, a composite coroutine
-//! chaining ENABLE QRESYNC, SELECT (CONDSTORE), a FETCH baseline seed,
-//! then an IDLE wake-loop with SELECT (QRESYNC) delta pulls, emitting
-//! UID-keyed added/changed/removed events. Against a server without
-//! QRESYNC, or whose ENABLED does not list it, it re-reads the whole
-//! mailbox on each wake and diffs the same baseline locally, so the
-//! events are the same and only the cost differs. The connection is
-//! dedicated; a shared `AtomicBool` winds it down cleanly. A watch that
-//! lost its connection hands out what it knew of the mailbox, and a new
-//! one resumed from it emits what changed during the outage.
+//! [`watch::imap_mailbox_watch`] chains ENABLE QRESYNC, EXAMINE
+//! (CONDSTORE), a FETCH baseline, then an IDLE wake loop with EXAMINE
+//! (QRESYNC) delta pulls, emitting UID-keyed added, changed and removed
+//! changes as io-free events, each mapped by its caller to the event it
+//! declares (io-pim's watch maps them to its own). Against a server
+//! without QRESYNC, or whose
+//! ENABLED does not list it, it re-reads the whole mailbox on each wake
+//! and diffs the same baseline locally, so the events are the same and
+//! only the cost differs. The connection is dedicated; the host ends the
+//! watch by interrupting its pending read or sleep. A watch keeps what it
+//! knows of the mailbox in a state its caller lends it, and a new watch
+//! lent that state emits what changed during an outage.
 //!
-//! ## The clients
+//! ## The commands
 //!
-//! The command surface is two traits, [`client::ImapClient`] for
-//! blocking callers and [`client::ImapClientAsync`] for async ones.
-//! Implement the single `run` method over your own transport and the
-//! forty-odd commands come with it. The `Yield = ImapYield` bound on
-//! `run` is what keeps the surface honest: the five coroutines with a
-//! yield vocabulary of their own cannot be defaulted, which is exactly
-//! where implementations are expected to differ.
+//! The crate ships no client. An application declares its catalogue with
+//! io-free's `app!`, a net module and a random module among its modules,
+//! and runs the commands of the extension traits of [`client`] on it,
+//! blocking or as `Send` futures: [`client::ImapRun`] opens a session and
+//! runs its commands, [`client::ImapBodyRun`] streams message bodies
+//! through the catalogue's [`body`] module, and
+//! [`client::ImapWatchRun`] watches a mailbox, its events
+//! ([`watch::ImapMailboxWatchEvent`]) handed to the catalogue's events
+//! module.
 //!
-//! [`client::ImapClientStd`] (`std` feature) is the in-tree
-//! implementation, wrapping any blocking `Read + Write` stream plus a
-//! per-connection `Fragmentizer` and the imap-types `TagGenerator`
-//! answering every tag request. Its connect constructor (TLS features)
-//! is a pump over [`session::ImapSessionOpen`] answering the transport
-//! yields with pimalaya-stream, and the four opinionated methods
-//! (mailbox watch, streamed APPEND, the two streamed FETCHes) stay
-//! inherent to it because each encodes a runtime-specific choice.
+//! An [`client::ImapSession`] passes from command to command: the stream
+//! the session opened, and whether a command lost it, after which every
+//! command is refused unwritten. A run dropped mid-command (an async
+//! timeout) leaves the stream out of step, which the next command meets
+//! as a lost connection.
 //!
 //! ## Conventions
 //!
@@ -165,15 +170,25 @@
 //! live in the examples folder, one per layer.
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod body;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod coroutine;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod mailboxes;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod messages;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod rfc2177;
@@ -222,7 +237,12 @@ pub mod watch;
 
 /// The imap-codec crate this version of io-imap builds on, re-exported
 /// so consumers encode and decode with the exact same codec version.
+///
+/// imap-codec and imap-types are pre-releases whose alphas can break one
+/// another: name their types through [`codec`] and [`types`] only, and
+/// keep a lock file.
 pub use imap_codec as codec;
+
 /// The imap-types crate matching [`codec`], re-exported for the same
 /// version-lock reason.
 ///
@@ -253,3 +273,6 @@ macro_rules! has_imap_capability {
             .any(|capability| matches!(capability, $crate::types::response::Capability::$($variant)+))
     };
 }
+
+#[cfg(all(test, feature = "client"))]
+mod tests;

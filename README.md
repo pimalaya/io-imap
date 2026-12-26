@@ -2,12 +2,11 @@
 
 IMAP client and server library for Rust
 
-This library is composed of 3 feature-gated client layers and an I/O-free server session:
+This library is composed of 2 layers, all no_std, and an I/O-free server session:
 
-- Low-level **I/O-free** coroutines (`client`): no_std-compatible state machines containing the whole IMAP logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself (`std`)
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you (`rustls-ring`, `rustls-aws`, `native-tls`)
-- **I/O-free server session** (`server`): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
+- Low-level **I/O-free** coroutines (`client` feature, enabled by default): `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole IMAP logic, asking their host to read, write and connect ([io-net](https://github.com/pimalaya/io-net)), to draw the random octets of each tag ([io-random](https://github.com/pimalaya/io-random)) and, for the mailbox watch, the time ([io-time](https://github.com/pimalaya/io-time))
+- High-level **commands** (`client` feature): `ImapRun` and `ImapRunAsync`, io-free's runners extended with the IMAP commands, called on the application's `app!` catalogue, with `ImapBodyRun` for the streamed bodies and `ImapWatchRun` for the mailbox watch; the sockets, TLS and proxy belong to its net module, the random bytes of a SCRAM nonce left empty to its random module ([io-net-std](https://github.com/pimalaya/io-net-std) and [io-random-std](https://github.com/pimalaya/io-random-std) ship them)
+- **I/O-free server session** (`server` feature): framing, limits, state tracking, LOGIN, AUTHENTICATE, ENABLE and IDLE handled, every other command handed to your own store
 
 ## Table of contents
 
@@ -23,13 +22,13 @@ This library is composed of 3 feature-gated client layers and an I/O-free server
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s on io-free, run by any blocking or async host.
 - **IMAP4rev1 command set**: mailboxes, messages, flags and searches over a full session.
 - **Push notifications**: watch a mailbox with IDLE and receive live change events.
 - **Incremental resync**: pull only what changed since the last sync with CONDSTORE and QRESYNC.
 - **Streaming transfers**: message bodies flow between socket and storage, never held in memory whole.
 - **SASL authentication**: PLAIN, LOGIN, XOAUTH2, OAUTHBEARER, SCRAM-SHA-256 and ANONYMOUS.
-- **Full client**: blocking client with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, whatever its net module.
 
 > [!TIP]
 > I/O IMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate backend support. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-imap/latest/features).
@@ -65,6 +64,31 @@ This library is composed of 3 feature-gated client layers and an I/O-free server
 [7677]: https://www.rfc-editor.org/rfc/rfc7677
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, a net and a random module among its modules (the random module draws the tag of each command), then opens a session and runs the commands of `ImapRun` on it, passing the session from command to command:
+
+```rust,ignore
+use io_free::app;
+use io_imap::{client::ImapRun, session::ImapSessionTransport};
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
+}
+
+let mut app = App::new(&config);
+let transport = ImapSessionTransport::from_url(&url)?;
+let (mut session, capabilities) = app.imap_session_open(&transport, Some(sasl), opts)?;
+
+let listing = app.imap_mailbox_list(&mut session, reference, pattern)?;
+app.imap_mailbox_select(&mut session, Mailbox::Inbox, Default::default())?;
+app.imap_logout(&mut session)?;
+```
+
+A catalogue naming a `body` module (`io_imap::body::ImapMessageBodies` over a sink of yours) runs the streamed FETCHes and APPEND of `ImapBodyRun`; one naming a time module and a watch module of yours runs the mailbox watch of `ImapWatchRun`. An async catalogue (`app_async!`) runs the same commands through `ImapRunAsync`, each a `Send` future.
+
+The IMAP types are those of imap-codec and imap-types, re-exported as `io_imap::codec` and `io_imap::types`. Both are pre-releases whose alphas can break one another: name them through these modules only, and keep a lock file.
 
 See documentation at [docs.rs](https://docs.rs/io-imap/latest/io_imap).
 

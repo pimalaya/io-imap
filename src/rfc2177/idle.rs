@@ -1,70 +1,133 @@
-//! IMAP IDLE coroutine yielding mailbox change events.
+//! # IDLE
+//!
+//! IMAP IDLE (RFC 2177) in three steps a caller composes:
+//! [`imap_idle_start`] issues it, [`imap_idle_wait`] reads until the server
+//! speaks, the deadline passes or the host interrupts the read, and
+//! [`imap_idle_done`] ends it. [`imap_idle`] composes them for a caller
+//! wanting the events themselves, refreshed before the timeout.
+//!
+//! The coroutines own no clock nor flag: time is the host's ([`TimeNow`],
+//! the timeout of a read), and so is the decision to stop, an interruption
+//! of the pending read. Waiting, an interruption returns the IDLE still
+//! running, for the caller to end with [`imap_idle_done`] or to close the
+//! stream; during the IDLE or DONE exchange, it fails, the stream to close.
+//!
+//! Beside the reads, writes and tags of every command, they ask the host's
+//! clock, and [`imap_idle`] hands each event over with [`ImapIdleEmit`].
 //!
 //! # Example
 //!
+//! On a ready stream (connected, TLS-negotiated, authenticated, a mailbox
+//! selected), the host answers the clock with its own, and interrupts the
+//! pending read once `STOP` is set (by a signal handler, say): the IDLE
+//! then comes back running, and DONE ends it.
+//!
 //! ```rust,no_run
-//! use core::sync::atomic::AtomicBool;
 //! use std::{
-//!     io::{Read, Write},
+//!     io::{ErrorKind, Read, Write},
 //!     net::TcpStream,
-//!     sync::Arc,
+//!     pin::pin,
+//!     sync::atomic::{AtomicBool, Ordering},
+//!     time::Instant,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//!     vocab,
+//! };
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState},
-//!     rfc2177::idle::{ImapIdle, ImapIdleOptions, ImapIdleYield},
+//!     rfc2177::idle::{
+//!         ImapIdleEmit, ImapIdleOptions, imap_idle, imap_idle_done,
+//!     },
 //! };
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
+//! };
+//! use io_time::TimeNow;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
-//! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
-//! let shutdown = Arc::new(AtomicBool::new(false));
-//! let mut coroutine =
-//!     ImapIdle::new(shutdown.clone(), ImapIdleOptions::default());
-//! let mut arg = None;
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapIdleYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapIdleYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapIdleYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Yielded(ImapIdleYield::Event(event)) => {
-//!             println!("{event:?}");
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! vocab! {
+//!     App, AppYield, AppOutput {
+//!         Read(NetRead),
+//!         Write(NetWrite),
+//!         Random(io_random::RandomBytes),
+//!         Now(TimeNow),
+//!         Emit(ImapIdleEmit),
 //!     }
 //! }
+//!
+//! static STOP: AtomicBool = AtomicBool::new(false);
+//!
+//! fn main() {
+//!     let mut stream = TcpStream::connect("localhost:143").unwrap();
+//!     let start = Instant::now();
+//!
+//!     let io = Io::<App>::new();
+//!     let handle = Handle(0);
+//!     let opts = ImapIdleOptions::default();
+//!     let coroutine = pin!(async move {
+//!         let idling = imap_idle(io, handle, opts).await?;
+//!         imap_idle_done(io, handle, idling).await
+//!     });
+//!     let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//!     let mut pump = Pump::<App, _, _>::new(coroutine, buffer);
+//!
+//!     let output = loop {
+//!         let (request, mut answer) = match pump.resume() {
+//!             PumpState::Yielded { request, answer } => (request, answer),
+//!             PumpState::Complete(output) => break output,
+//!         };
+//!
+//!         match request {
+//!             AppYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(AppOutput::Random(Ok(bytes)));
+//!             }
+//!             AppYield::Write(NetWriteParams { bytes, .. }) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(AppOutput::Write(Ok(())));
+//!             }
+//!             AppYield::Read(_) if STOP.load(Ordering::SeqCst) => {
+//!                 answer.fail::<NetRead>(NetError::Interrupted);
+//!             }
+//!             AppYield::Read(NetReadParams { handle, timeout }) => {
+//!                 stream.set_read_timeout(timeout).unwrap();
+//!
+//!                 match stream.read(answer.spare(handle).unwrap()) {
+//!                     Ok(n) => answer.filled(handle, n),
+//!                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
+//!                         answer.fail::<NetRead>(NetError::TimedOut);
+//!                     }
+//!                     Err(err) => {
+//!                         answer.fail::<NetRead>(NetError::failed(err));
+//!                     }
+//!                 }
+//!             }
+//!             AppYield::Now(()) => {
+//!                 answer.reply(AppOutput::Now(start.elapsed()));
+//!             }
+//!             AppYield::Emit(event) => {
+//!                 println!("{event:?}");
+//!                 answer.reply(AppOutput::Emit(()));
+//!             }
+//!         }
+//!     };
+//!
+//!     println!("{:?}", output.unwrap());
+//! }
 //! ```
+//!
+//! Refs: <https://datatracker.ietf.org/doc/html/rfc2177>
 
-use core::{
-    fmt, mem,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use core::{error::Error, fmt, future::Future, time::Duration};
 
-use alloc::{boxed::Box, string::String, string::ToString, sync::Arc, vec::Vec};
-
-#[cfg(feature = "std")]
-use std::time::Instant;
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 
 use imap_codec::{
-    CommandCodec, IdleDoneCodec, ResponseCodec,
-    fragmentizer::{DecodeMessageError, FragmentInfo, Fragmentizer},
+    IdleDoneCodec, ResponseCodec,
+    decode::Decoder,
     imap_types::{
         IntoStatic,
         command::CommandBody,
@@ -75,692 +138,457 @@ use imap_codec::{
         utils::escape_byte_string,
     },
 };
+use io_free::{
+    buffer::{Handle, HostBuffers, ReadView},
+    forward::{self, Forward},
+    io::Io,
+    pump::Answer,
+    vocab::{Request, Yields},
+};
+use io_net::{NetAsk, NetError};
+use io_time::{TimeAsk, TimeNow};
 use log::{debug, trace};
-use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{
+        IMAP_MAX_MESSAGE_LEN, ImapCommandError, ImapCommandFailure, ImapMessageEnd, ImapSendBudget,
+        ImapSendError, ImapStatusError, decode_lossy_tagged, error_bytes, imap_send,
+        imap_send_message,
+    },
+};
 
-/// Default refresh interval: 29 s survives NAT middle-boxes and stays
-/// well under the 29-minute RFC 2177 §3 cap.
-#[cfg(feature = "std")]
-const IDLE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(29);
+/// How long [`imap_idle`] holds an IDLE before it re-issues it, by default:
+/// 29 s survives NAT middle-boxes and stays well under the 29-minute
+/// RFC 2177 §3 cap.
+pub const IMAP_IDLE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(29);
+
+/// The command the failures of an IDLE name, its DONE and the reads
+/// while idling included.
+const IDLE: &str = "IDLE";
 
 /// Failure causes during the IMAP IDLE flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapIdleError {
-    /// The server rejected the IDLE command with a NO response.
-    #[error("IMAP IDLE failed: NO {0}")]
-    No(ImapStatusError),
-    /// The server rejected the IDLE command with a BAD response.
-    #[error("IMAP IDLE failed: BAD {0}")]
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    #[error("IMAP IDLE failed: BYE {0}")]
-    Bye(String),
+    /// The IDLE command or its DONE failed, a missing completion being
+    /// that of DONE; or the server closed the session, or the host
+    /// failed a read, while idling.
+    Command(ImapCommandError),
     /// The server sent a tagged OK before the continuation request.
-    #[error("IMAP IDLE failed: server returned a tagged response before the continuation request")]
     UnexpectedTagged,
     /// The server never sent the continuation request after IDLE.
-    #[error("IMAP IDLE failed: server did not send the expected continuation request")]
     ExpectedContinuationRequest,
-    /// The server never answered DONE with a tagged response.
-    #[error("IMAP IDLE failed: server did not return a tagged response to DONE")]
-    MissingTagged,
-    /// The stream reached EOF while waiting for server responses.
-    #[error("IMAP IDLE failed: reached unexpected EOF on stream")]
+    /// The stream reached EOF while idling.
     Eof,
-    /// A server response could not be decoded; carries its first
-    /// octets.
-    #[error("IMAP IDLE failed: decode response error")]
+    /// A server response read while idling could not be decoded; carries
+    /// its first octets.
     DecodingFailure(Secret<Box<[u8]>>),
-    /// A server response was flagged as poisoned by the fragmentizer;
-    /// carries its first octets.
-    #[error("IMAP IDLE failed: parse response error: message is poisoned")]
-    MessageIsPoisoned(Secret<Box<[u8]>>),
-    /// A server response exceeded the fragmentizer's maximum size;
-    /// carries its first octets.
-    #[error("IMAP IDLE failed: parse response error: message is too long")]
+    /// A server response read while idling grew past
+    /// [`IMAP_MAX_MESSAGE_LEN`] octets; carries its first octets.
     MessageTooLong(Secret<Box<[u8]>>),
-    /// The underlying send sub-coroutine failed.
-    #[error("IMAP IDLE failed: {0}")]
-    Send(#[from] ImapSendError),
 }
 
+impl ImapIdleError {
+    /// The status of the NO or BAD that refused the IDLE or its DONE.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::UnexpectedTagged
+            | Self::ExpectedContinuationRequest
+            | Self::Eof
+            | Self::DecodingFailure(_)
+            | Self::MessageTooLong(_) => None,
+        }
+    }
+
+    /// Whether the session serves no other command: closed with BYE, its
+    /// stream ended, or its IDLE left running by a response not read.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::Eof | Self::DecodingFailure(_) | Self::MessageTooLong(_) => true,
+            Self::UnexpectedTagged | Self::ExpectedContinuationRequest => false,
+        }
+    }
+}
+
+impl fmt::Display for ImapIdleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
+            Self::UnexpectedTagged => f.write_str("IMAP IDLE failed: server returned a tagged response before the continuation request"),
+            Self::ExpectedContinuationRequest => f.write_str("IMAP IDLE failed: server did not send the expected continuation request"),
+            Self::Eof => f.write_str("IMAP IDLE failed: reached unexpected EOF on stream"),
+            Self::DecodingFailure(_) => f.write_str("IMAP IDLE failed: decode response error"),
+            Self::MessageTooLong(_) => f.write_str("IMAP IDLE failed: parse response error: message is too long"),
+        }
+    }
+}
+
+impl Error for ImapIdleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(err) => err.source(),
+            Self::UnexpectedTagged
+            | Self::ExpectedContinuationRequest
+            | Self::Eof
+            | Self::DecodingFailure(_)
+            | Self::MessageTooLong(_) => None,
+        }
+    }
+}
+
+impl From<ImapCommandError> for ImapIdleError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
+    }
+}
+
+/// Hands an event read while idling to the host; the IDLE goes on.
+pub enum ImapIdleEmit {}
+
+impl Request for ImapIdleEmit {
+    type Params = ImapIdleEvent;
+    type Output<'a> = ();
+}
+
+/// An event goes up as is: a layer passes the request one level down.
+impl Forward for ImapIdleEmit {
+    fn forward<V, W, B>(
+        io: Io<V>,
+        ask: ImapIdleEvent,
+        answer: Answer<'_, W, B>,
+    ) -> impl Future<Output = ()>
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        forward::owned::<Self, _, _, _, _>(io, ask, answer)
+    }
+}
+
+/// What the IDLE steps ask: a command's, plus the host's clock.
+pub trait ImapIdleIo: ImapIo + Yields<TimeNow> {}
+
+impl<V: ImapIo + Yields<TimeNow>> ImapIdleIo for V {}
+
 /// Batch of unilateral untagged responses received during an IDLE.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ImapIdleEvent {
-    /// Untagged status responses received while idling.
+    /// Untagged status responses received while idling, keepalives among
+    /// them.
     pub untagged: Vec<StatusBody<'static>>,
     /// Mailbox data updates received while idling, such as EXISTS,
     /// EXPUNGE or FETCH.
     pub data: Vec<Data<'static>>,
 }
 
-/// Yield variants from the IDLE coroutine.
-#[derive(Debug)]
-pub enum ImapIdleYield {
-    /// The caller resumes with the tag of the next command.
-    WantsTag,
-    /// The caller reads bytes from the stream and resumes with them.
-    WantsRead,
-    /// The caller writes the given bytes to the stream and resumes.
-    WantsWrite(Vec<u8>),
-    /// A mailbox change event to consume; the coroutine keeps running.
-    Event(ImapIdleEvent),
-}
+impl ImapIdleEvent {
+    /// Whether the server said nothing.
+    pub fn is_empty(&self) -> bool {
+        self.untagged.is_empty() && self.data.is_empty()
+    }
 
-impl From<ImapYield> for ImapIdleYield {
-    fn from(y: ImapYield) -> Self {
-        match y {
-            ImapYield::WantsTag => ImapIdleYield::WantsTag,
-            ImapYield::WantsRead => ImapIdleYield::WantsRead,
-            ImapYield::WantsWrite(bytes) => ImapIdleYield::WantsWrite(bytes),
-        }
+    /// Whether it holds a change of the mailbox: EXISTS, EXPUNGE, FETCH or
+    /// VANISHED. A keepalive such as `* OK Still here` is none.
+    pub fn changed(&self) -> bool {
+        self.data.iter().any(|data| {
+            matches!(
+                data,
+                Data::Exists(_) | Data::Expunge(_) | Data::Fetch { .. } | Data::Vanished { .. }
+            )
+        })
     }
 }
 
-/// Options for [`ImapIdle::new`].
+/// An IDLE in progress, to end with [`imap_idle_done`].
+#[derive(Debug)]
+pub struct ImapIdling {
+    /// The tag of the IDLE command, which the completion of DONE carries.
+    pub tag: Tag<'static>,
+}
+
+/// Why [`imap_idle_wait`] returned.
+#[derive(Debug)]
+pub enum ImapIdleWake {
+    /// The server spoke.
+    Event(ImapIdleEvent),
+    /// The deadline passed first.
+    TimedOut,
+    /// The host interrupted the read.
+    Interrupted,
+}
+
+/// Options for [`imap_idle`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapIdleOptions {
-    /// Refresh interval; defaults to 29 s so the connection survives
-    /// middle-boxes. Unused without the `std` feature.
+    /// How long an IDLE is held before it is re-issued, `None` taking
+    /// [`IMAP_IDLE_DEFAULT_TIMEOUT`].
     pub timeout: Option<Duration>,
 }
 
-/// I/O-free IMAP IDLE coroutine yielding mailbox change events.
-pub struct ImapIdle {
-    state: State,
-    wants_read: bool,
-    codec: ResponseCodec,
-    data: Vec<Data<'static>>,
-    untagged: Vec<StatusBody<'static>>,
-    tag: Option<Tag<'static>>,
-    done: Arc<AtomicBool>,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+/// Issues IDLE; the responses read before the server asked to go on are
+/// the returned event.
+///
+/// The responses the server sent past its continuation request stay
+/// unread, for [`imap_idle_wait`] to hand over first.
+pub async fn imap_idle_start<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<(ImapIdling, ImapIdleEvent), ImapIdleError> {
+    let body = CommandBody::Idle;
+
+    trace!("send IMAP command {body:?}");
+
+    let sent = imap_send(io, handle, body).await;
+    let out = sent.map_err(|err| idle_failed(ImapCommandFailure::Send(err)))?;
+
+    if let Some(bye) = out.bye {
+        return Err(idle_failed(ImapCommandFailure::Bye(bye.text.to_string())));
+    }
+
+    if let Some(Tagged { body, .. }) = out.tagged {
+        return Err(match body.kind {
+            StatusKind::Ok => ImapIdleError::UnexpectedTagged,
+            StatusKind::No => idle_failed(ImapCommandFailure::No(Box::new(body.into()))),
+            StatusKind::Bad => idle_failed(ImapCommandFailure::Bad(Box::new(body.into()))),
+        });
+    }
+
+    if out.continuation_request.is_none() {
+        return Err(ImapIdleError::ExpectedContinuationRequest);
+    }
+
+    debug!("idling");
+
+    let idling = ImapIdling { tag: out.tag };
+    let event = ImapIdleEvent {
+        untagged: out.untagged,
+        data: out.data,
+    };
+
+    Ok((idling, event))
+}
+
+/// Reads until the server says something, `deadline` (on the host's clock)
+/// passes or the host interrupts the read.
+///
+/// What earlier reads left unread comes first, without a read: a server
+/// sends what follows the IDLE continuation request with it, then nothing.
+/// Each read asks the time left as its timeout. A read ending inside a
+/// response waits for its end; undecodable untagged responses and tagged
+/// ones are skipped, a BYE fails.
+pub async fn imap_idle_wait<V: ImapIdleIo>(
+    io: Io<V>,
+    handle: Handle,
+    deadline: Option<Duration>,
+) -> Result<ImapIdleWake, ImapIdleError> {
+    let mut reader = EventReader::new(IMAP_MAX_MESSAGE_LEN);
+    let event = io.peek(handle, |view| reader.take(view)).await?;
+
+    if !event.is_empty() {
+        return Ok(ImapIdleWake::Event(event));
+    }
+
+    loop {
+        let timeout = match deadline {
+            None => None,
+            Some(deadline) => match deadline.checked_sub(io.now().await) {
+                Some(left) if !left.is_zero() => Some(left),
+                _ => return Ok(ImapIdleWake::TimedOut),
+            },
+        };
+
+        let take = |view: ReadView<'_>| reader.take(view);
+
+        let read = match timeout {
+            Some(timeout) => io.read_timeout(handle, timeout, take).await,
+            None => io.read(handle, take).await,
+        };
+
+        match read {
+            Ok(Ok(event)) if event.is_empty() => continue,
+            Ok(Ok(event)) => return Ok(ImapIdleWake::Event(event)),
+            Ok(Err(err)) => return Err(err),
+            Err(NetError::TimedOut) => return Ok(ImapIdleWake::TimedOut),
+            Err(NetError::Interrupted) => return Ok(ImapIdleWake::Interrupted),
+            Err(NetError::Eof) => return Err(ImapIdleError::Eof),
+            Err(err) => {
+                let failure = ImapCommandFailure::Send(ImapSendError::Net(err));
+                return Err(idle_failed(failure));
+            }
+        }
+    }
+}
+
+/// Ends an IDLE with DONE; the responses read before its completion are
+/// the returned event.
+pub async fn imap_idle_done<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    idling: ImapIdling,
+) -> Result<ImapIdleEvent, ImapIdleError> {
+    trace!("send IMAP message DONE");
+
+    let codec = IdleDoneCodec::new();
+    let budget = ImapSendBudget::default();
+    let sent = imap_send_message(io, handle, &codec, &IdleDone, idling.tag, budget).await;
+    let out = sent.map_err(|err| idle_failed(ImapCommandFailure::Send(err)))?;
+    out.completed(IDLE)?;
+
+    debug!("idle done");
+
+    let event = ImapIdleEvent {
+        untagged: out.untagged,
+        data: out.data,
+    };
+
+    Ok(event)
+}
+
+/// Idles until the host interrupts the wait, handing every event over with
+/// [`ImapIdleEmit`], and re-issues the IDLE each time `opts.timeout` passes.
+///
+/// Returns the IDLE still running, to end with [`imap_idle_done`] or by
+/// closing the stream. The responses read while a refresh ends the IDLE are
+/// an event too, handed over before it idles again.
+pub async fn imap_idle<V>(
+    io: Io<V>,
+    handle: Handle,
     opts: ImapIdleOptions,
-    #[cfg(feature = "std")]
-    timer: Option<Instant>,
-}
+) -> Result<ImapIdling, ImapIdleError>
+where
+    V: ImapIdleIo + Yields<ImapIdleEmit>,
+{
+    let timeout = opts.timeout.unwrap_or(IMAP_IDLE_DEFAULT_TIMEOUT);
 
-impl ImapIdle {
-    /// Creates a coroutine that keeps an IDLE session open on the
-    /// selected mailbox and yields mailbox change events.
-    ///
-    /// Flip `done` to `true` to wind down with a clean DONE; `opts`
-    /// tunes the refresh interval.
-    pub fn new(done: Arc<AtomicBool>, opts: ImapIdleOptions) -> Self {
-        let body = CommandBody::Idle;
+    loop {
+        let (idling, event) = imap_idle_start(io, handle).await?;
+        emit(io, event).await;
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Idle(ImapSend::command(body));
-
-        Self {
-            state,
-            wants_read: false,
-            codec: ResponseCodec::new(),
-            data: Vec::new(),
-            untagged: Vec::new(),
-            tag: None,
-            done,
-            opts,
-            #[cfg(feature = "std")]
-            timer: None,
-        }
-    }
-
-    #[cfg(feature = "std")]
-    fn timeout(&self) -> Duration {
-        self.opts.timeout.unwrap_or(IDLE_DEFAULT_TIMEOUT)
-    }
-
-    #[cfg(feature = "std")]
-    fn timed_out(&self) -> bool {
-        self.timer
-            .as_ref()
-            .map(|t| t.elapsed() >= self.timeout())
-            .unwrap_or(false)
-    }
-}
-
-impl ImapCoroutine for ImapIdle {
-    type Yield = ImapIdleYield;
-    type Return = Result<(), ImapIdleError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        #[cfg(feature = "std")]
-        if self.timer.is_none() {
-            self.timer = Some(Instant::now());
-        }
+        let deadline = io.now().await.saturating_add(timeout);
 
         loop {
-            if mem::take(&mut self.wants_read) {
-                return ImapCoroutineState::Yielded(ImapIdleYield::WantsRead);
-            }
-
-            match &mut self.state {
-                State::Idle(send) => {
-                    // NOTE: servers may pack untagged responses into the same
-                    // frame as `+ idling`; surface them immediately.
-                    let out = imap_try!(send, fragmentizer, arg.take());
-
-                    if let Some(bye) = out.bye {
-                        let err = ImapIdleError::Bye(bye.text.to_string());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-
-                    if let Some(Tagged { body, .. }) = out.tagged {
-                        let err = match body.kind {
-                            StatusKind::Ok => ImapIdleError::UnexpectedTagged,
-                            StatusKind::No => ImapIdleError::No(body.into()),
-                            StatusKind::Bad => ImapIdleError::Bad(body.into()),
-                        };
-
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-
-                    if out.continuation_request.is_none() {
-                        let err = ImapIdleError::ExpectedContinuationRequest;
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-
-                    self.tag = Some(out.tag);
-                    self.state = State::Read;
-                    debug!("{}", self.state);
-
-                    if !out.data.is_empty() || !out.untagged.is_empty() {
-                        let event = ImapIdleEvent {
-                            data: out.data,
-                            untagged: out.untagged,
-                        };
-
-                        return ImapCoroutineState::Yielded(ImapIdleYield::Event(event));
-                    }
+            match imap_idle_wait(io, handle, Some(deadline)).await? {
+                ImapIdleWake::Event(event) => emit(io, event).await,
+                ImapIdleWake::TimedOut => break,
+                ImapIdleWake::Interrupted => {
+                    debug!("idle interrupted");
+                    return Ok(idling);
                 }
-                State::Read => {
-                    // NOTE: the bytes are taken before the flags are
-                    // tested, or a DONE falling due would drop them.
-                    match arg.take() {
-                        Some(&[]) => {
-                            return ImapCoroutineState::Complete(Err(ImapIdleError::Eof));
-                        }
-                        Some(bytes) => {
-                            trace!("read bytes: {}", escape_byte_string(bytes));
-                            fragmentizer.enqueue_bytes(bytes);
-                        }
-                        None => {}
-                    }
-
-                    loop {
-                        match fragmentizer.progress() {
-                            Some(info @ FragmentInfo::Line { .. }) => {
-                                let bytes = fragmentizer.fragment_bytes(info);
-                                trace!("read line fragment: {}", escape_byte_string(bytes));
-
-                                if !fragmentizer.is_message_complete() {
-                                    continue;
-                                }
-
-                                match fragmentizer.decode_message(&self.codec) {
-                                    Ok(Response::Data(data)) => {
-                                        self.data.push(data.into_static());
-                                    }
-                                    Ok(Response::Status(Status::Untagged(status))) => {
-                                        self.untagged.push(status.into_static());
-                                    }
-                                    Ok(Response::Status(Status::Tagged(_))) => {}
-                                    Ok(Response::Status(Status::Bye(bye))) => {
-                                        let err = ImapIdleError::Bye(bye.text.to_string());
-                                        return ImapCoroutineState::Complete(Err(err));
-                                    }
-                                    Ok(Response::CommandContinuationRequest(_)) => {}
-                                    Err(decode_err) => {
-                                        let bytes = fragmentizer.message_bytes();
-                                        let err = match decode_err {
-                                            DecodeMessageError::DecodingFailure(_)
-                                            | DecodeMessageError::DecodingRemainder { .. } => {
-                                                // NOTE: see himalaya#641.
-                                                if bytes.starts_with(b"* ") {
-                                                    debug!(
-                                                        "skipping undecodable untagged response"
-                                                    );
-                                                    trace!("{}", escape_byte_string(bytes));
-                                                    continue;
-                                                }
-
-                                                if decode_lossy_tagged(&self.codec, bytes).is_some()
-                                                {
-                                                    continue;
-                                                }
-
-                                                ImapIdleError::DecodingFailure(error_bytes(bytes))
-                                            }
-                                            DecodeMessageError::MessageTooLong { .. } => {
-                                                ImapIdleError::MessageTooLong(error_bytes(bytes))
-                                            }
-                                            DecodeMessageError::MessagePoisoned { .. } => {
-                                                ImapIdleError::MessageIsPoisoned(error_bytes(bytes))
-                                            }
-                                        };
-                                        return ImapCoroutineState::Complete(Err(err));
-                                    }
-                                }
-                            }
-                            Some(info @ FragmentInfo::Literal { .. }) => {
-                                let bytes = fragmentizer.fragment_bytes(info);
-                                trace!("read literal fragment ({} bytes)", bytes.len());
-                            }
-                            None => break,
-                        }
-                    }
-
-                    if !self.data.is_empty() || !self.untagged.is_empty() {
-                        let event = ImapIdleEvent {
-                            data: mem::take(&mut self.data),
-                            untagged: mem::take(&mut self.untagged),
-                        };
-
-                        return ImapCoroutineState::Yielded(ImapIdleYield::Event(event));
-                    }
-
-                    let done = self.done.load(Ordering::SeqCst);
-                    #[cfg(feature = "std")]
-                    let timed_out = self.timed_out();
-                    #[cfg(not(feature = "std"))]
-                    let timed_out = false;
-
-                    if done || timed_out {
-                        trace!("idle done: {done}");
-                        trace!("idle timed out: {timed_out}");
-                        // NOTE: the IDLE completion arrives after DONE.
-                        let tag = self.tag.take().expect("IDLE tag kept while idling");
-                        let send = ImapSend::new(IdleDoneCodec::new(), IdleDone, tag);
-                        self.state = State::Done(send);
-                        debug!("{}", self.state);
-                        continue;
-                    }
-
-                    self.wants_read = true;
-                }
-                State::Done(send) => {
-                    let out = imap_try!(send, fragmentizer, arg.take());
-
-                    if let Some(bye) = out.bye {
-                        let err = ImapIdleError::Bye(bye.text.to_string());
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-
-                    let Some(Tagged { body, .. }) = out.tagged else {
-                        return ImapCoroutineState::Complete(Err(ImapIdleError::MissingTagged));
-                    };
-
-                    #[cfg(feature = "std")]
-                    let timed_out = self
-                        .timer
-                        .take()
-                        .map(|t| t.elapsed() >= self.timeout())
-                        .unwrap_or(false);
-                    #[cfg(not(feature = "std"))]
-                    let timed_out = false;
-
-                    match body.kind {
-                        StatusKind::Ok => {}
-                        StatusKind::No => {
-                            let err = ImapIdleError::No(body.into());
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                        StatusKind::Bad => {
-                            let err = ImapIdleError::Bad(body.into());
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                    }
-
-                    self.state = if timed_out {
-                        State::Refresh
-                    } else {
-                        State::Finish
-                    };
-                    debug!("{}", self.state);
-
-                    // NOTE: what the server sent before completing DONE is
-                    // mailbox data like any other.
-                    if !out.data.is_empty() || !out.untagged.is_empty() {
-                        let event = ImapIdleEvent {
-                            data: out.data,
-                            untagged: out.untagged,
-                        };
-
-                        return ImapCoroutineState::Yielded(ImapIdleYield::Event(event));
-                    }
-                }
-                State::Refresh => {
-                    if self.done.load(Ordering::SeqCst) {
-                        return ImapCoroutineState::Complete(Ok(()));
-                    }
-
-                    trace!("reached timeout, starting a new IDLE command");
-                    let send = ImapSend::command(CommandBody::Idle);
-                    self.state = State::Idle(send);
-                    debug!("{}", self.state);
-                }
-                State::Finish => return ImapCoroutineState::Complete(Ok(())),
             }
         }
+
+        debug!("idle timed out, refreshing");
+
+        let event = imap_idle_done(io, handle, idling).await?;
+        emit(io, event).await;
     }
 }
 
-enum State {
-    Idle(ImapSend<CommandCodec>),
-    Read,
-    Done(ImapSend<IdleDoneCodec>),
-    Refresh,
-    Finish,
+/// The failure of the IDLE command, of its DONE or of a read while
+/// idling.
+fn idle_failed(failure: ImapCommandFailure) -> ImapIdleError {
+    ImapIdleError::Command(ImapCommandError {
+        command: IDLE,
+        failure,
+    })
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Idle(_) => f.write_str("send idle"),
-            Self::Read => f.write_str("read events"),
-            Self::Done(_) => f.write_str("send done"),
-            Self::Refresh => f.write_str("refresh idle"),
-            Self::Finish => f.write_str("finish idle"),
+/// Hands `event` over, unless the server said nothing.
+async fn emit<V: Yields<ImapIdleEmit>>(io: Io<V>, event: ImapIdleEvent) {
+    if !event.is_empty() {
+        io.r#yield::<ImapIdleEmit, _, _>(event, |()| ()).await;
+    }
+}
+
+/// Takes the whole responses of the read buffer while idling, the search
+/// for the end of the last one resumed across reads.
+struct EventReader {
+    codec: ResponseCodec,
+    end: ImapMessageEnd,
+    limit: usize,
+}
+
+impl EventReader {
+    fn new(limit: usize) -> Self {
+        Self {
+            codec: ResponseCodec::new(),
+            end: ImapMessageEnd::default(),
+            limit,
         }
+    }
+
+    /// Takes every whole response of `view`, leaving a partial one unread.
+    fn take(&mut self, mut view: ReadView<'_>) -> Result<ImapIdleEvent, ImapIdleError> {
+        let mut event = ImapIdleEvent::default();
+
+        loop {
+            let data = view.data();
+
+            let Some(len) = self.end.find(data) else {
+                if data.len() >= self.limit {
+                    return Err(ImapIdleError::MessageTooLong(error_bytes(data)));
+                }
+
+                break;
+            };
+
+            if len > self.limit {
+                return Err(ImapIdleError::MessageTooLong(error_bytes(data)));
+            }
+
+            let bytes = &data[..len];
+            view.consume(len);
+            trace!("read while idling: {}", escape_byte_string(bytes));
+
+            match self.codec.decode(bytes) {
+                Ok(([], Response::Data(data))) => event.data.push(data.into_static()),
+                Ok(([], Response::Status(Status::Untagged(status)))) => {
+                    event.untagged.push(status.into_static());
+                }
+                Ok(([], Response::Status(Status::Bye(bye)))) => {
+                    let failure = ImapCommandFailure::Bye(bye.text.to_string());
+                    return Err(idle_failed(failure));
+                }
+                Ok(([], _)) => {}
+                _ if bytes.starts_with(b"* ") => {
+                    debug!("skipping undecodable untagged response");
+                }
+                _ if decode_lossy_tagged(&self.codec, bytes).is_some() => {}
+                _ => return Err(ImapIdleError::DecodingFailure(error_bytes(bytes))),
+            }
+        }
+
+        if event.is_empty() && view.eof() {
+            return Err(ImapIdleError::Eof);
+        }
+
+        Ok(event)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::str;
-
-    use alloc::{borrow::ToOwned, format};
+    use io_free::buffer::ReadView;
 
     use crate::rfc2177::idle::*;
 
     #[test]
-    fn shutdown_returns_ok() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done.clone(), ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+    fn a_response_past_its_bound_returns_too_long_error() {
+        let mut consumed = 0;
+        let view = ReadView::new(b"* 5 EXISTS\r\n", false, &mut consumed);
+        let err = EventReader::new(8).take(view).unwrap_err();
 
-        expect_wants_tag(&mut idle, &mut frag);
-        let bytes = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.trim_end().ends_with("IDLE"));
-
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        done.store(true, Ordering::SeqCst);
-        let bytes = expect_wants_write(&mut idle, &mut frag, None);
-        assert_eq!(b"DONE\r\n", &*bytes);
-
-        expect_wants_read(&mut idle, &mut frag);
-
-        let reply = format!("{tag} OK IDLE terminated\r\n");
-        expect_complete_ok(&mut idle, &mut frag, reply.as_bytes());
-    }
-
-    #[test]
-    fn unsolicited_during_read_yields_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        let event = expect_event(&mut idle, &mut frag, b"* 5 EXISTS\r\n");
-        assert_eq!(1, event.data.len());
-        assert!(event.untagged.is_empty());
-    }
-
-    #[test]
-    fn unsolicited_piggyback_on_continuation_yields_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-
-        let event = expect_event(&mut idle, &mut frag, b"+ idling\r\n* 10 EXISTS\r\n");
-        assert_eq!(1, event.data.len());
-    }
-
-    #[test]
-    fn bytes_read_once_done_is_set_yield_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done.clone(), ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        done.store(true, Ordering::SeqCst);
-        let event = expect_event(&mut idle, &mut frag, b"* 5 EXISTS\r\n");
-        assert_eq!(1, event.data.len());
-
-        let bytes = expect_wants_write(&mut idle, &mut frag, None);
-        assert_eq!(b"DONE\r\n", &*bytes);
-    }
-
-    #[test]
-    fn data_read_before_done_completion_yields_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done.clone(), ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        done.store(true, Ordering::SeqCst);
-        let _ = expect_wants_write(&mut idle, &mut frag, None);
-        expect_wants_read(&mut idle, &mut frag);
-
-        let reply = b"* 24 EXISTS\r\nA1 OK IDLE terminated\r\n";
-        let event = expect_event(&mut idle, &mut frag, reply);
-        assert_eq!(1, event.data.len());
-
-        match idle.resume(&mut frag, None) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn data_read_before_refresh_completion_yields_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let opts = ImapIdleOptions {
-            timeout: Some(Duration::ZERO),
+        let ImapIdleError::MessageTooLong(bytes) = err else {
+            panic!("expected ImapIdleError::MessageTooLong, got {err:?}");
         };
-        let mut idle = ImapIdle::new(done, opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+        assert_eq!(b"* 5 EXISTS\r\n", &**bytes.declassify());
 
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-
-        // NOTE: the timer has run out already, so DONE follows at once.
-        let bytes = expect_wants_write(&mut idle, &mut frag, Some(b"+ idling\r\n"));
-        assert_eq!(b"DONE\r\n", &*bytes);
-        expect_wants_read(&mut idle, &mut frag);
-
-        let reply = b"* 24 EXISTS\r\nA1 OK IDLE terminated\r\n";
-        let event = expect_event(&mut idle, &mut frag, reply);
-        assert_eq!(1, event.data.len());
-
-        expect_wants_tag(&mut idle, &mut frag);
-    }
-
-    #[test]
-    fn bye_while_idling_returns_bye_error() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        let err = expect_complete_err(&mut idle, &mut frag, b"* BYE Autologout\r\n");
-        let ImapIdleError::Bye(text) = err else {
-            panic!("expected ImapIdleError::Bye, got {err:?}");
-        };
-        assert_eq!(text, "Autologout");
-    }
-
-    #[test]
-    fn undecodable_untagged_line_is_skipped() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        let reply = b"* FLAGS (OIB-Seen-[Gmail]/All Mail)\r\n* 5 EXISTS\r\n";
-        let event = expect_event(&mut idle, &mut frag, reply);
-        assert_eq!(1, event.data.len());
-    }
-
-    #[test]
-    fn read_completing_no_response_yields_no_event() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let _ = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-        expect_wants_read_after(&mut idle, &mut frag, b"* 5 EXI");
-
-        let event = expect_event(&mut idle, &mut frag, b"STS\r\n");
-        assert_eq!(1, event.data.len());
-    }
-
-    #[test]
-    fn idle_tagged_bad_returns_bad_error() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done, ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let bytes = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut idle, &mut frag);
-
-        let reply = format!("{tag} BAD IDLE not supported\r\n");
-        let err = expect_complete_err(&mut idle, &mut frag, reply.as_bytes());
-        let ImapIdleError::Bad(text) = err else {
-            panic!("expected ImapIdleError::Bad, got {err:?}");
-        };
-        assert_eq!(text.text, "IDLE not supported");
-    }
-
-    #[test]
-    fn done_tagged_no_returns_no_error() {
-        let done = Arc::new(AtomicBool::new(false));
-        let mut idle = ImapIdle::new(done.clone(), ImapIdleOptions::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut idle, &mut frag);
-        let bytes = expect_wants_write(&mut idle, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut idle, &mut frag);
-        expect_wants_read_after(&mut idle, &mut frag, b"+ idling\r\n");
-
-        done.store(true, Ordering::SeqCst);
-        let _ = expect_wants_write(&mut idle, &mut frag, None);
-        expect_wants_read(&mut idle, &mut frag);
-
-        let reply = format!("{tag} NO IDLE aborted\r\n");
-        let err = expect_complete_err(&mut idle, &mut frag, reply.as_bytes());
-        let ImapIdleError::No(text) = err else {
-            panic!("expected ImapIdleError::No, got {err:?}");
-        };
-        assert_eq!(text.text, "IDLE aborted");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapIdle, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapIdle,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapIdle, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read_after(cor: &mut ImapIdle, frag: &mut Fragmentizer, arg: &[u8]) {
-        match cor.resume(frag, Some(arg)) {
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_event(cor: &mut ImapIdle, frag: &mut Fragmentizer, arg: &[u8]) -> ImapIdleEvent {
-        match cor.resume(frag, Some(arg)) {
-            ImapCoroutineState::Yielded(ImapIdleYield::Event(event)) => event,
-            state => panic!("expected Event, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ImapIdle, frag: &mut Fragmentizer, reply: &[u8]) {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapIdle,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapIdleError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
+        let view = ReadView::new(b"* 5 EXISTS", false, &mut consumed);
+        let err = EventReader::new(8).take(view).unwrap_err();
+        assert!(matches!(err, ImapIdleError::MessageTooLong(_)));
+        assert_eq!(0, consumed);
     }
 }

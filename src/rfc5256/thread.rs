@@ -1,357 +1,189 @@
+//! # THREAD
+//!
 //! IMAP THREAD coroutine returning the server-built thread tree.
 //!
 //! # Example
+//!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering random octets, reads and writes.
+//!
+//! [`Imap`]: crate::coroutine::Imap
 //!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
-//!     codec::{
-//!         fragmentizer::Fragmentizer,
-//!         imap_types::core::{TagGenerator, Vec1},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc5256::thread::{ImapMessageThreadOptions, imap_message_thread},
+//!     types::{
+//!         core::Vec1,
+//!         extensions::thread::ThreadingAlgorithm,
+//!         search::SearchKey,
 //!     },
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc5256::thread::{ImapMessageThread, ImapMessageThreadOptions},
-//!     types::{extensions::thread::ThreadingAlgorithm, search::SearchKey},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
 //!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//!
 //! let algorithm = ThreadingAlgorithm::OrderedSubject;
-//! let search_criteria = Vec1::try_from(vec![SearchKey::All]).unwrap();
+//! let search_criteria = Vec1::from(SearchKey::All);
 //! let opts = ImapMessageThreadOptions::default();
-//! let mut coroutine =
-//!     ImapMessageThread::new(algorithm, search_criteria, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let thread = imap_message_thread(
+//!     io,
+//!     Handle(0),
+//!     algorithm,
+//!     search_criteria,
+//!     opts,
+//! );
+//! let coroutine = pin!(thread);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let threads = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
+//!             }
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
+//!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+//!             }
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
+//!             }
+//!             _ => {
+//!                 unreachable!(
+//!                     "THREAD only asks random octets, reads and writes"
+//!                 )
+//!             }
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{threads:?}");
+//! println!("{:?}", output.unwrap().data);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::vec::Vec;
 
-use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
-    imap_types::{
-        command::CommandBody,
-        core::{Charset, Vec1},
-        extensions::thread::{Thread, ThreadingAlgorithm},
-        response::{Data, StatusKind, Tagged},
-        search::SearchKey,
-    },
+use imap_codec::imap_types::{
+    command::CommandBody,
+    core::{Charset, Vec1},
+    extensions::thread::{Thread, ThreadingAlgorithm},
+    response::Data,
+    search::SearchKey,
 };
+use io_free::{buffer::Handle, io::Io};
 use log::trace;
-use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    send::{ImapCommandError, ImapCommandOutput, ImapStatusError, imap_send_ok},
+};
 
 /// Failure causes during the IMAP THREAD flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageThreadError {
-    /// The server rejected the THREAD command with a NO response.
-    #[error("IMAP THREAD failed: NO {0}")]
-    No(ImapStatusError),
-    /// The server rejected the THREAD command with a BAD response.
-    #[error("IMAP THREAD failed: BAD {0}")]
-    Bad(ImapStatusError),
-    /// The server closed the connection with a BYE response.
-    #[error("IMAP THREAD failed: BYE {0}")]
-    Bye(String),
-    /// The server never answered with a tagged response.
-    #[error("IMAP THREAD failed: server did not return a tagged response")]
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The server returned OK without any THREAD data.
-    #[error("IMAP THREAD failed: server did not return any data")]
     MissingData,
-    /// The underlying send sub-coroutine failed.
-    #[error("IMAP THREAD failed: {0}")]
-    Send(#[from] ImapSendError),
 }
 
-/// Options for [`ImapMessageThread::new`].
+impl ImapMessageThreadError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingData => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingData => false,
+        }
+    }
+}
+
+impl fmt::Display for ImapMessageThreadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
+            Self::MissingData => f.write_str("IMAP THREAD failed: server did not return any data"),
+        }
+    }
+}
+
+impl Error for ImapMessageThreadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(err) => err.source(),
+            Self::MissingData => None,
+        }
+    }
+}
+
+impl From<ImapCommandError> for ImapMessageThreadError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
+    }
+}
+
+/// Options for [`imap_message_thread`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImapMessageThreadOptions {
     /// When `true`, send `UID THREAD`; returned ids are UIDs.
     pub uid: bool,
 }
 
-/// I/O-free IMAP THREAD coroutine.
-pub struct ImapMessageThread {
-    state: State,
-}
+/// THREADs the messages matching `search_criteria` with `algorithm`
+/// and returns the thread tree.
+pub async fn imap_message_thread<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    algorithm: ThreadingAlgorithm<'_>,
+    search_criteria: Vec1<SearchKey<'_>>,
+    opts: ImapMessageThreadOptions,
+) -> Result<ImapCommandOutput<Vec<Thread>>, ImapMessageThreadError> {
+    let body = CommandBody::Thread {
+        algorithm,
+        charset: Charset::try_from("UTF-8").expect("UTF-8 is a valid charset"),
+        search_criteria,
+        uid: opts.uid,
+    };
 
-impl ImapMessageThread {
-    /// Creates a coroutine that THREADs the messages matching
-    /// `search_criteria` with `algorithm` and returns the thread tree.
-    pub fn new(
-        algorithm: ThreadingAlgorithm<'static>,
-        search_criteria: Vec1<SearchKey<'static>>,
-        opts: ImapMessageThreadOptions,
-    ) -> Self {
-        let body = CommandBody::Thread {
-            algorithm,
-            charset: Charset::try_from("UTF-8").expect("UTF-8 is a valid charset"),
-            search_criteria,
-            uid: opts.uid,
-        };
+    trace!("send IMAP command {body:?}");
 
-        trace!("send IMAP command {body:?}");
+    let mut out = imap_send_ok(io, handle, body).await?;
 
-        let state = State::Send(ImapSend::command(body));
+    let threads = out.data.drain(..).fold(None, |threads, data| match data {
+        Data::Thread(found) => Some(found),
+        _ => threads,
+    });
 
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMessageThread {
-    type Yield = ImapYield;
-    type Return = Result<ImapOutput<Vec<Thread>>, ImapMessageThreadError>;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg);
-                let alerts = out.alerts();
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMessageThreadError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMessageThreadError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                let mut threads = None;
-                for data in out.data {
-                    if let Data::Thread(t) = data {
-                        threads = Some(t);
-                    }
-                }
-
-                match body.kind {
-                    StatusKind::Ok => match threads {
-                        Some(threads) => ImapCoroutineState::Complete(Ok(ImapOutput {
-                            data: threads,
-                            alerts,
-                            skipped: out.skipped,
-                            partial: out.partial,
-                        })),
-                        None => {
-                            ImapCoroutineState::Complete(Err(ImapMessageThreadError::MissingData))
-                        }
-                    },
-                    StatusKind::No => {
-                        let err = ImapMessageThreadError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMessageThreadError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send thread"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::str;
-
-    use alloc::{borrow::ToOwned, format, vec, vec::Vec};
-
-    use crate::rfc5256::thread::*;
-
-    fn algorithm() -> ThreadingAlgorithm<'static> {
-        ThreadingAlgorithm::OrderedSubject
-    }
-
-    fn search_criteria() -> Vec1<SearchKey<'static>> {
-        Vec1::try_from(vec![SearchKey::All]).expect("one search criterion")
-    }
-
-    #[test]
-    fn success_returns_threads() {
-        let mut thread = ImapMessageThread::new(
-            algorithm(),
-            search_criteria(),
-            ImapMessageThreadOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut thread, &mut frag);
-        let bytes = expect_wants_write(&mut thread, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("THREAD ORDEREDSUBJECT"));
-
-        expect_wants_read(&mut thread, &mut frag);
-
-        let reply = format!("* THREAD (1)(2 3)\r\n{tag} OK THREAD completed\r\n");
-        let threads = expect_complete_ok(&mut thread, &mut frag, reply.as_bytes());
-        assert_eq!(2, threads.data.len());
-    }
-
-    #[test]
-    fn missing_data_returns_missing_data_error() {
-        let mut thread = ImapMessageThread::new(
-            algorithm(),
-            search_criteria(),
-            ImapMessageThreadOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut thread, &mut frag);
-        let bytes = expect_wants_write(&mut thread, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut thread, &mut frag);
-
-        let reply = format!("{tag} OK THREAD completed\r\n");
-        let err = expect_complete_err(&mut thread, &mut frag, reply.as_bytes());
-        assert!(matches!(err, ImapMessageThreadError::MissingData));
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let mut thread = ImapMessageThread::new(
-            algorithm(),
-            search_criteria(),
-            ImapMessageThreadOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut thread, &mut frag);
-        let bytes = expect_wants_write(&mut thread, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut thread, &mut frag);
-
-        let reply = format!("{tag} NO no mailbox selected\r\n");
-        let err = expect_complete_err(&mut thread, &mut frag, reply.as_bytes());
-        let ImapMessageThreadError::No(text) = err else {
-            panic!("expected ImapMessageThreadError::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn bye_returns_bye_error() {
-        let mut thread = ImapMessageThread::new(
-            algorithm(),
-            search_criteria(),
-            ImapMessageThreadOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut thread, &mut frag);
-        let _ = expect_wants_write(&mut thread, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut thread, &mut frag);
-
-        let err = expect_complete_err(&mut thread, &mut frag, b"* BYE going down\r\n");
-        let ImapMessageThreadError::Bye(text) = err else {
-            panic!("expected ImapMessageThreadError::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMessageThread, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMessageThread,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ImapMessageThread, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMessageThread,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapOutput<Vec<Thread>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMessageThread,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMessageThreadError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
-    }
+    let threads = threads.ok_or(ImapMessageThreadError::MissingData)?;
+    Ok(out.output(threads))
 }

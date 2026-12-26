@@ -1,7 +1,14 @@
-//! IMAP FETCH coroutines: range ([`ImapMessageFetch`]) and single-message
-//! ([`ImapMessageFetchFirst`]) variants.
+//! # FETCH
+//!
+//! IMAP FETCH coroutines: range ([`imap_message_fetch`]) and
+//! single-message ([`imap_message_fetch_first`]) variants.
 //!
 //! # Examples
+//!
+//! Every coroutine runs the same way: a pump over the [`Imap`]
+//! vocabulary, its host answering random octets, reads and writes.
+//!
+//! [`Imap`]: crate::coroutine::Imap
 //!
 //! Range variant over an arbitrary `SequenceSet`:
 //!
@@ -9,48 +16,61 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::fetch::{ImapMessageFetch, ImapMessageFetchOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch},
 //!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
 //!
 //! let sequence_set = "1:*".try_into().unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
 //! let opts = ImapMessageFetchOptions::default();
-//! let mut coroutine = ImapMessageFetch::new(sequence_set, items, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let coroutine =
+//!     pin!(imap_message_fetch(io, Handle(0), sequence_set, items, opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let messages = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(out)) => break out.data,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
+//!             }
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
+//!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+//!             }
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
+//!             }
+//!             _ => unreachable!(
+//!                 "FETCH only asks random octets, reads and writes"
+//!             ),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{} message(s) fetched", messages.len());
+//! println!("{} message(s) fetched", output.unwrap().data.len());
 //! ```
 //!
 //! Single-message variant:
@@ -60,98 +80,145 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-//!     rfc3501::fetch::{ImapMessageFetchFirst, ImapMessageFetchOptions},
+//!     coroutine::{Imap, ImapOutput, ImapYield},
+//!     rfc3501::fetch::{
+//!         ImapMessageFetchOptions, imap_message_fetch_first,
+//!     },
 //!     types::fetch::{Macro, MacroOrMessageDataItemNames},
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
 //! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
 //!
 //! let id = NonZeroU32::new(42).unwrap();
 //! let items = MacroOrMessageDataItemNames::Macro(Macro::Full);
 //! let opts = ImapMessageFetchOptions::default();
-//! let mut coroutine = ImapMessageFetchFirst::new(id, items, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
+//! let io = Io::<Imap>::new();
+//! let coroutine =
+//!     pin!(imap_message_fetch_first(io, Handle(0), id, items, opts));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Imap, _, _>::new(coroutine, buffer);
 //!
-//! let items = loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Complete(Ok(items)) => break items,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let output = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ImapYield::Random(len) => {
+//!                 let mut bytes = vec![0; len];
+//!                 getrandom::fill(&mut bytes).unwrap();
+//!                 answer.reply(ImapOutput::Random(Ok(bytes)))
+//!             }
+//!             ImapYield::Net(NetYield::Write(write)) => {
+//!                 stream.write_all(&write.bytes).unwrap();
+//!                 answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+//!             }
+//!             ImapYield::Net(NetYield::Read(read)) => {
+//!                 let spare = answer.spare(read.handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(read.handle, n);
+//!             }
+//!             _ => unreachable!(
+//!                 "FETCH only asks random octets, reads and writes"
+//!             ),
+//!         },
+//!         PumpState::Complete(output) => break output,
 //!     }
 //! };
 //!
-//! println!("{items:?}");
+//! println!("{:?}", output.unwrap());
 //! ```
 
-use core::{fmt, num::NonZeroU32};
+use core::{error::Error, fmt, mem, num::NonZeroU32, ops::RangeInclusive};
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, btree_map::Entry},
-    string::String,
-    string::ToString,
     vec::Vec,
 };
 
 use imap_codec::{
-    CommandCodec,
-    fragmentizer::Fragmentizer,
+    ResponseCodec,
+    encode::Encoder,
     imap_types::{
         command::{CommandBody, FetchModifier},
         core::Vec1,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem},
-        response::{Data, StatusKind, Tagged},
+        response::{Data, Response},
+        secret::Secret,
         sequence::{SeqOrUid, SequenceSet},
     },
 };
+use io_free::{buffer::Handle, io::Io};
 use log::trace;
-use thiserror::Error;
 
-use crate::{coroutine::*, imap_try, send::*};
+use crate::{
+    coroutine::ImapIo,
+    rfc3501::select::uid_ranges,
+    send::{ImapCommandError, ImapCommandOutput, ImapSendOutput, ImapStatusError, imap_send_ok},
+};
 
 /// Failure causes during the IMAP FETCH flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageFetchError {
-    /// The server rejected the command with a NO response.
-    #[error("IMAP FETCH failed: NO {0}")]
-    No(ImapStatusError),
-    /// The server rejected the command with a BAD response.
-    #[error("IMAP FETCH failed: BAD {0}")]
-    Bad(ImapStatusError),
-    /// The server closed the session with an untagged BYE.
-    #[error("IMAP FETCH failed: BYE {0}")]
-    Bye(String),
-    /// The exchange ended without a tagged response from the server.
-    #[error("IMAP FETCH failed: server did not return a tagged response")]
-    MissingTagged,
+    /// The command failed.
+    Command(ImapCommandError),
     /// The server answered OK but returned no FETCH data for the
     /// requested message, or a line of it whose items decoded only in
     /// part.
-    #[error("IMAP FETCH failed: server did not return any data")]
     MissingData,
-    /// The underlying send/receive exchange failed (EOF, decode, framing).
-    #[error("IMAP FETCH failed: {0}")]
-    Send(#[from] ImapSendError),
+}
+
+impl ImapMessageFetchError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::Command(err) => err.status(),
+            Self::MissingData => None,
+        }
+    }
+
+    /// Whether the server closed the session with BYE.
+    pub(crate) fn is_bye(&self) -> bool {
+        match self {
+            Self::Command(err) => err.is_bye(),
+            Self::MissingData => false,
+        }
+    }
+}
+
+impl fmt::Display for ImapMessageFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
+            Self::MissingData => f.write_str("IMAP FETCH failed: server did not return any data"),
+        }
+    }
+}
+
+impl Error for ImapMessageFetchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(err) => err.source(),
+            Self::MissingData => None,
+        }
+    }
+}
+
+impl From<ImapCommandError> for ImapMessageFetchError {
+    fn from(err: ImapCommandError) -> Self {
+        Self::Command(err)
+    }
 }
 
 /// Options for the IMAP FETCH coroutines.
@@ -164,750 +231,406 @@ pub struct ImapMessageFetchOptions {
     pub modifiers: Vec<FetchModifier>,
 }
 
-/// FETCH over an arbitrary sequence set.
-pub struct ImapMessageFetch {
-    state: State,
-}
+/// The messages a FETCH read, by sequence number.
+type Fetched = BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>;
 
-impl ImapMessageFetch {
-    /// Builds a FETCH coroutine fetching `items` for every message in
-    /// `sequence_set`.
-    pub fn new(
-        sequence_set: SequenceSet,
-        items: MacroOrMessageDataItemNames<'static>,
-        opts: ImapMessageFetchOptions,
-    ) -> Self {
-        let body = CommandBody::Fetch {
-            modifiers: opts.modifiers,
-            sequence_set,
-            macro_or_item_names: items,
-            uid: opts.uid,
-        };
+/// Fetches `items` for every message in `sequence_set`, grouped by
+/// sequence number.
+///
+/// A message answered in several FETCH lines, the rare case and the only
+/// one to rebuild its items, gets them in one entry, in the order read.
+///
+/// The numbers are those of the mailbox once the reply ended. An
+/// EXPUNGE, or a VANISHED without `EARLIER`, read between FETCH lines
+/// (which RFC 3501 §7.4.1 allows during a `UID FETCH`) drops the message
+/// it removes and moves the messages read before it down, so a later
+/// line joins the message it names. A VANISHED moves a message by the
+/// vanished UIDs below its own, UIDs growing with sequence numbers (RFC
+/// 3501 §2.3.1.1). The sequence number of a line recovered in part, in
+/// `partial`, stays the one the line carried.
+///
+/// What the reply does not let the FETCH place goes to `skipped`, re-
+/// encoded, so the result says it may miss data: a line whose `UID`
+/// items disagree, a line naming another UID than the message already
+/// under its number, a line without `UID` read before a VANISHED, and
+/// the EXPUNGE and VANISHED responses themselves when they do not fit
+/// together (a VANISHED naming more UIDs below a message than messages
+/// before it, an EXPUNGE moving a number past `u32::MAX`, or a reply
+/// holding both). A message whose number they would have moved keeps
+/// the number its line carried.
+pub async fn imap_message_fetch<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    sequence_set: SequenceSet,
+    items: MacroOrMessageDataItemNames<'_>,
+    opts: ImapMessageFetchOptions,
+) -> Result<ImapCommandOutput<Fetched>, ImapMessageFetchError> {
+    let mut out = fetch(io, handle, sequence_set, items, opts).await?;
+    let responses = mem::take(&mut out.data);
+    let placing = Placing::of(&responses);
+    let mut data = Fetched::new();
 
-        trace!("send IMAP command {body:?}");
-
-        let state = State::Send(ImapSend::command(body));
-
-        Self { state }
-    }
-}
-
-impl ImapCoroutine for ImapMessageFetch {
-    type Yield = ImapYield;
-    type Return = Result<
-        ImapOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>>,
-        ImapMessageFetchError,
-    >;
-
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg.take());
-                let alerts = out.alerts();
-
-                if let Some(bye) = out.bye {
-                    let err = ImapMessageFetchError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
+    for (response, place) in responses.into_iter().zip(placing.places) {
+        match (response, place) {
+            (Data::Fetch { seq, items }, Place::At(at)) => {
+                if let Err(items) = merge(&mut data, at, items) {
+                    out.skipped.push(encode(Data::Fetch { seq, items }));
                 }
+            }
+            (Data::Fetch { seq, items }, Place::Unplaced) => {
+                out.skipped.push(encode(Data::Fetch { seq, items }));
+            }
+            (response @ (Data::Expunge(_) | Data::Vanished { earlier: false, .. }), _)
+                if !placing.consistent =>
+            {
+                out.skipped.push(encode(response));
+            }
+            _ => {}
+        }
+    }
 
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMessageFetchError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
+    Ok(out.output(data))
+}
 
-                let mut data: BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>> =
-                    BTreeMap::new();
+/// Where a response of a FETCH reply goes once the reply ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Place {
+    /// A FETCH line, under this sequence number.
+    At(NonZeroU32),
+    /// A FETCH line whose message a later EXPUNGE or VANISHED removed.
+    Removed,
+    /// A FETCH line that cannot be placed.
+    Unplaced,
+    /// Not a FETCH line.
+    Other,
+}
 
-                for response in out.data {
-                    let Data::Fetch { seq, items } = response else {
-                        continue;
+/// The places of the responses of a FETCH reply, and whether its EXPUNGE
+/// and VANISHED responses fit together.
+struct Placing {
+    places: Vec<Place>,
+    consistent: bool,
+}
+
+impl Placing {
+    /// Places every FETCH line of `responses` by walking them backwards,
+    /// carrying what the later responses remove: the expunged numbers,
+    /// in the numbering of the response at hand, and the vanished UIDs.
+    ///
+    /// Each EXPUNGE costs the expunged numbers carried, each VANISHED a
+    /// binary search per range it names plus the ranges carried, each
+    /// FETCH line two binary searches: a reply of `n` lines, `e` EXPUNGE
+    /// and `v` VANISHED responses, carrying at most `r` ranges, costs
+    /// O(e² + v·r + n log(e + r)).
+    ///
+    /// A line whose `UID` items disagree has no message to go under and
+    /// is not placed. An expunged number that would pass `u32::MAX`, as
+    /// no server's can, counts as responses that do not fit.
+    fn of(responses: &[Data<'static>]) -> Self {
+        let expunges = responses
+            .iter()
+            .any(|response| matches!(response, Data::Expunge(_)));
+        let vanishes = responses
+            .iter()
+            .any(|response| matches!(response, Data::Vanished { earlier: false, .. }));
+
+        let mut places = Vec::with_capacity(responses.len());
+        let mut consistent = !(expunges && vanishes);
+        let mut expunged: Vec<u32> = Vec::new();
+        let mut vanished = Vanished::default();
+
+        for response in responses.iter().rev() {
+            let place = match response {
+                Data::Fetch { seq, items } => {
+                    let uid = match named_uid(items) {
+                        NamedUid::None => None,
+                        NamedUid::One(uid) => Some(uid),
+                        NamedUid::Several => {
+                            places.push(Place::Unplaced);
+                            continue;
+                        }
                     };
 
-                    // NOTE: a message answered in several FETCH lines is
-                    // the rare case, the only one to rebuild its items.
-                    match data.entry(seq) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(items);
-                        }
-                        Entry::Occupied(entry) => {
-                            let (seq, known) = entry.remove_entry();
-                            let mut known = known.into_inner();
-                            known.extend(items);
-                            data.insert(seq, Vec1::unvalidated(known));
-                        }
-                    }
+                    let (place, fits) = place(*seq, uid, &expunged, &vanished);
+                    consistent &= fits;
+                    place
                 }
+                Data::Expunge(seq) => {
+                    let seq = seq.get();
 
-                match body.kind {
-                    StatusKind::Ok => ImapCoroutineState::Complete(Ok(ImapOutput {
-                        data,
-                        alerts,
-                        skipped: out.skipped,
-                        partial: out.partial,
-                    })),
-                    StatusKind::No => {
-                        let err = ImapMessageFetchError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
+                    for later in expunged.iter_mut().filter(|later| **later >= seq) {
+                        match later.checked_add(1) {
+                            Some(next) => *later = next,
+                            None => consistent = false,
+                        }
                     }
-                    StatusKind::Bad => {
-                        let err = ImapMessageFetchError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
+
+                    let at = expunged.partition_point(|expunged| *expunged < seq);
+                    expunged.insert(at, seq);
+                    Place::Other
+                }
+                Data::Vanished {
+                    earlier: false,
+                    known_uids,
+                } => {
+                    vanished.extend(uid_ranges(known_uids));
+                    Place::Other
+                }
+                _ => Place::Other,
+            };
+
+            places.push(place);
+        }
+
+        places.reverse();
+
+        if !consistent {
+            for (place, response) in places.iter_mut().zip(responses) {
+                if let (Place::At(_) | Place::Removed, Data::Fetch { seq, .. }) = (*place, response)
+                {
+                    *place = Place::At(*seq);
                 }
             }
         }
+
+        Self { places, consistent }
     }
 }
 
-/// FETCH restricted to a single message.
-pub struct ImapMessageFetchFirst {
-    state: State,
-    id: NonZeroU32,
-    uid: bool,
-}
+/// Where the FETCH line `seq`, naming `uid`, goes once the responses
+/// after it removed `expunged` and `vanished`, and whether they fit.
+fn place(
+    seq: NonZeroU32,
+    uid: Option<NonZeroU32>,
+    expunged: &[u32],
+    vanished: &Vanished,
+) -> (Place, bool) {
+    if expunged.binary_search(&seq.get()).is_ok() {
+        return (Place::Removed, true);
+    }
 
-impl ImapMessageFetchFirst {
-    /// Builds a FETCH coroutine fetching `items` for the single message
-    /// `id`.
-    pub fn new(
-        id: NonZeroU32,
-        items: MacroOrMessageDataItemNames<'static>,
-        opts: ImapMessageFetchOptions,
-    ) -> Self {
-        let body = CommandBody::Fetch {
-            modifiers: opts.modifiers,
-            sequence_set: SequenceSet::from(SeqOrUid::from(id)),
-            macro_or_item_names: items,
-            uid: opts.uid,
-        };
+    let below_expunged = expunged.partition_point(|expunged| *expunged < seq.get());
 
-        trace!("send IMAP command {body:?}");
+    let below_vanished = match uid {
+        _ if vanished.is_empty() => 0,
+        None => return (Place::Unplaced, true),
+        Some(uid) if vanished.contains(uid) => return (Place::Removed, true),
+        Some(uid) => vanished.below(uid),
+    };
 
-        let state = State::Send(ImapSend::command(body));
+    let below = u64::try_from(below_expunged).unwrap_or(u64::MAX) + below_vanished;
 
-        Self {
-            state,
-            id,
-            uid: opts.uid,
-        }
+    let renumbered = u64::from(seq.get())
+        .checked_sub(below)
+        .and_then(|seq| u32::try_from(seq).ok())
+        .and_then(NonZeroU32::new);
+
+    match renumbered {
+        Some(seq) => (Place::At(seq), true),
+        None => (Place::At(seq), false),
     }
 }
 
-impl ImapCoroutine for ImapMessageFetchFirst {
-    type Yield = ImapYield;
-    type Return = Result<Vec1<MessageDataItem<'static>>, ImapMessageFetchError>;
+/// The UIDs later VANISHED responses named, as sorted disjoint ranges
+/// beside the count of UIDs before each, so a UID named twice counts
+/// once.
+#[derive(Default)]
+struct Vanished {
+    ranges: Vec<(u64, u64)>,
+    before: Vec<u64>,
+}
 
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = imap_try!(send, fragmentizer, arg.take());
+impl Vanished {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
 
-                if let Some(bye) = out.bye {
-                    let err = ImapMessageFetchError::Bye(bye.text.to_string());
-                    return ImapCoroutineState::Complete(Err(err));
-                }
-
-                let Some(Tagged { body, .. }) = out.tagged else {
-                    let err = ImapMessageFetchError::MissingTagged;
-                    return ImapCoroutineState::Complete(Err(err));
-                };
-
-                // NOTE: a server may add the FETCH of any other message
-                // (RFC 3501 §7.4.2), so only the requested one is taken.
-                let mut output = Vec::new();
-                for data in out.data {
-                    let Data::Fetch { seq, items } = data else {
-                        continue;
-                    };
-
-                    let requested = if self.uid {
-                        let uid = MessageDataItem::Uid(self.id);
-                        items.as_ref().contains(&uid)
-                    } else {
-                        seq == self.id
-                    };
-
-                    if requested {
-                        output.extend(items);
-                    }
-                }
-
-                // NOTE: a line of the requested message recovered in part
-                // misses items asked for, as a line skipped whole does.
-                let incomplete = out.partial.iter().any(|partial| {
-                    if self.uid {
-                        partial.uid == Some(self.id)
-                    } else {
-                        partial.seq == self.id
-                    }
+    /// Adds `ranges`, each merged into the ranges it touches.
+    fn extend(&mut self, ranges: impl Iterator<Item = RangeInclusive<NonZeroU32>>) {
+        for range in ranges {
+            let start = u64::from(range.start().get());
+            let end = u64::from(range.end().get());
+            let from = self.ranges.partition_point(|(_, last)| *last + 1 < start);
+            let to = self.ranges.partition_point(|(first, _)| *first <= end + 1);
+            let merged = self.ranges[from..to]
+                .iter()
+                .fold((start, end), |(start, end), (first, last)| {
+                    (start.min(*first), end.max(*last))
                 });
+            self.ranges.splice(from..to, [merged]);
+        }
 
-                if incomplete {
-                    output.clear();
-                }
+        self.before.clear();
+        let mut count = 0;
 
-                match body.kind {
-                    StatusKind::Ok => match Vec1::try_from(output) {
-                        Ok(items) => ImapCoroutineState::Complete(Ok(items)),
-                        Err(_) => {
-                            ImapCoroutineState::Complete(Err(ImapMessageFetchError::MissingData))
-                        }
-                    },
-                    StatusKind::No => {
-                        let err = ImapMessageFetchError::No(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                    StatusKind::Bad => {
-                        let err = ImapMessageFetchError::Bad(body.into());
-                        ImapCoroutineState::Complete(Err(err))
-                    }
-                }
+        for (start, end) in &self.ranges {
+            self.before.push(count);
+            count += end - start + 1;
+        }
+    }
+
+    fn contains(&self, uid: NonZeroU32) -> bool {
+        let uid = u64::from(uid.get());
+        let at = self.ranges.partition_point(|(_, end)| *end < uid);
+        self.ranges.get(at).is_some_and(|(start, _)| *start <= uid)
+    }
+
+    /// How many vanished UIDs are below `uid`.
+    fn below(&self, uid: NonZeroU32) -> u64 {
+        let uid = u64::from(uid.get());
+        let at = self.ranges.partition_point(|(start, _)| *start < uid);
+
+        match at.checked_sub(1) {
+            Some(last) => {
+                let (start, end) = self.ranges[last];
+                self.before[last] + end.min(uid - 1) - start + 1
             }
+            None => 0,
         }
     }
 }
 
-enum State {
-    Send(ImapSend<CommandCodec>),
-}
+/// Adds `items` to the message `seq` of `data`, or hands them back when
+/// they name another UID than the message there.
+fn merge(
+    data: &mut Fetched,
+    seq: NonZeroU32,
+    items: Vec1<MessageDataItem<'static>>,
+) -> Result<(), Vec1<MessageDataItem<'static>>> {
+    match data.entry(seq) {
+        Entry::Vacant(entry) => {
+            entry.insert(items);
+            Ok(())
+        }
+        Entry::Occupied(entry) => {
+            match (named_uid(entry.get()), named_uid(&items)) {
+                (NamedUid::Several, _) | (_, NamedUid::Several) => return Err(items),
+                (NamedUid::One(known), NamedUid::One(read)) if known != read => {
+                    return Err(items);
+                }
+                _ => {}
+            }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send fetch"),
+            let (seq, known) = entry.remove_entry();
+            let mut known = known.into_inner();
+            known.extend(items);
+            data.insert(seq, Vec1::unvalidated(known));
+            Ok(())
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use core::str;
+/// The bytes of `data` as a server would send it, for `skipped`.
+fn encode(data: Data<'static>) -> Secret<Box<[u8]>> {
+    let bytes = ResponseCodec::new().encode(&Response::Data(data)).dump();
+    Secret::new(bytes.into_boxed_slice())
+}
 
-    use alloc::{borrow::ToOwned, format};
+/// What the `UID` items of a FETCH line or message name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NamedUid {
+    /// No `UID` item.
+    None,
+    /// One UID, however many items name it.
+    One(NonZeroU32),
+    /// Two different UIDs: no message to place the items under.
+    Several,
+}
 
-    use imap_codec::imap_types::fetch::MessageDataItemName;
+/// What the `UID` items of `items` name.
+fn named_uid(items: &Vec1<MessageDataItem<'static>>) -> NamedUid {
+    let mut named = NamedUid::None;
 
-    use crate::rfc3501::fetch::*;
-
-    #[test]
-    fn fetch_success_groups_by_seq() {
-        let mut fetch = ImapMessageFetch::new(
-            "1:3".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("FETCH 1:3 "));
-
-        expect_wants_read_fetch(&mut fetch, &mut frag);
-
-        let reply =
-            format!("* 1 FETCH (UID 100)\r\n* 2 FETCH (UID 101)\r\n{tag} OK FETCH completed\r\n",);
-        let out = expect_complete_ok_fetch(&mut fetch, &mut frag, reply.as_bytes());
-        assert_eq!(2, out.data.len());
+    for item in items.as_ref() {
+        if let MessageDataItem::Uid(uid) = item {
+            named = match named {
+                NamedUid::None => NamedUid::One(*uid),
+                NamedUid::One(known) if known == *uid => named,
+                _ => return NamedUid::Several,
+            };
+        }
     }
 
-    /// Mail.ru sends an empty quoted display name and a `NIL` body
-    /// parameter value (`("boundary" NIL)`), see pimalaya/himalaya#649.
-    #[test]
-    fn fetch_keeps_bodystructure_with_nil_param_value() {
-        let mut fetch = ImapMessageFetch::new(
-            "2010".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+    named
+}
 
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
+/// The UID the items name, `None` when they name none or two different
+/// ones.
+pub(crate) fn uid_of(items: &Vec1<MessageDataItem<'static>>) -> Option<NonZeroU32> {
+    match named_uid(items) {
+        NamedUid::One(uid) => Some(uid),
+        NamedUid::None | NamedUid::Several => None,
+    }
+}
 
-        expect_wants_read_fetch(&mut fetch, &mut frag);
+/// Fetches `items` for the single message `id`.
+///
+/// A server may add the FETCH of any other message (RFC 3501 §7.4.2), so
+/// only the requested one is taken: by sequence number, or by its `UID`
+/// item in UID mode. A line of the requested message recovered in part
+/// misses items asked for, as a line skipped whole does: both fail with
+/// [`ImapMessageFetchError::MissingData`].
+pub async fn imap_message_fetch_first<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    id: NonZeroU32,
+    items: MacroOrMessageDataItemNames<'_>,
+    opts: ImapMessageFetchOptions,
+) -> Result<Vec1<MessageDataItem<'static>>, ImapMessageFetchError> {
+    let uid = opts.uid;
+    let sequence_set = SequenceSet::from(SeqOrUid::from(id));
+    let out = fetch(io, handle, sequence_set, items, opts).await?;
 
-        let reply = format!(
-            "* 2010 FETCH (UID 154395 FLAGS (\\Seen) ENVELOPE (\"Fri, 17 Apr 2026 14:15:28 +0000\" \"subject\" ((\"name\" NIL \"local\" \"example.org\")) NIL NIL ((\"\" NIL \"local\" \"example.org\")) NIL NIL NIL \"<id@example.org>\") BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"US-ASCII\") NIL NIL \"8bit\" 7078 0 NIL NIL NIL NIL)(\"text\" \"html\" (\"charset\" \"utf-8\") NIL NIL \"quoted-printable\" 37865 0 NIL NIL NIL NIL) \"alternative\" (\"boundary\" NIL)))\r\n{tag} OK FETCH completed\r\n",
-        );
-        let out = expect_complete_ok_fetch(&mut fetch, &mut frag, reply.as_bytes());
-        let id = NonZeroU32::new(2010).expect("non-zero");
-        let items = out.data.get(&id).expect("fetched message");
-        assert_eq!(4, items.as_ref().len());
+    let requested = |seq: NonZeroU32, found: Option<NonZeroU32>| {
+        if uid { found == Some(id) } else { seq == id }
+    };
+
+    let incomplete = out
+        .partial
+        .iter()
+        .any(|partial| requested(partial.seq, partial.uid));
+
+    if incomplete {
+        return Err(ImapMessageFetchError::MissingData);
     }
 
-    #[test]
-    fn fetch_returns_partial_lines_and_alerts() {
-        let reply = b"* 1 FETCH (FLAGS (\\Seen))\r\n\
-            * 2 FETCH (FLAGS (OIB-Seen-[Gmail]/All Mail))\r\n\
-            * OK [ALERT] quota almost reached\r\n\
-            A1 OK FETCH completed\r\n";
-        let out = fetch_reply(reply);
+    let mut output = Vec::new();
 
-        assert_eq!(1, out.data.len());
-        assert!(out.skipped.is_empty());
-        assert_eq!(1, out.partial.len());
-        assert_eq!(2, out.partial[0].seq.get());
-        assert_eq!(None, out.partial[0].uid);
-        assert_eq!(1, out.partial[0].failed.len());
-        assert_eq!("FLAGS", out.partial[0].failed[0].name);
-        assert_eq!(
-            b"FLAGS (OIB-Seen-[Gmail]/All Mail)",
-            &**out.partial[0].failed[0].raw.declassify()
-        );
-        assert_eq!(["quota almost reached"], *out.alerts);
-    }
-
-    /// pimalaya/himalaya#801: imap-codec parses no more than six nested
-    /// multiparts.
-    #[test]
-    fn fetch_keeps_items_beside_a_bodystructure_nested_too_deep() {
-        let reply = format!(
-            "* 7 FETCH (UID 34 FLAGS (\\Seen) ENVELOPE ({ENVELOPE}) BODYSTRUCTURE {})\r\n\
-             A1 OK FETCH completed\r\n",
-            nested_bodystructure(7),
-        );
-        let out = fetch_reply(reply.as_bytes());
-
-        let id = NonZeroU32::new(7).expect("non-zero");
-        let items = out.data.get(&id).expect("fetched message").as_ref();
-        assert!(matches!(
-            items,
-            [
-                MessageDataItem::Uid(uid),
-                MessageDataItem::Flags(_),
-                MessageDataItem::Envelope(_),
-            ] if uid.get() == 34
-        ));
-
-        assert_eq!(1, out.partial.len());
-        assert_eq!(7, out.partial[0].seq.get());
-        assert_eq!(Some(34), out.partial[0].uid.map(NonZeroU32::get));
-        assert_eq!(1, out.partial[0].failed.len());
-        assert_eq!("BODYSTRUCTURE", out.partial[0].failed[0].name);
-    }
-
-    #[test]
-    fn fetch_keeps_items_beside_a_literal() {
-        let reply = b"* 3 FETCH (UID 9 BODY[HEADER] {14}\r\nSubject: hey\r\n \
-            FLAGS (OIB-Seen-[Gmail]/All Mail))\r\n\
-            A1 OK FETCH completed\r\n";
-        let out = fetch_reply(reply);
-
-        let id = NonZeroU32::new(3).expect("non-zero");
-        let items = out.data.get(&id).expect("fetched message").as_ref();
-        let [
-            MessageDataItem::Uid(uid),
-            MessageDataItem::BodyExt { data, .. },
-        ] = items
-        else {
-            panic!("expected UID and BODY[HEADER], got {items:?}");
+    for data in out.data {
+        let Data::Fetch { seq, items } = data else {
+            continue;
         };
-        assert_eq!(9, uid.get());
-        let header: &[u8] = data.0.as_ref().expect("header").as_ref();
-        assert_eq!(b"Subject: hey\r\n", header);
 
-        assert_eq!(1, out.partial.len());
-        assert_eq!("FLAGS", out.partial[0].failed[0].name);
-    }
+        let found = items.as_ref().iter().find_map(|item| match item {
+            MessageDataItem::Uid(uid) if *uid == id => Some(*uid),
+            _ => None,
+        });
 
-    #[test]
-    fn fetch_skips_a_line_that_does_not_scan() {
-        let line = b"* 2 FETCH (UID 5 FLAGS (\\Seen)\r\n";
-        let reply = [line.as_slice(), b"A1 OK FETCH completed\r\n"].concat();
-        let out = fetch_reply(&reply);
-
-        assert!(out.data.is_empty());
-        assert!(out.partial.is_empty());
-        assert_eq!(1, out.skipped.len());
-        assert_eq!(line, &**out.skipped[0].declassify());
-    }
-
-    #[test]
-    fn fetch_merges_a_line_recovered_in_part_with_another() {
-        let reply = format!(
-            "* 4 FETCH (UID 8)\r\n\
-             * 4 FETCH (FLAGS (\\Seen) BODYSTRUCTURE {})\r\n\
-             A1 OK FETCH completed\r\n",
-            nested_bodystructure(7),
-        );
-        let out = fetch_reply(reply.as_bytes());
-
-        let id = NonZeroU32::new(4).expect("non-zero");
-        let items = out.data.get(&id).expect("fetched message").as_ref();
-        assert!(matches!(
-            items,
-            [MessageDataItem::Uid(_), MessageDataItem::Flags(_)]
-        ));
-
-        assert_eq!(1, out.partial.len());
-        assert_eq!(4, out.partial[0].seq.get());
-        assert_eq!(None, out.partial[0].uid);
-    }
-
-    #[test]
-    fn uid_variant_sends_uid_fetch() {
-        let mut fetch = ImapMessageFetch::new(
-            "42".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&bytes).expect("utf8 command");
-        assert!(line.contains("UID FETCH 42 "));
-    }
-
-    #[test]
-    fn fetch_tagged_no_returns_no_error() {
-        let mut fetch = ImapMessageFetch::new(
-            "1".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read_fetch(&mut fetch, &mut frag);
-
-        let reply = format!("{tag} NO no mailbox selected\r\n");
-        let err = expect_complete_err_fetch(&mut fetch, &mut frag, reply.as_bytes());
-        let ImapMessageFetchError::No(text) = err else {
-            panic!("expected ImapMessageFetchError::No, got {err:?}");
-        };
-        assert_eq!(text.text, "no mailbox selected");
-    }
-
-    #[test]
-    fn fetch_bye_returns_bye_error() {
-        let mut fetch = ImapMessageFetch::new(
-            "1".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let _ = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        expect_wants_read_fetch(&mut fetch, &mut frag);
-
-        let err = expect_complete_err_fetch(&mut fetch, &mut frag, b"* BYE going down\r\n");
-        let ImapMessageFetchError::Bye(text) = err else {
-            panic!("expected ImapMessageFetchError::Bye, got {err:?}");
-        };
-        assert_eq!(text, "going down");
-    }
-
-    #[test]
-    fn first_success_returns_items() {
-        let id = NonZeroU32::new(42).expect("non-zero");
-        let mut fetch = ImapMessageFetchFirst::new(
-            id,
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_first(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read_first(&mut fetch, &mut frag);
-
-        let reply = format!("* 42 FETCH (UID 100)\r\n{tag} OK FETCH completed\r\n");
-        let items = expect_complete_ok_first(&mut fetch, &mut frag, reply.as_bytes());
-        assert_eq!(1, items.as_ref().len());
-    }
-
-    #[test]
-    fn first_skips_fetch_of_another_message() {
-        let unsolicited = "* 9 FETCH (FLAGS (\\Seen))\r\n";
-
-        for (uid, requested) in [
-            (false, "* 42 FETCH (UID 100)\r\n"),
-            (true, "* 7 FETCH (UID 42)\r\n"),
-        ] {
-            let mut fetch = ImapMessageFetchFirst::new(
-                NonZeroU32::new(42).expect("non-zero"),
-                MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-                ImapMessageFetchOptions {
-                    uid,
-                    ..Default::default()
-                },
-            );
-            let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-            expect_wants_tag_first(&mut fetch, &mut frag);
-            let _ = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-            expect_wants_read_first(&mut fetch, &mut frag);
-
-            let reply = format!("{requested}{unsolicited}A1 OK FETCH completed\r\n");
-            let items = expect_complete_ok_first(&mut fetch, &mut frag, reply.as_bytes());
-            assert!(
-                matches!(items.as_ref(), [MessageDataItem::Uid(_)]),
-                "{items:?}"
-            );
+        if requested(seq, found) {
+            output.extend(items);
         }
     }
 
-    #[test]
-    fn first_with_only_another_message_returns_missing_data_error() {
-        let mut fetch = ImapMessageFetchFirst::new(
-            NonZeroU32::new(42).expect("non-zero"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            },
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
+    Vec1::try_from(output).map_err(|_| ImapMessageFetchError::MissingData)
+}
 
-        expect_wants_tag_first(&mut fetch, &mut frag);
-        let _ = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-        expect_wants_read_first(&mut fetch, &mut frag);
+/// Sends the FETCH of `items` for `sequence_set` and checks its
+/// completion.
+async fn fetch<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    sequence_set: SequenceSet,
+    items: MacroOrMessageDataItemNames<'_>,
+    opts: ImapMessageFetchOptions,
+) -> Result<ImapSendOutput, ImapCommandError> {
+    let body = CommandBody::Fetch {
+        modifiers: opts.modifiers,
+        sequence_set,
+        macro_or_item_names: items,
+        uid: opts.uid,
+    };
 
-        let reply = b"* 9 FETCH (FLAGS (\\Seen))\r\nA1 OK FETCH completed\r\n";
-        let err = expect_complete_err_first(&mut fetch, &mut frag, reply);
-        assert!(matches!(err, ImapMessageFetchError::MissingData));
-    }
+    trace!("send IMAP command {body:?}");
 
-    #[test]
-    fn first_with_an_item_that_does_not_decode_returns_missing_data_error() {
-        for (uid, line) in [
-            (
-                false,
-                "* 42 FETCH (UID 100 FLAGS (\\Seen) ENVELOPE (NIL))\r\n",
-            ),
-            (true, "* 7 FETCH (UID 42 FLAGS (\\Seen) ENVELOPE (NIL))\r\n"),
-        ] {
-            let reply = format!("{line}A1 OK FETCH completed\r\n");
-            let err = first_reply_err(uid, reply.as_bytes());
-            assert!(matches!(err, ImapMessageFetchError::MissingData), "{err:?}");
-        }
-    }
-
-    #[test]
-    fn first_ignores_another_message_recovered_in_part() {
-        let unsolicited = "* 9 FETCH (FLAGS (\\Seen) ENVELOPE (NIL))\r\n";
-
-        for (uid, requested) in [
-            (false, "* 42 FETCH (UID 100)\r\n"),
-            (true, "* 7 FETCH (UID 42)\r\n"),
-        ] {
-            let mut fetch = first_fetch(uid);
-            let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-            expect_wants_tag_first(&mut fetch, &mut frag);
-            let _ = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-            expect_wants_read_first(&mut fetch, &mut frag);
-
-            let reply = format!("{requested}{unsolicited}A1 OK FETCH completed\r\n");
-            let items = expect_complete_ok_first(&mut fetch, &mut frag, reply.as_bytes());
-            assert!(
-                matches!(items.as_ref(), [MessageDataItem::Uid(_)]),
-                "{items:?}"
-            );
-        }
-    }
-
-    /// The FETCH of message 42, by UID when `uid` holds, asking for its
-    /// UID, flags and envelope.
-    fn first_fetch(uid: bool) -> ImapMessageFetchFirst {
-        let names = Vec::from([
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::Envelope,
-        ]);
-
-        ImapMessageFetchFirst::new(
-            NonZeroU32::new(42).expect("non-zero"),
-            MacroOrMessageDataItemNames::MessageDataItemNames(names),
-            ImapMessageFetchOptions {
-                uid,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Runs [`first_fetch`] tagged `A1` over `reply`, which fails.
-    fn first_reply_err(uid: bool, reply: &[u8]) -> ImapMessageFetchError {
-        let mut fetch = first_fetch(uid);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_first(&mut fetch, &mut frag);
-        let _ = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-        expect_wants_read_first(&mut fetch, &mut frag);
-        expect_complete_err_first(&mut fetch, &mut frag, reply)
-    }
-
-    #[test]
-    fn first_missing_data_returns_missing_data_error() {
-        let id = NonZeroU32::new(42).expect("non-zero");
-        let mut fetch = ImapMessageFetchFirst::new(
-            id,
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::All),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_first(&mut fetch, &mut frag);
-        let bytes = expect_wants_write_first(&mut fetch, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&bytes).expect("utf8 command")).to_owned();
-
-        expect_wants_read_first(&mut fetch, &mut frag);
-
-        let reply = format!("{tag} OK FETCH completed\r\n");
-        let err = expect_complete_err_first(&mut fetch, &mut frag, reply.as_bytes());
-        assert!(matches!(err, ImapMessageFetchError::MissingData));
-    }
-
-    fn expect_wants_tag_fetch(cor: &mut ImapMessageFetch, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write_fetch(
-        cor: &mut ImapMessageFetch,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read_fetch(cor: &mut ImapMessageFetch, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok_fetch(
-        cor: &mut ImapMessageFetch,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err_fetch(
-        cor: &mut ImapMessageFetch,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMessageFetchError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn expect_wants_tag_first(cor: &mut ImapMessageFetchFirst, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write_first(
-        cor: &mut ImapMessageFetchFirst,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read_first(cor: &mut ImapMessageFetchFirst, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok_first(
-        cor: &mut ImapMessageFetchFirst,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> Vec1<MessageDataItem<'static>> {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Ok(value)) => value,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err_first(
-        cor: &mut ImapMessageFetchFirst,
-        frag: &mut Fragmentizer,
-        reply: &[u8],
-    ) -> ImapMessageFetchError {
-        match cor.resume(frag, Some(reply)) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    const ENVELOPE: &str = "\"Fri, 17 Apr 2026 14:15:28 +0000\" \"subject\" \
-        NIL NIL NIL NIL NIL NIL NIL \"<id@example.org>\"";
-
-    /// A BODYSTRUCTURE of `levels` multiparts nested around a text part.
-    fn nested_bodystructure(levels: usize) -> String {
-        let text = "(\"text\" \"plain\" (\"charset\" \"us-ascii\") NIL NIL \"7bit\" 2 1)";
-        let mut body = text.to_owned();
-
-        for _ in 0..levels {
-            body = format!("({body} \"mixed\")");
-        }
-
-        body
-    }
-
-    /// Runs a FETCH tagged `A1` over `reply`.
-    fn fetch_reply(
-        reply: &[u8],
-    ) -> ImapOutput<BTreeMap<NonZeroU32, Vec1<MessageDataItem<'static>>>> {
-        let mut fetch = ImapMessageFetch::new(
-            "1:*".try_into().expect("valid sequence set"),
-            MacroOrMessageDataItemNames::Macro(imap_codec::imap_types::fetch::Macro::Full),
-            ImapMessageFetchOptions::default(),
-        );
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag_fetch(&mut fetch, &mut frag);
-        let _ = expect_wants_write_fetch(&mut fetch, &mut frag, Some(b"A1"));
-        expect_wants_read_fetch(&mut fetch, &mut frag);
-        expect_complete_ok_fetch(&mut fetch, &mut frag, reply)
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
-    }
+    imap_send_ok(io, handle, body).await
 }

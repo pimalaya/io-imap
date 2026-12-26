@@ -13,15 +13,14 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-On top of the standard layers, io-imap gates the SCRAM-SHA-256 mechanism behind the scram feature (it pulls the hmac, pbkdf2, rand and sha2 crates); the default set is scram plus rustls-ring. Check every layer:
+On top of the standard layers, io-imap gates the SCRAM-SHA-256 mechanism behind the `scram` feature (it enables io-sasl's SCRAM), the io-pim backend behind `pim` and URL parsing behind `url`. The default set is `client`, `scram` and `url`. The crate builds no host and picks no TLS provider: the application's catalogue does, its net module from io-net-std or its own. Check every layer:
 
 ```sh
 cargo build --no-default-features                            # types and codec only, no std leak
-cargo build --no-default-features --features client          # coroutines, no std leak
+cargo build --no-default-features --features client          # coroutines and commands, no std leak
 cargo build --no-default-features --features server          # server session, no std leak
-cargo build --no-default-features --features std             # light client, no TLS deps
-cargo build --no-default-features --features std,scram       # light client + SCRAM-SHA-256
-cargo build                                                  # full client (scram + rustls-ring)
+cargo build --no-default-features --features client,pim      # io-pim backend, no std leak
+cargo build                                                  # commands, SCRAM-SHA-256 and URLs
 ```
 
 ## End-to-end tests
@@ -29,7 +28,7 @@ cargo build                                                  # full client (scra
 Besides the unit and doc tests, four ignored end-to-end test files run the full coroutine flow against real servers. The Stalwart one is self-contained: tests/stalwart.sh spawns a pre-provisioned local instance in a container, then:
 
 ```sh
-cargo test --test stalwart -- --ignored
+cargo test --features pim --test stalwart -- --ignored
 ```
 
 The Fastmail, Gmail and Outlook ones need real credentials in the environment; see the doc comment of each test file for the OAuth variants:

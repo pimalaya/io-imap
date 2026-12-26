@@ -1,30 +1,35 @@
+//! # Server session
+//!
 //! Tests for the I/O-free server session: RFC example sessions replayed
 //! byte for byte, the client coroutines of this crate run against it in
 //! memory, literals and limits.
 
 #![cfg(feature = "server")]
 
+use std::pin::pin;
+#[cfg(feature = "client")]
+use std::{future::Future, time::Duration};
+
+#[cfg(feature = "client")]
+use io_free::vocab;
+use io_free::{
+    buffer::{Handle, ReadBuffer},
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_imap::{
     codec::{ResponseCodec, decode::Decoder},
     server::*,
     types::{
         command::{Command, CommandBody},
+        core::Text,
         mailbox::Mailbox,
-        response::{Capability, Response},
+        response::{Bye, Capability, Code, CodeOther, Response},
     },
 };
-use secrecy::ExposeSecret;
-
-#[cfg(feature = "client")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 #[cfg(feature = "client")]
 use io_imap::{
-    codec::fragmentizer::Fragmentizer,
-    coroutine::*,
+    coroutine::IMAP_TAG_LEN,
     rfc2177::idle::*,
     rfc3501::{append::*, fetch::*, greeting::*, login::*, logout::*, select::*},
     sasl::auth_plain::*,
@@ -33,13 +38,43 @@ use io_imap::{
         sequence::SequenceSet,
     },
 };
+use io_net::{NetAnswer, NetError, NetRead};
+#[cfg(feature = "client")]
+use io_net::{NetReadParams, NetWrite, NetWriteParams};
+#[cfg(feature = "client")]
+use io_random::RandomBytes;
+#[cfg(feature = "client")]
+use io_time::TimeNow;
+use secrecy::ExposeSecret;
+
+#[cfg(feature = "client")]
+const IO: Io<Peer> = Io::new();
+
+const H: Handle = Handle(0);
+
+/// One answer to a read of the session.
+#[derive(Clone)]
+enum Feed {
+    /// The bytes read, empty on EOF.
+    Bytes(Vec<u8>),
+    /// The read interrupted, then what to push.
+    Push(Vec<&'static str>),
+}
 
 /// The session under test, the bytes it wrote, and what it asked.
+///
+/// A running session lends its state to no one, so each feed replays every
+/// feed so far in a fresh session, stopped at the read past the last.
 struct Link {
+    opts: ImapServerSessionOptions,
+    feeds: Vec<Feed>,
     server: ImapServerSession,
+    seen: usize,
     written: Vec<u8>,
+    writes: Vec<String>,
     commands: Vec<&'static str>,
     idle_push: Vec<&'static str>,
+    refusal: ImapServerVerdict,
     events: Vec<&'static str>,
     closed: bool,
     greeting: String,
@@ -48,16 +83,21 @@ struct Link {
 impl Link {
     fn new(opts: ImapServerSessionOptions) -> Self {
         let mut link = Self {
-            server: ImapServerSession::new(opts),
+            server: ImapServerSession::new(opts.clone()),
+            opts,
+            feeds: Vec::new(),
+            seen: 0,
             written: Vec::new(),
+            writes: Vec::new(),
             commands: Vec::new(),
             idle_push: Vec::new(),
+            refusal: ImapServerVerdict::Reject,
             events: Vec::new(),
             closed: false,
             greeting: String::new(),
         };
 
-        link.feed(None);
+        link.replay();
         link.greeting = String::from_utf8(std::mem::take(&mut link.written)).unwrap();
         link
     }
@@ -77,44 +117,116 @@ impl Link {
         })
     }
 
-    fn feed(&mut self, input: Option<&[u8]>) {
-        let mut arg = input.map(ImapServerArg::Read);
+    fn feed(&mut self, feed: Feed) {
+        self.feeds.push(feed);
+        self.replay();
+    }
+
+    fn replay(&mut self) {
+        self.server = ImapServerSession::new(self.opts.clone());
+        self.writes.clear();
+        self.commands.clear();
+        self.events.clear();
+
+        let mut output = Vec::new();
+        let mut feeds = self.feeds.iter();
+        let mut push = Vec::new();
+        let mut buffer = ReadBuffer::new(1024, 1024 * 1024);
+        let serve = pin!(self.server.serve(Io::<ImapServer>::new(), H));
+        let mut pump = Pump::<ImapServer, _, _>::new(serve, &mut buffer);
 
         loop {
-            match self.server.resume(arg.take()) {
-                ImapServerYield::Write(bytes) => self.written.extend(bytes),
-                ImapServerYield::WantsRead => return,
-                ImapServerYield::Command(command) => {
-                    self.commands.push(command.body.name());
-                    arg = Some(ImapServerArg::Respond(backend(&command)));
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(result) => {
+                    result.expect("the session ends well");
+                    self.closed = true;
+                    break;
                 }
-                ImapServerYield::Login { username, password } => {
-                    let ok = username == "alice"
-                        && matches!(password.expose_secret(), "pencil" | "pässwörd");
-                    arg = Some(ImapServerArg::Verdict(ok));
+            };
+
+            match request {
+                ImapServerYield::Read(params) => match feeds.next() {
+                    None => break,
+                    Some(Feed::Push(lines)) => {
+                        push = lines.iter().map(|line| response(line)).collect();
+                        answer.fail::<NetRead>(NetError::Interrupted);
+                    }
+                    Some(Feed::Bytes(bytes)) => {
+                        let spare = answer.spare(params.handle).expect("room to read");
+                        spare[..bytes.len()].copy_from_slice(bytes);
+                        answer.filled(params.handle, bytes.len());
+                    }
+                },
+                ImapServerYield::Write(params) => {
+                    self.writes
+                        .push(String::from_utf8_lossy(&params.bytes).into_owned());
+                    output.extend(params.bytes);
+                    answer.reply(ImapServerOutput::Write(Ok(())));
+                }
+                ImapServerYield::TlsAccept(_) => {
+                    self.events.push("starttls");
+                    answer.reply(ImapServerOutput::TlsAccept(Ok(())));
+                }
+                ImapServerYield::Command(params) => {
+                    self.commands.push(params.command.body.name());
+                    let mut responses = backend(&params.command);
+
+                    if let CommandBody::List { .. } = params.command.body {
+                        responses.pop();
+                    }
+
+                    answer.reply(ImapServerOutput::Command(responses));
+                }
+                ImapServerYield::CommandNext(tag) => {
+                    self.events.push("next");
+                    let completion = format!("{} OK LIST completed\r\n", tag.as_ref());
+                    let responses = vec![response(&completion)];
+                    answer.reply(ImapServerOutput::CommandNext(responses));
+                }
+                ImapServerYield::Login(params) => {
+                    let ok = params.username == "alice"
+                        && matches!(params.password.expose_secret(), "pencil" | "pässwörd");
+                    answer.reply(ImapServerOutput::Login(match ok {
+                        true => ImapServerVerdict::Accept,
+                        false => self.refusal.clone(),
+                    }));
                 }
                 ImapServerYield::Authenticate(creds) => {
                     let ok = creds.authcid == "alice" && creds.password.expose_secret() == "pencil";
-                    arg = Some(ImapServerArg::Verdict(ok));
+                    answer.reply(ImapServerOutput::Authenticate(match ok {
+                        true => ImapServerVerdict::Accept,
+                        false => self.refusal.clone(),
+                    }));
                 }
-                ImapServerYield::Idle => {
+                ImapServerYield::Idle(()) => {
                     self.events.push("idle");
                     let push = self.idle_push.iter().map(|line| response(line)).collect();
-                    arg = Some(ImapServerArg::Respond(push));
+                    answer.reply(ImapServerOutput::Idle(push));
                 }
-                ImapServerYield::IdleDone => self.events.push("idle done"),
-                ImapServerYield::StartTls => self.events.push("starttls"),
-                ImapServerYield::Close => {
-                    self.closed = true;
-                    return;
+                ImapServerYield::IdleDone(()) => {
+                    self.events.push("idle done");
+                    answer.reply(ImapServerOutput::IdleDone(()));
                 }
-                other => panic!("unexpected yield {other:?}"),
+                ImapServerYield::Push(()) => {
+                    let push = std::mem::take(&mut push);
+                    answer.reply(ImapServerOutput::Push(push));
+                }
             }
         }
+
+        self.written.extend_from_slice(&output[self.seen..]);
+        self.seen = output.len();
     }
 
     fn send(&mut self, input: &[u8]) -> String {
-        self.feed(Some(input));
+        self.feed(Feed::Bytes(input.to_vec()));
+        String::from_utf8(std::mem::take(&mut self.written)).unwrap()
+    }
+
+    /// Interrupts the pending read to push `lines`.
+    fn push(&mut self, lines: &[&'static str]) -> String {
+        self.feed(Feed::Push(lines.to_vec()));
         String::from_utf8(std::mem::take(&mut self.written)).unwrap()
     }
 }
@@ -141,6 +253,10 @@ fn backend(command: &Command<'static>) -> Vec<Response<'static>> {
         CommandBody::Store { .. } => vec![
             "* 12 FETCH (FLAGS (\\Seen \\Deleted))\r\n".into(),
             format!("{tag} OK STORE completed\r\n"),
+        ],
+        CommandBody::List { .. } => vec![
+            "* LIST () \"/\" INBOX\r\n".into(),
+            format!("{tag} OK LIST completed\r\n"),
         ],
         CommandBody::Append { .. } => {
             vec![format!(
@@ -317,6 +433,46 @@ fn authenticate_plain_with_and_without_initial_response() {
     );
 }
 
+/// The wrong credentials of a LOGIN and of an AUTHENTICATE.
+const WRONG: [&[u8]; 2] = [
+    b"A1 LOGIN alice wrong\r\nA2 NOOP\r\n",
+    b"A1 AUTHENTICATE PLAIN AGFsaWNlAHdyb25n\r\nA2 NOOP\r\n",
+];
+
+#[test]
+fn a_host_unable_to_check_credentials_says_why() {
+    for input in WRONG {
+        let mut link = Link::plain();
+        link.refusal = ImapServerVerdict::No {
+            code: Some(Code::Other(CodeOther::unvalidated(b"UNAVAILABLE"))),
+            text: Text::unvalidated("Try again later"),
+        };
+
+        assert_eq!(
+            "A1 NO [UNAVAILABLE] Try again later\r\nA2 OK NOOP completed\r\n",
+            link.send(input)
+        );
+        assert_eq!(&ImapServerState::NotAuthenticated, link.server.state());
+        assert!(!link.closed);
+    }
+}
+
+#[test]
+fn a_host_ends_the_session_on_credentials() {
+    for input in WRONG {
+        let mut link = Link::plain();
+        link.refusal = ImapServerVerdict::Bye(Bye {
+            code: None,
+            text: Text::unvalidated("Too many failed sign-ins"),
+        });
+
+        assert_eq!("* BYE Too many failed sign-ins\r\n", link.send(input));
+        assert_eq!(&ImapServerState::Logout, link.server.state());
+        assert!(link.commands.is_empty());
+        assert!(link.closed);
+    }
+}
+
 #[test]
 fn authenticate_login_and_cancel() {
     let mut link = Link::plain();
@@ -448,6 +604,33 @@ fn oversized_synchronising_literal_is_refused_and_the_session_goes_on() {
     assert_eq!("A3 OK NOOP completed\r\n", out);
 }
 
+/// A command chaining literals, each within the limit, is held to four
+/// lines before authentication: a stranger makes the server keep no more.
+#[test]
+fn a_command_before_authentication_is_held_to_four_lines() {
+    let chained = |link: &mut Link, tag: &str| {
+        let mut out = link.send(format!("{tag} ID ({{180}}\r\n").as_bytes());
+        for _ in 0..4 {
+            assert_eq!("+ Ready for literal data\r\n", out);
+            let literal = "x".repeat(180);
+            out = link.send(format!("{literal} {{180}}\r\n").as_bytes());
+        }
+        out
+    };
+
+    let mut link = Link::new(ImapServerSessionOptions {
+        login_disabled: false,
+        max_line_len: 200,
+        ..Default::default()
+    });
+    let out = chained(&mut link, "A1");
+    assert_eq!("A1 BAD Literal too large\r\n", out);
+
+    link.send(b"A2 LOGIN alice pencil\r\n");
+    let out = chained(&mut link, "A3");
+    assert_eq!("+ Ready for literal data\r\n", out);
+}
+
 #[test]
 fn literals_before_authentication_are_held_to_the_line_limit() {
     let mut link = Link::plain();
@@ -514,73 +697,143 @@ fn eof_closes_without_bye() {
 
 #[test]
 fn caller_bye_closes_the_session() {
-    let mut server = ImapServerSession::new(ImapServerSessionOptions::default());
-    let ImapServerYield::Write(_) = server.resume(None) else {
-        panic!("expected the greeting");
-    };
-    assert!(matches!(server.resume(None), ImapServerYield::WantsRead));
+    let mut link = Link::new(ImapServerSessionOptions::default());
+    let out = link.push(&["* BYE Server shutting down\r\n"]);
+    assert_eq!("* BYE Server shutting down\r\n", out);
+    assert!(link.closed);
+    assert_eq!(&ImapServerState::Logout, link.server.state());
+}
 
-    let bye = response("* BYE Server shutting down\r\n");
-    let arg = ImapServerArg::Respond(vec![bye]);
-    let ImapServerYield::Write(bytes) = server.resume(Some(arg)) else {
-        panic!("expected the bye");
-    };
-    assert_eq!(b"* BYE Server shutting down\r\n".as_slice(), bytes);
-    assert!(matches!(server.resume(None), ImapServerYield::Close));
+#[test]
+fn an_interrupted_read_pushes_what_the_host_has() {
+    let mut link = Link::plain();
+    link.send(b"A1 LOGIN alice pencil\r\nA2 SELECT INBOX\r\nA3 IDLE\r\n");
+
+    assert_eq!("", link.push(&[]));
+    assert_eq!("* 5 EXISTS\r\n", link.push(&["* 5 EXISTS\r\n"]));
+    assert_eq!("A3 OK IDLE terminated\r\n", link.send(b"DONE\r\n"));
+
+    assert_eq!("", link.send(b"A4 NO"));
+    assert_eq!("* 6 EXISTS\r\n", link.push(&["* 6 EXISTS\r\n"]));
+    assert_eq!("A4 OK NOOP completed\r\n", link.send(b"OP\r\n"));
 }
 
 #[test]
 fn pending_command_waits_for_its_completion() {
-    let mut server = ImapServerSession::new(ImapServerSessionOptions {
+    let mut link = Link::new(ImapServerSessionOptions {
         preauth: true,
         ..Default::default()
     });
-    let _ = server.resume(None);
-    assert!(matches!(server.resume(None), ImapServerYield::WantsRead));
 
-    let arg = ImapServerArg::Read(b"A1 LIST \"\" *\r\n");
-    let ImapServerYield::Command(command) = server.resume(Some(arg)) else {
-        panic!("expected the command");
+    let out = link.send(b"A1 LIST \"\" *\r\nA2 NOOP\r\n");
+    assert_eq!(
+        "* LIST () \"/\" INBOX\r\nA1 OK LIST completed\r\nA2 OK NOOP completed\r\n",
+        out
+    );
+    assert_eq!(vec!["next"], link.events);
+    assert_eq!("* LIST () \"/\" INBOX\r\n", link.writes[1]);
+}
+
+#[test]
+fn a_session_serves_once() {
+    let mut link = Link::plain();
+    link.send(b"");
+    assert!(link.closed);
+
+    let serve = pin!(link.server.serve(Io::<ImapServer>::new(), H));
+    let mut buffer = ReadBuffer::new(1024, 1024);
+    let mut pump = Pump::<ImapServer, _, _>::new(serve, &mut buffer);
+
+    let PumpState::Complete(Err(ImapServerError::Closed)) = pump.resume() else {
+        panic!("a session serving again asks nothing");
     };
-    assert_eq!("A1", command.tag.as_ref());
-
-    let arg = ImapServerArg::Respond(vec![response("* LIST () \"/\" INBOX\r\n")]);
-    assert!(matches!(
-        server.resume(Some(arg)),
-        ImapServerYield::Write(_)
-    ));
-    assert!(matches!(
-        server.resume(None),
-        ImapServerYield::WantsResponse
-    ));
-
-    let arg = ImapServerArg::Respond(vec![response("A1 OK LIST completed\r\n")]);
-    assert!(matches!(
-        server.resume(Some(arg)),
-        ImapServerYield::Write(_)
-    ));
-    assert!(matches!(server.resume(None), ImapServerYield::WantsRead));
 }
 
 #[cfg(feature = "client")]
-fn run<C, T, E>(link: &mut Link, mut coroutine: C) -> T
-where
-    C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>>,
-    E: std::fmt::Debug,
-{
-    let mut fragmentizer = Fragmentizer::new(1024 * 1024);
-    let mut input: Option<Vec<u8>> = None;
+vocab! {
+    Peer, PeerYield, PeerOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        Random(RandomBytes),
+        Now(TimeNow),
+        Emit(ImapIdleEmit),
+    }
+}
 
-    loop {
-        match coroutine.resume(&mut fragmentizer, input.take().as_deref()) {
-            ImapCoroutineState::Complete(out) => return out.expect("coroutine succeeds"),
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => input = Some(b"T1".to_vec()),
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => link.feed(Some(&bytes)),
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                assert!(!link.written.is_empty(), "client waits on a silent server");
-                input = Some(std::mem::take(&mut link.written));
-            }
+/// The client end of a [`Link`]: its read buffer, kept from one command to
+/// the next, the tags it gave, and the IDLE events handed over to it.
+#[cfg(feature = "client")]
+struct Client {
+    buffer: ReadBuffer,
+    tags: usize,
+    events: usize,
+    interrupt: bool,
+}
+
+#[cfg(feature = "client")]
+impl Client {
+    fn new() -> Self {
+        Self {
+            buffer: ReadBuffer::new(1024, 1024 * 1024),
+            tags: 0,
+            events: 0,
+            interrupt: false,
         }
+    }
+
+    /// Runs `coroutine` against the server of `link`: each write is fed to
+    /// the server, each read takes what it wrote, tags are drawn `A1`,
+    /// `A2` and so on, and the clock stands still.
+    ///
+    /// An IDLE event handed over interrupts the next read, as a host
+    /// stopping an IDLE does.
+    fn run<F, T, E>(&mut self, link: &mut Link, coroutine: F) -> T
+    where
+        F: Future<Output = Result<T, E>>,
+        E: std::fmt::Debug,
+    {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Peer, F, _>::new(coroutine, &mut self.buffer);
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                PeerYield::Random(len) => {
+                    assert_eq!(len, IMAP_TAG_LEN, "the client draws tags only");
+                    self.tags += 1;
+                    let octets = (self.tags as u64).to_be_bytes().to_vec();
+                    answer.reply(PeerOutput::Random(Ok(octets)));
+                }
+                PeerYield::Write(NetWriteParams { bytes, .. }) => {
+                    link.feed(Feed::Bytes(bytes));
+                    answer.reply(PeerOutput::Write(Ok(())));
+                }
+                PeerYield::Read(_) if self.interrupt => {
+                    self.interrupt = false;
+                    answer.fail::<NetRead>(NetError::Interrupted);
+                }
+                PeerYield::Read(NetReadParams { handle, .. }) => {
+                    assert!(!link.written.is_empty(), "client waits on a silent server");
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = spare.len().min(link.written.len());
+                    spare[..n].copy_from_slice(&link.written[..n]);
+                    link.written.drain(..n);
+                    answer.filled(handle, n);
+                }
+                PeerYield::Now(()) => answer.reply(PeerOutput::Now(Duration::ZERO)),
+                PeerYield::Emit(event) => {
+                    self.events += event.data.len();
+                    self.interrupt = true;
+                    answer.reply(PeerOutput::Emit(()));
+                }
+            }
+        };
+
+        output.expect("coroutine succeeds")
     }
 }
 
@@ -588,53 +841,41 @@ where
 #[test]
 fn client_coroutines_against_the_server() {
     let mut link = Link::plain();
+    let mut client = Client::new();
 
     link.written = link.greeting.clone().into_bytes();
 
-    let greeting = run(&mut link, ImapGreetingGet::new(Default::default()));
+    let greeting = client.run(&mut link, imap_greeting_get(IO, H, Default::default()));
     assert!(greeting.capability.contains(&Capability::LiteralPlus));
 
-    let caps = run(
-        &mut link,
-        ImapLogin::new("alice", "pencil", Default::default()).unwrap(),
-    );
+    let login = imap_login(IO, H, "alice", "pencil", Default::default());
+    let caps = client.run(&mut link, login);
     assert!(caps.contains(&Capability::Idle));
     assert_eq!(&ImapServerState::Authenticated, link.server.state());
 
-    let selected = run(
-        &mut link,
-        ImapMailboxSelect::new(Mailbox::Inbox, Default::default()),
-    );
+    let select = imap_mailbox_select(IO, H, Mailbox::Inbox, Default::default());
+    let selected = client.run(&mut link, select);
     assert_eq!(Some(18), selected.data.exists);
 
     let set: SequenceSet = "12".try_into().unwrap();
     let items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Flags]);
-    let fetched = run(
-        &mut link,
-        ImapMessageFetch::new(set, items, Default::default()),
-    );
+    let fetch = imap_message_fetch(IO, H, set, items, Default::default());
+    let fetched = client.run(&mut link, fetch);
     assert_eq!(1, fetched.data.len());
 
-    let appended = run(
-        &mut link,
-        ImapMessageAppend::new(
-            Mailbox::Inbox,
-            b"Subject: hi\r\n\r\nhello\r\n".to_vec(),
-            Default::default(),
-        ),
-    );
+    let message = b"Subject: hi\r\n\r\nhello\r\n";
+    let append = imap_message_append(IO, H, Mailbox::Inbox, message, Default::default());
+    let appended = client.run(&mut link, append);
     assert_eq!(Some((38505, 3955)), appended.1);
 
     let opts = ImapMessageAppendOptions {
         non_sync: true,
         ..Default::default()
     };
-    run(
-        &mut link,
-        ImapMessageAppend::new(Mailbox::Inbox, b"x\r\n".to_vec(), opts),
-    );
+    let append = imap_message_append(IO, H, Mailbox::Inbox, b"x\r\n", opts);
+    client.run(&mut link, append);
 
-    run(&mut link, ImapLogout::new());
+    client.run(&mut link, imap_logout(IO, H));
     assert!(link.closed);
     assert_eq!(vec!["SELECT", "FETCH", "APPEND", "APPEND"], link.commands);
 }
@@ -643,64 +884,45 @@ fn client_coroutines_against_the_server() {
 #[test]
 fn client_literal_login_against_the_server() {
     let mut link = Link::plain();
+    let mut client = Client::new();
     link.written = link.greeting.clone().into_bytes();
-    run(&mut link, ImapGreetingGet::new(Default::default()));
+    client.run(&mut link, imap_greeting_get(IO, H, Default::default()));
 
-    run(
-        &mut link,
-        ImapLogin::new("alice", "pässwörd", Default::default()).unwrap(),
-    );
+    let login = imap_login(IO, H, "alice", "pässwörd", Default::default());
+    client.run(&mut link, login);
     assert_eq!(&ImapServerState::Authenticated, link.server.state());
 }
 
+/// The server pushes one EXISTS with its continuation request: the IDLE
+/// hands it over, the host then interrupts the wait, and DONE ends the
+/// IDLE.
 #[cfg(feature = "client")]
 #[test]
 fn client_idle_against_the_server() {
     let mut link = Link::plain();
+    let mut client = Client::new();
     link.idle_push = vec!["* 19 EXISTS\r\n"];
     link.written = link.greeting.clone().into_bytes();
-    run(&mut link, ImapGreetingGet::new(Default::default()));
+    client.run(&mut link, imap_greeting_get(IO, H, Default::default()));
 
     let opts = ImapAuthPlainOptions {
         initial_request: true,
         ..Default::default()
     };
-    run(
+    client.run(
         &mut link,
-        ImapAuthPlain::new(None::<&str>, "alice", "pencil", opts),
+        imap_auth_plain(IO, H, None, "alice", "pencil", opts),
     );
-    run(
-        &mut link,
-        ImapMailboxSelect::new(Mailbox::Inbox, Default::default()),
-    );
+    let select = imap_mailbox_select(IO, H, Mailbox::Inbox, Default::default());
+    client.run(&mut link, select);
 
-    let done = Arc::new(AtomicBool::new(false));
-    let mut idle = ImapIdle::new(done.clone(), Default::default());
-    let mut fragmentizer = Fragmentizer::new(1024 * 1024);
-    let mut input: Option<Vec<u8>> = None;
-    let mut events = 0;
+    let idle = async {
+        let idling = imap_idle(IO, H, Default::default()).await?;
+        imap_idle_done(IO, H, idling).await
+    };
+    let done = client.run(&mut link, idle);
 
-    loop {
-        match idle.resume(&mut fragmentizer, input.take().as_deref()) {
-            ImapCoroutineState::Complete(out) => {
-                out.expect("idle succeeds");
-                break;
-            }
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsTag) => input = Some(b"T9".to_vec()),
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsWrite(bytes)) => {
-                link.feed(Some(&bytes))
-            }
-            ImapCoroutineState::Yielded(ImapIdleYield::WantsRead) => {
-                assert!(!link.written.is_empty(), "client waits on a silent server");
-                input = Some(std::mem::take(&mut link.written));
-            }
-            ImapCoroutineState::Yielded(ImapIdleYield::Event(event)) => {
-                events += event.data.len();
-                done.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-
-    assert_eq!(1, events);
+    assert!(done.is_empty());
+    assert_eq!(1, client.events);
     assert_eq!(vec!["idle", "idle done"], link.events);
 }

@@ -1,9 +1,12 @@
+//! # RFC 3501
+//!
 //! IMAP4rev1 base protocol.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc3501>
 
 pub mod append;
 pub mod append_stream;
+pub mod authenticate;
 pub mod capability;
 pub mod check;
 pub mod close;

@@ -1,13 +1,18 @@
+//! # Streamed FETCH
+//!
 //! IMAP FETCH body-stream coroutine: fetches one message body and streams
 //! it straight to the caller's sink instead of buffering it whole.
 //!
 //! Targets a single sequence number or UID and requests `BODY.PEEK[]` only
-//! (peek so syncing does not set `\Seen`). The body literal bypasses the
-//! [`Fragmentizer`] entirely: the coroutine feeds it the framing lines one
-//! at a time, hands the announced octets to the caller via
-//! [`ImapMessageFetchStreamYield::BodyChunk`] /
-//! [`ImapMessageFetchStreamYield::WantsStream`], then resumes line parsing
-//! for the tagged response.
+//! (peek so syncing does not set `\Seen`). The response lines around the
+//! body are read one by one; the body literal never goes through the
+//! codec: the octets already read come to the host as an
+//! [`ImapMessageBodyChunk`], and the rest as an [`ImapMessageBodyStream`],
+//! which the host moves from the stream straight to its sink. Line
+//! reading then resumes for the tagged response.
+//!
+//! These two requests are not in [`Imap`](crate::coroutine::Imap): the
+//! host runs the coroutine over a vocabulary of its own holding them.
 //!
 //! # Example
 //!
@@ -16,142 +21,358 @@
 //! use std::{
 //!     io::{self, Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//!     vocab,
+//! };
 //! use io_imap::{
-//!     codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-//!     coroutine::{ImapCoroutine, ImapCoroutineState},
 //!     rfc3501::fetch_stream::{
-//!         ImapMessageFetchStream, ImapMessageFetchStreamOptions,
-//!         ImapMessageFetchStreamYield,
+//!         ImapMessageBodyChunk, ImapMessageBodyStream,
+//!         ImapMessageFetchStreamOptions, imap_message_fetch_stream,
 //!     },
 //! };
-//!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, IMAP-authenticated)
-//! let mut stream = TcpStream::connect("localhost:143").unwrap();
-//!
-//! let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-//! let mut buf = [0u8; 4096];
-//! let mut sink = Vec::new();
-//!
-//! let id = NonZeroU32::new(42).unwrap();
-//! let opts = ImapMessageFetchStreamOptions {
-//!     uid: true,
-//!     ..Default::default()
+//! use io_net::{
+//!     NetAnswer, NetError, NetRead, NetReadParams, NetWrite, NetWriteParams,
 //! };
-//! let mut coroutine = ImapMessageFetchStream::new(id, opts);
-//! let mut tags = TagGenerator::new();
-//! let mut tag;
-//! let mut arg = None;
 //!
-//! loop {
-//!     match coroutine.resume(&mut fragmentizer, arg.take()) {
-//!         ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsTag) => {
-//!             tag = tags.generate();
-//!             arg = Some(tag.as_ref().as_bytes());
-//!         }
-//!         ImapCoroutineState::Yielded(
-//!             ImapMessageFetchStreamYield::WantsWrite(bytes),
-//!         ) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(
-//!             ImapMessageFetchStreamYield::WantsRead,
-//!         ) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ImapCoroutineState::Yielded(
-//!             ImapMessageFetchStreamYield::BodyChunk(bytes),
-//!         ) => {
-//!             sink.write_all(&bytes).unwrap();
-//!         }
-//!         ImapCoroutineState::Yielded(
-//!             ImapMessageFetchStreamYield::WantsStream { len },
-//!         ) => {
-//!             let mut body = (&mut stream).take(len as u64);
-//!             io::copy(&mut body, &mut sink).unwrap();
-//!         }
-//!         ImapCoroutineState::Complete(Ok(())) => break,
-//!         ImapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! vocab! {
+//!     App, AppYield, AppOutput {
+//!         Read(NetRead),
+//!         Write(NetWrite),
+//!         Random(io_random::RandomBytes),
+//!         Chunk(ImapMessageBodyChunk),
+//!         Stream(ImapMessageBodyStream),
 //!     }
 //! }
 //!
-//! println!("fetched {} body octets", sink.len());
+//! fn main() {
+//!     let mut stream = TcpStream::connect("localhost:143").unwrap();
+//!     let mut sink = Vec::new();
+//!
+//!     let id = NonZeroU32::new(42).unwrap();
+//!     let opts = ImapMessageFetchStreamOptions {
+//!         uid: true,
+//!         ..Default::default()
+//!     };
+//!     let coroutine = pin!(imap_message_fetch_stream(
+//!         Io::<App>::new(),
+//!         Handle(0),
+//!         id,
+//!         opts
+//!     ));
+//!     let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//!     let mut pump = Pump::<App, _, _>::new(coroutine, buffer);
+//!
+//!     let output = loop {
+//!         match pump.resume() {
+//!             PumpState::Yielded {
+//!                 request,
+//!                 mut answer,
+//!             } => match request {
+//!                 AppYield::Random(len) => {
+//!                     let mut bytes = vec![0; len];
+//!                     getrandom::fill(&mut bytes).unwrap();
+//!                     answer.reply(AppOutput::Random(Ok(bytes)));
+//!                 }
+//!                 AppYield::Write(NetWriteParams { bytes, .. }) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(AppOutput::Write(Ok(())));
+//!                 }
+//!                 AppYield::Read(NetReadParams { handle, .. }) => {
+//!                     let n = stream
+//!                         .read(answer.spare(handle).unwrap())
+//!                         .unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 AppYield::Chunk(bytes) => {
+//!                     sink.write_all(&bytes).unwrap();
+//!                     answer.reply(AppOutput::Chunk(Ok(())));
+//!                 }
+//!                 AppYield::Stream((_, len)) => {
+//!                     let len = u64::from(len);
+//!                     let n = io::copy(
+//!                         &mut (&mut stream).take(len),
+//!                         &mut sink,
+//!                     )
+//!                     .unwrap();
+//!                     let reply = if n == len {
+//!                         Ok(())
+//!                     } else {
+//!                         Err(NetError::Eof)
+//!                     };
+//!                     answer.reply(AppOutput::Stream(reply));
+//!                 }
+//!             },
+//!             PumpState::Complete(output) => break output,
+//!         }
+//!     };
+//!
+//!     output.unwrap();
+//!     println!("fetched {} body octets", sink.len());
+//! }
 //! ```
 
-use core::{fmt, mem, num::NonZeroU32};
+use core::{error::Error, fmt, num::NonZeroU32};
 
-use alloc::{string::String, string::ToString, vec, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use imap_codec::{
     CommandCodec, ResponseCodec,
     encode::Encoder,
-    fragmentizer::{FragmentInfo, Fragmentizer},
     imap_types::{
-        IntoStatic,
         command::{Command, CommandBody},
         core::Tag,
-        error::ValidationError,
         fetch::{MacroOrMessageDataItemNames, MessageDataItemName},
         response::{StatusKind, Tagged},
         sequence::{SeqOrUid, SequenceSet},
+        utils::escape_byte_string,
     },
 };
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError};
+use io_random::RandomError;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::{ImapIo, imap_tag_next},
     rfc3501::fetch_stream_batch::DEFAULT_MAX_LITERAL_LEN,
-    send::{ImapCompletion, ImapStatusError, decode_completion},
+    send::{ImapCompletion, ImapStatusError, decode_completion, literal_len},
 };
 
+/// Longest response line accepted around the bodies, in octets.
+pub(crate) const MAX_LINE_LEN: usize = 1024 * 1024;
+
 /// Failure causes during the IMAP FETCH body-stream flow.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ImapMessageFetchStreamError {
     /// The server rejected the command with a NO response.
-    #[error("IMAP FETCH failed: NO {0}")]
     No(ImapStatusError),
     /// The server rejected the command with a BAD response.
-    #[error("IMAP FETCH failed: BAD {0}")]
     Bad(ImapStatusError),
     /// The server closed the session with an untagged BYE.
-    #[error("IMAP FETCH failed: BYE {0}")]
     Bye(String),
     /// The exchange ended without a tagged response from the server.
-    #[error("IMAP FETCH failed: server did not return a tagged response")]
     MissingTagged,
-    /// The caller resumed a `WantsTag` without a tag.
-    #[error("IMAP FETCH failed: missing command tag")]
-    MissingTag,
-    /// The caller resumed a `WantsTag` with bytes that are not a valid
-    /// IMAP tag.
-    #[error("IMAP FETCH failed: invalid command tag")]
-    InvalidTag(#[source] ValidationError),
     /// The socket reached EOF before the declared body octets were all
     /// streamed.
-    #[error("IMAP FETCH failed: stream ended before the declared body length")]
     ShortBody,
     /// A literal announcement appeared in the response trailer, where
     /// only plain lines are expected.
-    #[error("IMAP FETCH failed: unexpected literal in response trailer")]
     UnexpectedLiteral,
     /// A response line ran past the given number of octets.
-    #[error("IMAP FETCH failed: response line longer than {0} octets")]
     LineTooLong(usize),
     /// The body announced more octets than its declared size or the
     /// [`max_literal_len`](ImapMessageFetchStreamOptions::max_literal_len).
-    #[error("IMAP FETCH failed: body announces {len} octets, over {max}")]
     LiteralTooLong {
         /// The announced body length.
         len: u32,
         /// The largest length accepted for this body.
         max: u32,
     },
+    /// The host failed a request: a read, a write, or a body request
+    /// its sink failed.
+    ///
+    /// The stream is then mid-exchange: close it.
+    Net(NetError),
+    /// The host gave no random octets for the tag of the command, which
+    /// was then never sent.
+    Random(RandomError),
 }
 
-/// Options for [`ImapMessageFetchStream::new`].
+impl ImapMessageFetchStreamError {
+    /// The status of the NO or BAD that refused the command.
+    pub(crate) fn status(&self) -> Option<&ImapStatusError> {
+        match self {
+            Self::No(status) | Self::Bad(status) => Some(status),
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UnexpectedLiteral
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::Net(_)
+            | Self::Random(_) => None,
+        }
+    }
+
+    /// Whether the stream is left closed or inside a response: every
+    /// failure but a NO, a BAD or a tag never drawn.
+    pub(crate) fn ends_session(&self) -> bool {
+        match self {
+            Self::No(_) | Self::Bad(_) | Self::Random(_) => false,
+            Self::Bye(_)
+            | Self::MissingTagged
+            | Self::ShortBody
+            | Self::UnexpectedLiteral
+            | Self::LineTooLong(_)
+            | Self::LiteralTooLong { .. }
+            | Self::Net(_) => true,
+        }
+    }
+}
+
+impl fmt::Display for ImapMessageFetchStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::No(status) => write!(f, "IMAP FETCH failed: NO {status}"),
+            Self::Bad(status) => write!(f, "IMAP FETCH failed: BAD {status}"),
+            Self::Bye(text) => write!(f, "IMAP FETCH failed: BYE {text}"),
+            Self::MissingTagged => {
+                f.write_str("IMAP FETCH failed: server did not return a tagged response")
+            }
+            Self::ShortBody => {
+                f.write_str("IMAP FETCH failed: stream ended before the declared body length")
+            }
+            Self::UnexpectedLiteral => {
+                f.write_str("IMAP FETCH failed: unexpected literal in response trailer")
+            }
+            Self::LineTooLong(len) => write!(
+                f,
+                "IMAP FETCH failed: response line longer than {len} octets"
+            ),
+            Self::LiteralTooLong { len, max } => write!(
+                f,
+                "IMAP FETCH failed: body announces {len} octets, over {max}"
+            ),
+            Self::Net(_) | Self::Random(_) => f.write_str("IMAP FETCH failed"),
+        }
+    }
+}
+
+impl Error for ImapMessageFetchStreamError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            Self::Random(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ImapFetchBodyError> for ImapMessageFetchStreamError {
+    fn from(err: ImapFetchBodyError) -> Self {
+        match err {
+            ImapFetchBodyError::No(status) => Self::No(status),
+            ImapFetchBodyError::Bad(status) => Self::Bad(status),
+            ImapFetchBodyError::Bye(text) => Self::Bye(text),
+            ImapFetchBodyError::MissingTagged => Self::MissingTagged,
+            ImapFetchBodyError::ShortBody => Self::ShortBody,
+            ImapFetchBodyError::LineTooLong(max) => Self::LineTooLong(max),
+            ImapFetchBodyError::Net(err) => Self::Net(err),
+            ImapFetchBodyError::Random(err) => Self::Random(err),
+        }
+    }
+}
+
+/// What fails a FETCH body stream, before each coroutine names it.
+pub(crate) enum ImapFetchBodyError {
+    No(ImapStatusError),
+    Bad(ImapStatusError),
+    Bye(String),
+    MissingTagged,
+    ShortBody,
+    LineTooLong(usize),
+    Net(NetError),
+    Random(RandomError),
+}
+
+/// Declares requests answered with `Result<(), NetError>`, routed to the
+/// [`body`](crate::body) slot: a host fails one with
+/// [`Answer::fail`](io_free::pump::Answer::fail), and a layer forwards it
+/// as is.
+macro_rules! imap_body_request {
+    ($($(#[$doc:meta])* $name:ident($params:ty);)*) => {
+        $(
+            $(#[$doc])*
+            pub enum $name {}
+
+            impl ::io_free::vocab::Request for $name {
+                type Params = $params;
+                type Output<'a> = ::core::result::Result<(), ::io_net::NetError>;
+            }
+
+            impl ::io_free::slot::Route for $name {
+                type Slot = $crate::body::ImapMessageBody;
+            }
+
+            impl ::io_free::vocab::Fallible for $name {
+                type Error = ::io_net::NetError;
+
+                fn fail<'a>(err: ::io_net::NetError) -> Self::Output<'a> {
+                    ::core::result::Result::Err(err)
+                }
+            }
+
+            impl ::io_free::forward::Forward for $name {
+                fn forward<V, W, B>(
+                    io: ::io_free::io::Io<V>,
+                    ask: $params,
+                    answer: ::io_free::pump::Answer<'_, W, B>,
+                ) -> impl ::core::future::Future<Output = ()>
+                where
+                    V: ::io_free::vocab::Yields<Self>,
+                    W: ::io_free::vocab::Yields<Self>,
+                    B: ::io_free::buffer::HostBuffers,
+                {
+                    ::io_free::forward::owned::<Self, _, _, _, _>(io, ask, answer)
+                }
+            }
+        )*
+    };
+}
+
+pub(crate) use imap_body_request;
+
+imap_body_request! {
+    /// Hands the host body octets the coroutine read past the line
+    /// announcing the body, for its sink.
+    ///
+    /// They are consumed from the host's read buffer: the host writes
+    /// them to its sink and replies `Ok(())`, or fails the request when
+    /// its sink fails, which fails the coroutine with the network error
+    /// variant, the stream left mid-response.
+    ImapMessageBodyChunk(Vec<u8>);
+
+    /// Asks the host to move the next `len` octets of the stream `handle`
+    /// straight to its sink.
+    ///
+    /// The coroutine consumed every octet of the body the read buffer
+    /// held (handed over as [`ImapMessageBodyChunk`]), so that buffer
+    /// holds nothing of the rest: the host reads exactly `len` octets
+    /// off the stream, not one more, since what follows belongs to the
+    /// response. A host answering it below a layer that holds some of
+    /// the stream's octets unread in a buffer of its own moves those
+    /// first.
+    ///
+    /// The host replies `Ok(())` once `len` octets moved, or
+    /// `Err(NetError::Eof)` when the stream ends first, which fails the
+    /// coroutine as a short body; it fails the request with the error of
+    /// its sink or of the stream otherwise.
+    ImapMessageBodyStream((Handle, u32));
+}
+
+/// What a FETCH body stream asks: a command's, plus the body chunks and
+/// streams.
+pub trait ImapMessageFetchStreamIo:
+    ImapIo + Yields<ImapMessageBodyChunk> + Yields<ImapMessageBodyStream>
+{
+}
+
+impl<V: ImapIo + Yields<ImapMessageBodyChunk> + Yields<ImapMessageBodyStream>>
+    ImapMessageFetchStreamIo for V
+{
+}
+
+/// Options for [`imap_message_fetch_stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImapMessageFetchStreamOptions {
     /// Sends `UID FETCH` instead of `FETCH`.
@@ -176,680 +397,197 @@ impl Default for ImapMessageFetchStreamOptions {
     }
 }
 
-/// Yield variants from the FETCH body-stream coroutine.
-#[derive(Debug)]
-pub enum ImapMessageFetchStreamYield {
-    /// The caller resumes with the tag of the FETCH command.
-    WantsTag,
-    /// The caller reads from its stream and resumes with the bytes.
-    WantsRead,
-    /// The caller writes the given bytes to its stream and resumes.
-    WantsWrite(Vec<u8>),
-    /// Body octets the coroutine already read past the header line; the
-    /// caller writes them to its sink.
-    BodyChunk(Vec<u8>),
-    /// Read exactly `len` octets off the socket straight into the sink;
-    /// resume with `None` on success or `Some(&[])` if the socket ran short.
-    WantsStream {
-        /// Number of body octets left to stream.
-        len: u32,
-    },
-}
+/// Streams the `BODY.PEEK[]` of message `id` to the host's sink.
+///
+/// Completes on the tagged response of the command: a missing id
+/// completes with no body streamed. The octets read past that response
+/// stay unread in the host's buffer, for the next exchange.
+pub async fn imap_message_fetch_stream<V: ImapMessageFetchStreamIo>(
+    io: Io<V>,
+    handle: Handle,
+    id: NonZeroU32,
+    opts: ImapMessageFetchStreamOptions,
+) -> Result<(), ImapMessageFetchStreamError> {
+    let body = CommandBody::Fetch {
+        sequence_set: SequenceSet::from(SeqOrUid::from(id)),
+        macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+            MessageDataItemName::BodyExt {
+                section: None,
+                partial: None,
+                peek: true,
+            },
+        ]),
+        uid: opts.uid,
+        modifiers: Vec::new(),
+    };
 
-/// Longest response line accepted around the body, in octets.
-const MAX_LINE_LEN: usize = 1024 * 1024;
+    trace!("send IMAP command {body:?}");
 
-/// I/O-free IMAP FETCH coroutine streaming one message body.
-pub struct ImapMessageFetchStream {
-    state: State,
-    body: Option<CommandBody<'static>>,
-    tag_requested: bool,
-    tag: Option<Tag<'static>>,
-    pending: Vec<u8>,
-    scanned: usize,
-    remaining: u32,
-    stream_pending: bool,
-    codec: ResponseCodec,
-    max_literal_len: u32,
-}
+    let max = match opts.size {
+        Some(size) => size.min(opts.max_literal_len),
+        None => opts.max_literal_len,
+    };
 
-impl ImapMessageFetchStream {
-    /// Builds a FETCH coroutine streaming the `BODY.PEEK[]` of message
-    /// `id`.
-    pub fn new(id: NonZeroU32, opts: ImapMessageFetchStreamOptions) -> Self {
-        let body = CommandBody::Fetch {
-            sequence_set: SequenceSet::from(SeqOrUid::from(id)),
-            macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(vec![
-                MessageDataItemName::BodyExt {
-                    section: None,
-                    partial: None,
-                    peek: true,
-                },
-            ]),
-            uid: opts.uid,
-            modifiers: Vec::new(),
-        };
+    let tag = fetch_send(io, handle, body).await?;
+    let mut streamed = false;
 
-        trace!("send IMAP command {body:?}");
-
-        let max_literal_len = match opts.size {
-            Some(size) => size.min(opts.max_literal_len),
-            None => opts.max_literal_len,
-        };
-
-        Self {
-            state: State::SendCommand,
-            body: Some(body),
-            tag_requested: false,
-            tag: None,
-            pending: Vec::new(),
-            scanned: 0,
-            remaining: 0,
-            stream_pending: false,
-            codec: ResponseCodec::new(),
-            max_literal_len,
+    while let Some((_, len)) = fetch_next(io, handle, &tag).await? {
+        if streamed {
+            return Err(ImapMessageFetchStreamError::UnexpectedLiteral);
         }
+
+        let len = literal_max(len, max)
+            .map_err(|len| ImapMessageFetchStreamError::LiteralTooLong { len, max })?;
+
+        fetch_body(io, handle, len).await?;
+        streamed = true;
     }
+
+    Ok(())
 }
 
-impl ImapCoroutine for ImapMessageFetchStream {
-    type Yield = ImapMessageFetchStreamYield;
-    type Return = Result<(), ImapMessageFetchStreamError>;
+/// Asks the tag of the FETCH `body`, writes it, and gives the tag back.
+pub(crate) async fn fetch_send<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    body: CommandBody<'_>,
+) -> Result<Tag<'static>, ImapFetchBodyError> {
+    let tag = imap_tag_next(io)
+        .await
+        .map_err(ImapFetchBodyError::Random)?;
 
-    fn resume(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-        mut arg: Option<&[u8]>,
-    ) -> ImapCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match self.state {
-                State::SendCommand => match arg.take() {
-                    Some(bytes) => {
-                        let tag = match Tag::try_from(bytes) {
-                            Ok(tag) => tag.into_static(),
-                            Err(err) => {
-                                let err = ImapMessageFetchStreamError::InvalidTag(err);
-                                return ImapCoroutineState::Complete(Err(err));
-                            }
-                        };
+    let command = Command {
+        tag: tag.clone(),
+        body,
+    };
+    let bytes = CommandCodec::new().encode(&command).dump();
 
-                        self.tag = Some(tag.clone());
+    io.write_owned(handle, bytes)
+        .await
+        .map_err(ImapFetchBodyError::Net)?;
 
-                        let body = self.body.take().expect("command tagged once");
-                        let command = CommandCodec::new().encode(&Command { tag, body }).dump();
+    Ok(tag)
+}
 
-                        self.state = State::Header;
-                        debug!("{}", self.state);
+/// Reads lines up to the next one announcing a body literal, given with
+/// the octets it announces, or up to the completion of the command
+/// tagged `tag`, `None` for an OK.
+///
+/// Every other line is skipped: the `)` closing a body, untagged data,
+/// the completion of another command.
+pub(crate) async fn fetch_next<V: ImapIo>(
+    io: Io<V>,
+    handle: Handle,
+    tag: &Tag<'_>,
+) -> Result<Option<(Vec<u8>, usize)>, ImapFetchBodyError> {
+    let codec = ResponseCodec::new();
 
-                        let yielded = ImapMessageFetchStreamYield::WantsWrite(command);
-                        return ImapCoroutineState::Yielded(yielded);
-                    }
-                    None if self.tag_requested => {
-                        let err = ImapMessageFetchStreamError::MissingTag;
-                        return ImapCoroutineState::Complete(Err(err));
-                    }
-                    None => {
-                        self.tag_requested = true;
-                        return ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsTag);
-                    }
-                },
-                State::Header => {
-                    if let Some(bytes) = arg.take() {
-                        if bytes.is_empty() {
-                            let err = ImapMessageFetchStreamError::MissingTagged;
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                        self.pending.extend_from_slice(bytes);
-                    }
+    loop {
+        let line = line_read(io, handle).await?;
 
-                    loop {
-                        let line = match self.next_line() {
-                            Ok(Some(line)) => line,
-                            Ok(None) => {
-                                return ImapCoroutineState::Yielded(
-                                    ImapMessageFetchStreamYield::WantsRead,
-                                );
-                            }
-                            Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                        };
-                        fragmentizer.enqueue_bytes(&line);
+        if let Some(len) = literal_len(&line) {
+            debug!("read fetch body header announcing {len} octets");
+            return Ok(Some((line, len)));
+        }
 
-                        match fragmentizer.progress() {
-                            // NOTE: the FETCH line announces the body literal:
-                            // take its length and stream the body next.
-                            Some(FragmentInfo::Line {
-                                announcement: Some(announcement),
-                                ..
-                            }) => {
-                                if announcement.length > self.max_literal_len {
-                                    let err = ImapMessageFetchStreamError::LiteralTooLong {
-                                        len: announcement.length,
-                                        max: self.max_literal_len,
-                                    };
-                                    return ImapCoroutineState::Complete(Err(err));
-                                }
-
-                                self.remaining = announcement.length;
-                                self.state = State::Stream;
-                                debug!("{}", self.state);
-                                break;
-                            }
-                            // NOTE: a complete line without literal: a tagged
-                            // status (FETCH of a missing id returns OK with no
-                            // body), a BYE, or an untagged response we ignore.
-                            Some(FragmentInfo::Line {
-                                announcement: None, ..
-                            }) => {
-                                if let Some(result) = self.decode_terminal(fragmentizer) {
-                                    return result;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                State::Stream => {
-                    if self.remaining == 0 {
-                        // NOTE: drop the bypassed literal and resume line
-                        // parsing for the response trailer.
-                        fragmentizer.skip_message();
-                        self.state = State::Trailer;
-                        debug!("{}", self.state);
-                        continue;
-                    }
-
-                    if !self.pending.is_empty() {
-                        let take = (self.remaining as usize).min(self.pending.len());
-                        let chunk: Vec<u8> = self.pending.drain(..take).collect();
-                        self.remaining -= take as u32;
-                        return ImapCoroutineState::Yielded(
-                            ImapMessageFetchStreamYield::BodyChunk(chunk),
-                        );
-                    }
-
-                    if self.stream_pending {
-                        self.stream_pending = false;
-                        if matches!(arg.take(), Some(&[])) {
-                            let err = ImapMessageFetchStreamError::ShortBody;
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                        self.remaining = 0;
-                        continue;
-                    }
-
-                    self.stream_pending = true;
-                    return ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsStream {
-                        len: self.remaining,
-                    });
-                }
-                State::Trailer => {
-                    if let Some(bytes) = arg.take() {
-                        if bytes.is_empty() {
-                            let err = ImapMessageFetchStreamError::MissingTagged;
-                            return ImapCoroutineState::Complete(Err(err));
-                        }
-                        self.pending.extend_from_slice(bytes);
-                    }
-
-                    loop {
-                        let line = match self.next_line() {
-                            Ok(Some(line)) => line,
-                            Ok(None) => {
-                                return ImapCoroutineState::Yielded(
-                                    ImapMessageFetchStreamYield::WantsRead,
-                                );
-                            }
-                            Err(err) => return ImapCoroutineState::Complete(Err(err)),
-                        };
-                        fragmentizer.enqueue_bytes(&line);
-
-                        match fragmentizer.progress() {
-                            Some(FragmentInfo::Line {
-                                announcement: Some(_),
-                                ..
-                            }) => {
-                                let err = ImapMessageFetchStreamError::UnexpectedLiteral;
-                                return ImapCoroutineState::Complete(Err(err));
-                            }
-                            // NOTE: the literal close `)` and any other
-                            // untagged line are skipped; only the tagged
-                            // status and BYE terminate.
-                            Some(FragmentInfo::Line {
-                                announcement: None, ..
-                            }) => {
-                                if let Some(result) = self.decode_terminal(fragmentizer) {
-                                    return result;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+        match decode_completion(&codec, &line, tag) {
+            None => continue,
+            Some(ImapCompletion::Tagged(Tagged { body, .. })) => {
+                return match body.kind {
+                    StatusKind::Ok => Ok(None),
+                    StatusKind::No => Err(ImapFetchBodyError::No(body.into())),
+                    StatusKind::Bad => Err(ImapFetchBodyError::Bad(body.into())),
+                };
+            }
+            Some(ImapCompletion::Bye(bye)) => {
+                return Err(ImapFetchBodyError::Bye(bye.text.to_string()));
             }
         }
     }
 }
 
-impl ImapMessageFetchStream {
-    /// Takes the next complete line off the pending octets, `None` when
-    /// more must be read.
-    ///
-    /// Only the octets not yet scanned are searched, and a line is capped,
-    /// so an endless line costs neither quadratic time nor unbounded memory.
-    fn next_line(&mut self) -> Result<Option<Vec<u8>>, ImapMessageFetchStreamError> {
-        let unscanned = &self.pending[self.scanned..];
+/// The announced `len` as a body length, or as the error's length when
+/// it is over `max`.
+pub(crate) fn literal_max(len: usize, max: u32) -> Result<u32, u32> {
+    match u32::try_from(len) {
+        Ok(len) if len <= max => Ok(len),
+        Ok(len) => Err(len),
+        Err(_) => Err(u32::MAX),
+    }
+}
 
-        let Some(pos) = unscanned.iter().position(|&b| b == b'\n') else {
-            self.scanned = self.pending.len();
+/// Streams the `len` octets of a body: those the read buffer holds as one
+/// chunk, consumed there, then the rest straight off the stream.
+pub(crate) async fn fetch_body<V: ImapMessageFetchStreamIo>(
+    io: Io<V>,
+    handle: Handle,
+    len: u32,
+) -> Result<(), ImapFetchBodyError> {
+    let chunk = io.peek(handle, |mut view| {
+        let data = view.data();
+        let n = data.len().min(len as usize);
+        view.consume(n);
+        data[..n].to_vec()
+    });
+    let chunk = chunk.await;
+    let left = len - chunk.len() as u32;
 
-            if self.scanned > MAX_LINE_LEN {
-                return Err(ImapMessageFetchStreamError::LineTooLong(MAX_LINE_LEN));
+    if !chunk.is_empty() {
+        let chunk = io.r#yield::<ImapMessageBodyChunk, _, _>(chunk, |reply| reply);
+        chunk.await.map_err(ImapFetchBodyError::Net)?;
+    }
+
+    if left == 0 {
+        return Ok(());
+    }
+
+    debug!("stream {left} fetch body octets");
+    let stream = io.r#yield::<ImapMessageBodyStream, _, _>((handle, left), |reply| reply);
+
+    match stream.await {
+        Ok(()) => Ok(()),
+        Err(NetError::Eof) => Err(ImapFetchBodyError::ShortBody),
+        Err(err) => Err(ImapFetchBodyError::Net(err)),
+    }
+}
+
+/// Reads and consumes the next line, its LF included, capped at
+/// [`MAX_LINE_LEN`] octets.
+///
+/// The search resumes where the last read left it, so an endless line
+/// costs neither quadratic time nor unbounded memory.
+async fn line_read<V: ImapIo>(io: Io<V>, handle: Handle) -> Result<Vec<u8>, ImapFetchBodyError> {
+    let mut searched = 0;
+
+    let read = io.read_until(handle, |mut view| {
+        let data = view.data();
+        let fresh = data.get(searched..).unwrap_or_default();
+
+        let Some(rel) = fresh.iter().position(|byte| *byte == b'\n') else {
+            searched = data.len();
+
+            if searched > MAX_LINE_LEN {
+                return Some(Err(ImapFetchBodyError::LineTooLong(MAX_LINE_LEN)));
             }
 
-            return Ok(None);
+            return None;
         };
 
-        let nl = self.scanned + pos;
-        self.scanned = 0;
+        let nl = searched + rel;
 
         if nl >= MAX_LINE_LEN {
-            return Err(ImapMessageFetchStreamError::LineTooLong(MAX_LINE_LEN));
+            return Some(Err(ImapFetchBodyError::LineTooLong(MAX_LINE_LEN)));
         }
 
-        Ok(Some(self.pending.drain(..=nl).collect()))
-    }
-
-    /// Decodes the completed message in `fragmentizer`.
-    ///
-    /// Returns `Some` for the tagged status of the command or a BYE;
-    /// `None` for the lines to skip (the literal close `)`, untagged
-    /// data, the completion of another command).
-    fn decode_terminal(
-        &mut self,
-        fragmentizer: &mut Fragmentizer,
-    ) -> Option<
-        ImapCoroutineState<ImapMessageFetchStreamYield, Result<(), ImapMessageFetchStreamError>>,
-    > {
-        let result = match decode_completion(fragmentizer, &self.codec, self.tag.as_ref()?)? {
-            ImapCompletion::Tagged(Tagged { body, .. }) => match body.kind {
-                StatusKind::Ok => Ok(()),
-                StatusKind::No => Err(ImapMessageFetchStreamError::No(body.into())),
-                StatusKind::Bad => Err(ImapMessageFetchStreamError::Bad(body.into())),
-            },
-            ImapCompletion::Bye(bye) => Err(ImapMessageFetchStreamError::Bye(bye.text.to_string())),
-        };
-
-        // NOTE: what was read past the end belongs to the next exchange.
-        fragmentizer.enqueue_bytes(&mem::take(&mut self.pending));
-
-        Some(ImapCoroutineState::Complete(result))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum State {
-    SendCommand,
-    Header,
-    Stream,
-    Trailer,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SendCommand => f.write_str("send fetch command"),
-            Self::Header => f.write_str("parse fetch header"),
-            Self::Stream => f.write_str("stream body"),
-            Self::Trailer => f.write_str("parse fetch trailer"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::str;
-
-    use alloc::{borrow::ToOwned, format};
-
-    use imap_codec::imap_types::response::Code;
-
-    use crate::rfc3501::fetch_stream::*;
-
-    #[test]
-    fn streams_body_in_one_read() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&cmd).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("UID FETCH 1 BODY.PEEK[]"));
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        // NOTE: header, whole body and trailer arrive together.
-        let reply = format!("* 1 FETCH (BODY[] {{5}}\r\nhello)\r\n{tag} OK FETCH completed\r\n");
-        let chunk = expect_body_chunk(&mut cor, &mut frag, Some(reply.as_bytes()));
-        assert_eq!(chunk, b"hello");
-
-        // NOTE: no socket bytes left to stream; the trailer completes
-        // from pending.
-        expect_complete_ok(&mut cor, &mut frag, None);
-    }
-
-    #[test]
-    fn streams_body_via_wants_stream() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(9).unwrap(), Default::default());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let line = str::from_utf8(&cmd).expect("utf8 command");
-        let tag = first_word(line).to_owned();
-        assert!(line.contains("FETCH 9 BODY.PEEK[]"));
-        assert!(!line.contains("UID"));
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        // NOTE: only the header line arrives: the body must be streamed.
-        let len = expect_wants_stream(&mut cor, &mut frag, Some(b"* 9 FETCH (BODY[] {12}\r\n"));
-        assert_eq!(len, 12);
-
-        // NOTE: the caller streamed all 12 octets: resume clean, then
-        // read the trailer.
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let reply = format!(")\r\n{tag} OK FETCH completed\r\n");
-        expect_complete_ok(&mut cor, &mut frag, Some(reply.as_bytes()));
-    }
-
-    #[test]
-    fn partial_body_in_header_read_chunks_then_streams() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&cmd).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        // NOTE: header line plus the first 3 of 5 body octets.
-        let chunk = expect_body_chunk(&mut cor, &mut frag, Some(b"* 1 FETCH (BODY[] {5}\r\nhel"));
-        assert_eq!(chunk, b"hel");
-
-        // NOTE: remaining 2 octets streamed off the socket.
-        let len = expect_wants_stream(&mut cor, &mut frag, None);
-        assert_eq!(len, 2);
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let reply = format!(")\r\n{tag} OK done\r\n");
-        expect_complete_ok(&mut cor, &mut frag, Some(reply.as_bytes()));
-    }
-
-    #[test]
-    fn missing_message_returns_ok_without_body() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(7).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&cmd).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        // NOTE: no untagged FETCH: the id did not exist.
-        let reply = format!("{tag} OK FETCH completed\r\n");
-        expect_complete_ok(&mut cor, &mut frag, Some(reply.as_bytes()));
-    }
-
-    #[test]
-    fn tagged_no_returns_no_error() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(7).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&cmd).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let reply = format!("{tag} NO [ALERT] mailbox not selected\r\n");
-        let err = expect_complete_err(&mut cor, &mut frag, Some(reply.as_bytes()));
-        let ImapMessageFetchStreamError::No(status) = err else {
-            panic!("expected ImapMessageFetchStreamError::No, got {err:?}");
-        };
-        assert_eq!(StatusKind::No, status.kind);
-        assert_eq!(Some(Code::Alert), status.code);
-        assert_eq!("mailbox not selected", status.text);
-    }
-
-    #[test]
-    fn short_stream_returns_short_body() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-        let _ = expect_wants_stream(&mut cor, &mut frag, Some(b"* 1 FETCH (BODY[] {12}\r\n"));
-
-        // NOTE: socket EOF mid-body: the caller signals a short read.
-        let err = expect_complete_err(&mut cor, &mut frag, Some(&[]));
-        assert!(matches!(err, ImapMessageFetchStreamError::ShortBody));
-    }
-
-    #[test]
-    fn endless_line_fails_past_the_cap() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-        let chunk = [b'x'; 64 * 1024];
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        for _ in 0..MAX_LINE_LEN / chunk.len() {
-            expect_wants_read(&mut cor, &mut frag, Some(&chunk));
-        }
-
-        let err = expect_complete_err(&mut cor, &mut frag, Some(&chunk));
-        assert!(matches!(
-            err,
-            ImapMessageFetchStreamError::LineTooLong(MAX_LINE_LEN)
-        ));
-    }
-
-    #[test]
-    fn line_split_across_reads_is_found() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let cmd = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        let tag = first_word(str::from_utf8(&cmd).expect("utf8 command")).to_owned();
-
-        expect_wants_read(&mut cor, &mut frag, None);
-        expect_wants_read(&mut cor, &mut frag, Some(b"* 1 FETCH (BO"));
-
-        let chunk = expect_body_chunk(&mut cor, &mut frag, Some(b"DY[] {2}\r\nhi"));
-        assert_eq!(chunk, b"hi");
-
-        expect_wants_read(&mut cor, &mut frag, None);
-        expect_wants_read(&mut cor, &mut frag, Some(b")\r\n"));
-
-        let reply = format!("{tag} OK done\r\n");
-        expect_complete_ok(&mut cor, &mut frag, Some(reply.as_bytes()));
-    }
-
-    #[test]
-    fn literal_over_max_fails() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let header = b"* 1 FETCH (BODY[] {4294967295}\r\n";
-        let err = expect_complete_err(&mut cor, &mut frag, Some(header));
-        let ImapMessageFetchStreamError::LiteralTooLong { len, max } = err else {
-            panic!("expected LiteralTooLong, got {err:?}");
-        };
-        assert_eq!((len, max), (4294967295, DEFAULT_MAX_LITERAL_LEN));
-    }
-
-    #[test]
-    fn foreign_completion_is_skipped() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-        expect_wants_read(&mut cor, &mut frag, Some(b"B9 OK stale\r\n"));
-
-        let err = expect_complete_err(&mut cor, &mut frag, Some(b"A1 NO gone\r\n"));
-        assert!(matches!(err, ImapMessageFetchStreamError::No(status) if status.text == "gone"));
-    }
-
-    #[test]
-    fn completion_holding_8bit_text_is_read() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let reply = "A1 NO Mailbox doesn't exist: Été\r\n";
-        let err = expect_complete_err(&mut cor, &mut frag, Some(reply.as_bytes()));
-        let ImapMessageFetchStreamError::No(status) = err else {
-            panic!("expected ImapMessageFetchStreamError::No, got {err:?}");
-        };
-        assert!(status.text.ends_with("??t??"));
-    }
-
-    #[test]
-    fn bytes_past_completion_return_to_fragmentizer() {
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), uid_opts());
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-        expect_complete_ok(&mut cor, &mut frag, Some(b"A1 OK done\r\n* BYE bye\r\n"));
-
-        assert!(frag.progress().is_some());
-        assert_eq!(b"* BYE bye\r\n", frag.message_bytes());
-    }
-
-    #[test]
-    fn literal_over_declared_size_fails() {
-        let opts = ImapMessageFetchStreamOptions {
-            size: Some(4),
-            ..uid_opts()
-        };
-        let mut cor = ImapMessageFetchStream::new(NonZeroU32::new(1).unwrap(), opts);
-        let mut frag = Fragmentizer::new(50 * 1024 * 1024);
-
-        expect_wants_tag(&mut cor, &mut frag);
-        let _ = expect_wants_write(&mut cor, &mut frag, Some(b"A1"));
-        expect_wants_read(&mut cor, &mut frag, None);
-
-        let header = b"* 1 FETCH (BODY[] {5}\r\nhello)\r\n";
-        let err = expect_complete_err(&mut cor, &mut frag, Some(header));
-        let ImapMessageFetchStreamError::LiteralTooLong { len, max } = err else {
-            panic!("expected LiteralTooLong, got {err:?}");
-        };
-        assert_eq!((len, max), (5, 4));
-    }
-
-    fn uid_opts() -> ImapMessageFetchStreamOptions {
-        ImapMessageFetchStreamOptions {
-            uid: true,
-            ..Default::default()
-        }
-    }
-
-    fn expect_wants_tag(cor: &mut ImapMessageFetchStream, frag: &mut Fragmentizer) {
-        match cor.resume(frag, None) {
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsTag) => {}
-            state => panic!("expected WantsTag, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_write(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_body_chunk(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> Vec<u8> {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::BodyChunk(bytes)) => bytes,
-            state => panic!("expected BodyChunk, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_stream(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> u32 {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Yielded(ImapMessageFetchStreamYield::WantsStream { len }) => len,
-            state => panic!("expected WantsStream, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ImapMessageFetchStream,
-        frag: &mut Fragmentizer,
-        arg: Option<&[u8]>,
-    ) -> ImapMessageFetchStreamError {
-        match cor.resume(frag, arg) {
-            ImapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    fn first_word(line: &str) -> &str {
-        line.split_whitespace()
-            .next()
-            .expect("first whitespace-separated token")
+        let line = &data[..=nl];
+        trace!("read line: {}", escape_byte_string(line));
+        view.consume(line.len());
+        Some(Ok(line.to_vec()))
+    });
+
+    match read.await {
+        Ok(line) => line,
+        Err(NetError::Eof) => Err(ImapFetchBodyError::MissingTagged),
+        Err(err) => Err(ImapFetchBodyError::Net(err)),
     }
 }

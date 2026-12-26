@@ -1,17 +1,22 @@
+//! # Tokio coroutine
+//!
 //! Async, tokio-rustls example: same shape as `std_coroutine` but on
 //! top of `tokio::net::TcpStream` + `tokio_rustls::TlsConnector`. The
-//! coroutine itself is identical; only the I/O glue changes.
+//! coroutine itself is identical; only the I/O glue changes, and the
+//! coroutine never sees the runtime.
 //!
 //! Run with: `HOST=imap.example.org cargo run --example tokio_coroutine`
 
-use std::{env, error::Error, sync::Arc};
+use std::{env, error::Error, pin::pin, sync::Arc};
 
+use io_free::{buffer::*, io::*, pump::*};
 use io_imap::{
-    codec::{fragmentizer::Fragmentizer, imap_types::core::TagGenerator},
-    coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
-    rfc3501::greeting::{ImapGreetingGet, ImapGreetingGetOptions},
+    coroutine::*,
+    rfc3501::greeting::{ImapGreetingGetOptions, imap_greeting_get},
 };
-use rustls::{ClientConfig, pki_types::ServerName};
+use io_net::*;
+use io_random::RandomError;
+use rustls::{ClientConfig, crypto::ring, pki_types::ServerName};
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,15 +28,13 @@ use tokio_rustls::TlsConnector;
 async fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
 
-    let host = env::var("HOST").unwrap();
+    let host = env::var("HOST")?;
     let port: u16 = env::var("PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(993);
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    ring::default_provider().install_default().ok();
 
     let config = Arc::new(ClientConfig::with_platform_verifier()?);
     let connector = TlsConnector::from(config);
@@ -39,37 +42,42 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let sock = TcpStream::connect((host.as_str(), port)).await?;
     let mut stream = connector.connect(server_name, sock).await?;
 
-    let mut fragmentizer = Fragmentizer::new(50 * 1024 * 1024);
-
-    let mut tags = TagGenerator::new();
-    let mut buf = [0u8; 4096];
-
     let opts = ImapGreetingGetOptions {
         ensure_capabilities: true,
     };
-    let mut coroutine = ImapGreetingGet::new(opts);
-    let mut arg = None;
-    let mut tag;
+    let coroutine = pin!(imap_greeting_get(Io::<Imap>::new(), Handle(0), opts));
+    let mut pump = Pump::<Imap, _, _>::new(coroutine, ReadBuffer::new(4096, 1024 * 1024));
 
-    let greeting = loop {
-        match coroutine.resume(&mut fragmentizer, arg.take()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes).await?;
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                tag = tags.generate();
-                arg = Some(tag.as_ref().as_bytes());
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                let n = stream.read(&mut buf).await?;
-                arg = Some(&buf[..n]);
-            }
-            ImapCoroutineState::Complete(Ok(greeting)) => break greeting,
-            ImapCoroutineState::Complete(Err(err)) => return Err(err.into()),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request,
+                mut answer,
+            } => match request {
+                ImapYield::Random(len) => {
+                    let mut bytes = vec![0; len];
+                    let drawn = getrandom::fill(&mut bytes).map(|()| bytes);
+                    answer.reply(ImapOutput::Random(
+                        drawn.map_err(|_| RandomError::Unavailable),
+                    ));
+                }
+                ImapYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
+                    let n = stream.read(answer.spare(handle)?).await?;
+                    answer.filled(handle, n);
+                }
+                ImapYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
+                    stream.write_all(&bytes).await?;
+                    stream.flush().await?;
+
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                _ => return Err("unexpected transport request".into()),
+            },
+            PumpState::Complete(output) => break output,
         }
     };
 
-    for capability in greeting.capability {
+    for capability in output?.capability {
         println!("{capability:?}");
     }
 
