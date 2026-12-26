@@ -65,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the `pim` envelope search to read the day of io-pim's `PimSearchDay`, which replaced `NaiveDate` in `PimSearchFilter::Date`, `AfterDate` and `BeforeDate`; the server search is unchanged.
 - Cut the capability notes to 50 characters, naming no application and no RFC.
 - Changed the `pim` envelope of a message whose `FLAGS` spell one flag twice (`\Seen` and `$seen`, or a keyword in two cases) to keep the last spelling, where it kept the first.
+- Changed the closing of a session by `pim::ImapPimConfig` to wait 5 seconds at most on a server saying nothing after `LOGOUT`, past which it fails, the stream closed all the same, and to take a refusal of `LOGOUT` as an answer. A server that takes the command and never answers it held a program closing its session for as long as its host waits on a read.
 
 ### Added
 

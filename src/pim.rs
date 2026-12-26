@@ -14,7 +14,7 @@
 
 pub mod sync;
 
-use core::{error::Error, num::NonZeroU32, str};
+use core::{error::Error, num::NonZeroU32, str, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -87,6 +87,7 @@ use secrecy::SecretString;
 
 use crate::{
     client::{ImapRunIo, ImapSession, error::ImapClientError},
+    coroutine::imap_tag_next,
     mailboxes::{imap_mailboxes_code_missing, imap_mailboxes_names, imap_mailboxes_same},
     messages::{imap_messages_window, store::imap_messages_keyword},
     rfc3501::{
@@ -97,7 +98,6 @@ use crate::{
         fetch::{ImapMessageFetchOptions, imap_message_fetch},
         list::imap_mailbox_list,
         login::ImapLoginError,
-        logout::imap_logout,
         noop::imap_noop,
         rename::imap_mailbox_rename,
         search::{ImapMessageSearchOptions, imap_message_search},
@@ -130,6 +130,10 @@ const SUBSTRING: &str = "a substring, or whole words on some servers";
 
 /// What a keyword flag needs.
 const KEYWORD_PERMANENT: &str = "kept only if `PERMANENTFLAGS` allows the keyword";
+
+/// How long the closing of a session waits on a server saying nothing
+/// after its `LOGOUT`.
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The listing a role is read off: no counts, no alias.
 const LISTING: PimMailboxListParams<'static> = PimMailboxListParams {
@@ -302,17 +306,45 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
             .map_err(|err| PimError::caused(PimErrorCode::Session, &err))
     }
 
-    /// `LOGOUT` unless the session is lost, then closes its stream in any
-    /// case: the `LOGOUT` failure first, else the close's.
-    async fn session_close(&self, io: Io<V>, mut session: ImapSession) -> Result<()> {
+    /// `LOGOUT` unless the session is lost, given up on a server silent for
+    /// [`LOGOUT_TIMEOUT`], then closes its stream in any case: the `LOGOUT`
+    /// failure first, else the close's.
+    async fn session_close(&self, io: Io<V>, session: ImapSession) -> Result<()> {
         let logout = match session.is_lost() {
             true => Ok(()),
-            false => session.run(imap_logout(io, session.handle)).await,
+            false => logout(io, session.handle).await,
         };
         let closed = io.close(session.handle).await;
+        let closed = closed.map_err(|err| PimError::caused(PimErrorCode::Session, &err));
 
-        logout.map_err(|err| PimError::caused(PimErrorCode::Session, &err))?;
-        closed.map_err(|err| PimError::caused(PimErrorCode::Session, &err))
+        logout.and(closed)
+    }
+}
+
+/// Writes `LOGOUT` and reads to its completion (RFC 3501 §3.4) or to the
+/// end of the stream, whatever the server says.
+async fn logout<V: ImapRunIo>(io: Io<V>, handle: Handle) -> Result<()> {
+    fn failed(err: impl Error) -> PimError {
+        PimError::wrapped(PimErrorCode::Session, "IMAP LOGOUT failed", &err)
+    }
+
+    let tag = imap_tag_next(io).await.map_err(failed)?;
+    let command = format!("{} LOGOUT\r\n", tag.as_ref());
+    let tag = &command.as_bytes()[..=tag.as_ref().len()];
+    debug!("send logout");
+    io.write(handle, &[command.as_bytes()])
+        .await
+        .map_err(failed)?;
+
+    loop {
+        let over = io.read_timeout(handle, LOGOUT_TIMEOUT, |view| {
+            let mut lines = view.data().split(|octet| *octet == b'\n');
+            view.eof() || lines.any(|line| line.starts_with(tag))
+        });
+
+        if over.await.map_err(failed)? {
+            return Ok(());
+        }
     }
 }
 
@@ -2085,9 +2117,9 @@ mod tests {
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each read answered with the next of
-    /// `reads`, the tags drawn `A1`, `A2` and so on: its output and the
-    /// lines it wrote, with a line in angle brackets for each connection
-    /// and closing.
+    /// `reads`, then the end of the stream, a read asking a timeout timing
+    /// out, the tags drawn `A1`, `A2` and so on: its output and the lines it
+    /// wrote, with a line in angle brackets for each connection and closing.
     fn hand<F: Future>(reads: &[&str], coroutine: F) -> (F::Output, Vec<String>) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -2112,7 +2144,14 @@ mod tests {
                     answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
                 }
                 HandYield::Net(NetYield::Read(params)) => {
-                    let chunk = reads.pop_front().unwrap_or_default();
+                    let chunk = reads.pop_front();
+
+                    if chunk.is_none() && params.timeout.is_some() {
+                        answer.fail::<NetRead>(NetError::TimedOut);
+                        continue;
+                    }
+
+                    let chunk = chunk.unwrap_or_default();
                     let spare = answer.spare(params.handle).expect("read buffer full");
                     spare[..chunk.len()].copy_from_slice(chunk);
                     answer.filled(params.handle, chunk.len());
@@ -2802,8 +2841,8 @@ mod tests {
     #[test]
     fn a_session_closes_with_logout_then_its_stream() {
         let (config, session) = backend(&[]);
-        let bye = "* BYE logging out\r\nA1 OK LOGOUT completed\r\n";
-        let (closed, lines) = hand(&[bye], config.session_close(IO, session));
+        let bye = ["* BYE logging out\r\n", "A1 OK LOGOUT completed\r\n"];
+        let (closed, lines) = hand(&bye, config.session_close(IO, session));
         assert!(closed.is_ok());
         assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
 
@@ -2813,6 +2852,18 @@ mod tests {
         let (closed, lines) = hand(&[], config.session_close(IO, session));
         assert!(closed.is_ok());
         assert_eq!(vec!["<close>"], lines);
+    }
+
+    /// A server that never answers `LOGOUT` holds the closing for a time
+    /// only, whatever the host waits for a reply.
+    #[test]
+    fn a_closing_does_not_wait_for_ever() {
+        let (config, session) = backend(&[]);
+        let (closed, lines) = hand(&[], config.session_close(IO, session));
+        let err = closed.unwrap_err();
+        assert_eq!("IMAP LOGOUT failed", err.text);
+        assert_eq!(vec!["Network request timed out"], err.sources);
+        assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
     }
 
     /// The envelope of an untagged `FETCH` answer.

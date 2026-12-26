@@ -41,7 +41,7 @@ With the `pim` feature, `ImapPimConfig` (its transport, its `ImapSessionOpenOpti
 
 ### Requirement: The session is kept, told lost and closed
 
-`ImapSession` SHALL implement io-pim's `PimSession`: `is_lost` true once a command lost the connection, `handles` its one stream. `session_keep` SHALL send `NOOP`, a failure coded `session`. `session_close` SHALL send `LOGOUT` unless the session is lost, then close its stream in any case, failing with the `LOGOUT` failure first, else the close's, coded `session`. A capability run on a lost session SHALL fail without writing a line nor asking a connection: the binding never reopens a session.
+`ImapSession` SHALL implement io-pim's `PimSession`: `is_lost` true once a command lost the connection, `handles` its one stream. `session_keep` SHALL send `NOOP`, a failure coded `session`. `session_close` SHALL send `LOGOUT` unless the session is lost, read to its completion or to the end of the stream, whatever the server says, waiting 5 seconds at most for each read, then close its stream in any case, failing with the `LOGOUT` failure first, else the close's, coded `session`. A capability run on a lost session SHALL fail without writing a line nor asking a connection: the binding never reopens a session.
 
 #### Scenario: A session closed
 
