@@ -18,7 +18,7 @@ ignore = [
 ]
 
 [sources]
-allow-org.github = ["pimalaya"]
+allow-org.github = ["io-free", "pimalaya"]
 unknown-git = "deny"
 unknown-registry = "deny"
 
