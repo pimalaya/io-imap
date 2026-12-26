@@ -30,9 +30,9 @@ The untagged responses read between `DONE` and its tagged completion SHALL be ha
 - **WHEN** a refresh wrote `DONE` and reads `* 24 EXISTS`, then the tagged `OK`
 - **THEN** the coroutine hands over an event holding the EXISTS before asking for the tag of the next IDLE
 
-### Requirement: IDLE handles a BYE and an undecodable line as a send does
+### Requirement: IDLE handles a BYE and an undecodable untagged response as a send does
 
-A BYE read while idling SHALL end the coroutine with the `Command` variant of `ImapIdleError`, its failure a `Bye` carrying the server's text and its command `IDLE`. An untagged response that does not decode SHALL be skipped.
+A BYE read while idling SHALL end the coroutine with the `Command` variant of `ImapIdleError`, its failure a `Bye` carrying the server's text and its command `IDLE`. An untagged response that does not decode SHALL be skipped. Any other line that does not decode, or a response too long, SHALL fail the IDLE, and the session is lost with it, the server idling still.
 
 #### Scenario: Autologout
 

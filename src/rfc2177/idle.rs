@@ -201,16 +201,13 @@ impl ImapIdleError {
         }
     }
 
-    /// Whether the server closed the session with BYE, or the stream
-    /// ended while idling.
+    /// Whether the session serves no other command: closed with BYE, its
+    /// stream ended, or its IDLE left running by a response not read.
     pub(crate) fn ends_session(&self) -> bool {
         match self {
             Self::Command(err) => err.is_bye(),
-            Self::Eof => true,
-            Self::UnexpectedTagged
-            | Self::ExpectedContinuationRequest
-            | Self::DecodingFailure(_)
-            | Self::MessageTooLong(_) => false,
+            Self::Eof | Self::DecodingFailure(_) | Self::MessageTooLong(_) => true,
+            Self::UnexpectedTagged | Self::ExpectedContinuationRequest => false,
         }
     }
 }

@@ -300,6 +300,19 @@ mod send {
         assert_eq!(line, &**out.skipped[0].declassify());
     }
 
+    /// A response cut by a newline leaves nothing to the next command: the
+    /// lines of no kind it is cut into are skipped, the completion read.
+    #[test]
+    fn a_response_cut_by_a_newline_is_read_to_its_completion() {
+        let cut = b"* 1 FETCH (ENVELOPE (NIL \"a subject\r\ncut by a newline\" NIL))\r\n";
+        let reply = [cut.as_slice(), b"* 4 EXISTS\r\nA1 OK NOOP completed\r\n"].concat();
+        let out = noop_with(&[Write(b"A1 NOOP\r\n"), Read(&reply)]);
+
+        assert_eq!(2, out.skipped.len());
+        assert_eq!([Data::Exists(4)], out.data[..]);
+        assert!(out.tagged.is_some());
+    }
+
     #[test]
     fn undecodable_response_error_carries_its_first_octets() {
         let mut reply = b"A1 ".to_vec();
@@ -411,6 +424,23 @@ mod send {
         assert_eq!(StatusKind::Ok, out.tagged.unwrap().body.kind);
         assert_eq!(1, out.untagged.len());
         assert!(out.continuation_request.is_none());
+    }
+
+    /// A continuation request releases the literal whatever its text: the
+    /// server waits for it, and would file the next command as the mail.
+    #[test]
+    fn sync_literal_goes_on_a_continuation_request_of_8bit_text() {
+        let steps = [
+            Write(b"A1 APPEND INBOX {2}\r\n"),
+            Read(b"+ Pr\xeat\r\n"),
+            Write(b"hi"),
+            Write(b"\r\n"),
+            Read(b"A1 OK APPEND completed\r\n"),
+        ];
+        let send = imap_send(IO, HANDLE, append_hi(LiteralMode::Sync));
+        let tagged = script(send, &steps).unwrap().tagged.unwrap();
+
+        assert_eq!(StatusKind::Ok, tagged.body.kind);
     }
 
     /// The literal is a write of its own, never copied behind or before a

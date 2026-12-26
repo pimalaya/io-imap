@@ -70,7 +70,7 @@ A send, and each FETCH body stream, ends only on the tagged completion carrying 
 
 ### Requirement: A completion holding 8-bit text is read
 
-A tagged completion of the command that fails to decode only for the 8-bit bytes of its text, which IMAP4rev1 keeps ASCII but servers send (Dovecot echoes a UTF-8 mailbox name in a `NO`), SHALL be decoded again with each such byte read as `?`, and end the exchange with its status, in a send and in the FETCH body streams alike. An untagged response that does not decode SHALL be skipped.
+A tagged completion of the command that fails to decode only for the 8-bit bytes of its text, which IMAP4rev1 keeps ASCII but servers send (Dovecot echoes a UTF-8 mailbox name in a `NO`), SHALL be decoded again with each such byte read as `?`, and end the exchange with its status, in a send and in the FETCH body streams alike. An untagged response that does not decode SHALL be skipped, and so SHALL a line of no kind, such as the rest of a response cut by a newline: failing there would leave the rest of the answer to the next command. A line starting with `+` SHALL count as a continuation request whatever its text, the server waiting for what it asked.
 
 #### Scenario: Dovecot names a missing mailbox
 
@@ -185,7 +185,7 @@ The error of a command refused with NO or BAD SHALL carry the kind, the response
 
 ### Requirement: A skipped response is kept
 
-A send SHALL keep the raw bytes of every untagged response it skipped for not decoding, in its output, counted against its budget. A `FETCH` response recovered in part (message-fetch, "A FETCH line keeps the items that decode") SHALL NOT be skipped.
+A send SHALL keep the raw bytes of every response of no tag it skipped for not decoding, in its output, counted against its budget. A `FETCH` response recovered in part (message-fetch, "A FETCH line keeps the items that decode") SHALL NOT be skipped.
 
 #### Scenario: Undecodable FLAGS line
 

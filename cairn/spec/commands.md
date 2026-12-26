@@ -98,7 +98,7 @@ A watch run through `ImapWatchRun` SHALL emit its `ImapMailboxWatchEvent`s to th
 
 ### Requirement: The command error tells a lost connection
 
-`ImapClientError::is_connection_lost` SHALL be true when the stream ended or failed during an exchange, a read deadline passed and a stream out of step included, whatever the depth of the error, when the server closed the session with a BYE, when an exchange failed inside a response or a literal (`MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing other than with NO or BAD, a streamed APPEND whose source ran short), the next command would read the rest, and for `ConnectionLost`. It SHALL be false for a refused command.
+`ImapClientError::is_connection_lost` SHALL be true when the stream ended or failed during an exchange, a read deadline passed and a stream out of step included, whatever the depth of the error, when the server closed the session with a BYE, when an exchange failed inside a response or a literal (`MessageTooLong`, `ResponseTooLong`, a FETCH body stream failing other than with NO or BAD, a streamed APPEND whose source ran short), or while an IDLE still runs (a response too long or that does not decode), the next command would read the rest, and for `ConnectionLost`. It SHALL be false for a refused command.
 
 #### Scenario: Stream ended while opening a session
 

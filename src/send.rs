@@ -719,9 +719,11 @@ impl ImapExchange {
 
     /// Recovers what it can of a response that does not decode whole.
     ///
-    /// An untagged response is not worth failing the command for
-    /// (pimalaya/himalaya#641): a FETCH keeps the items that decode, any
-    /// other is skipped and kept raw.
+    /// A FETCH keeps the items that decode (pimalaya/himalaya#641), any
+    /// other line is skipped and kept raw: failing on one would leave the
+    /// rest of the answer to the next command. A continuation request
+    /// counts whatever its text, the server waiting for what it asked. Only
+    /// the completion of this command fails it, nothing being left unread.
     fn take_undecodable(&mut self, bytes: &[u8], octets: usize) -> Result<bool, ImapSendError> {
         if let Some((items, partial)) = decode_fetch_items(&self.codec, bytes) {
             self.spend(octets)?;
@@ -738,14 +740,6 @@ impl ImapExchange {
             return Ok(false);
         }
 
-        if bytes.starts_with(b"* ") {
-            debug!("skipping undecodable untagged response");
-            trace!("{}", escape_byte_string(bytes));
-            self.spend(octets)?;
-            self.skipped.push(Secret::new(bytes.into()));
-            return Ok(false);
-        }
-
         if let Some(tagged) = decode_lossy_tagged(&self.codec, bytes) {
             if tagged.tag != self.tag {
                 debug!("skipping tagged response of another command");
@@ -758,7 +752,23 @@ impl ImapExchange {
             return Ok(true);
         }
 
-        Err(ImapSendError::DecodingFailure(error_bytes(bytes)))
+        if bytes.starts_with(b"+") {
+            debug!("taking a continuation request that does not decode");
+            trace!("{}", escape_byte_string(bytes));
+            self.continuation_request = CommandContinuationRequest::basic(None, "Ready").ok();
+            return Ok(true);
+        }
+
+        let ours = bytes.strip_prefix(self.tag.as_ref().as_bytes());
+        if ours.is_some_and(|rest| rest.starts_with(b" ")) {
+            return Err(ImapSendError::DecodingFailure(error_bytes(bytes)));
+        }
+
+        debug!("skipping undecodable response");
+        trace!("{}", escape_byte_string(bytes));
+        self.spend(octets)?;
+        self.skipped.push(Secret::new(bytes.into()));
+        Ok(false)
     }
 
     /// Charges one more collected response of `octets` to the budget.

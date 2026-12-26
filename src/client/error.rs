@@ -886,11 +886,11 @@ mod tests {
             (Client::MailboxWatch(Watch::Idle(Idle::Eof)), LOST),
             (
                 Client::MailboxWatch(Watch::Idle(Idle::DecodingFailure(octets()))),
-                KEPT,
+                LOST,
             ),
             (
                 Client::MailboxWatch(Watch::Idle(Idle::MessageTooLong(octets()))),
-                KEPT,
+                LOST,
             ),
             (Client::QresyncNotSupported, KEPT),
             (Client::InvalidModSeq, KEPT),
