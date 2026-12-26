@@ -149,7 +149,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#c0fbb19ffea0f2c8f80371deb1fb09f8ea0eab60"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
 
 [[package]]
 name = "io-imap"
@@ -182,7 +182,7 @@ dependencies = [
 [[package]]
 name = "io-net"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-net?branch=master#e6990bfbe16f14821e912ec688ebd170c4be963b"
+source = "git+https://github.com/pimalaya/io-net?branch=master#0f97a92d90a4729e8025904fd48b141738e3d796"
 dependencies = [
  "io-free",
 ]
@@ -190,7 +190,7 @@ dependencies = [
 [[package]]
 name = "io-random"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-random?branch=master#6ec58705cd348ae8a279d2943617b46b7d881bf5"
+source = "git+https://github.com/pimalaya/io-random?branch=master#9b68e8591bbe0475b0860e6f8bc7d771485ab8fc"
 dependencies = [
  "io-free",
 ]
@@ -198,7 +198,7 @@ dependencies = [
 [[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#183834693d7721172fbe35d4bd0618d2941750ce"
+source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#8daac2f2d787fbdc89b9e347d83c599f9f9c0f8e"
 dependencies = [
  "io-free",
  "log",
@@ -210,7 +210,7 @@ dependencies = [
 [[package]]
 name = "io-time"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-time?branch=master#ad30e3671b2cac869c5e5246cc66450e5eaa0f24"
+source = "git+https://github.com/pimalaya/io-time?branch=master#d8c82562506af158540662bf785f60129a9ef510"
 dependencies = [
  "io-free",
 ]
