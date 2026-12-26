@@ -604,6 +604,33 @@ fn oversized_synchronising_literal_is_refused_and_the_session_goes_on() {
     assert_eq!("A3 OK NOOP completed\r\n", out);
 }
 
+/// A command chaining literals, each within the limit, is held to four
+/// lines before authentication: a stranger makes the server keep no more.
+#[test]
+fn a_command_before_authentication_is_held_to_four_lines() {
+    let chained = |link: &mut Link, tag: &str| {
+        let mut out = link.send(format!("{tag} ID ({{180}}\r\n").as_bytes());
+        for _ in 0..4 {
+            assert_eq!("+ Ready for literal data\r\n", out);
+            let literal = "x".repeat(180);
+            out = link.send(format!("{literal} {{180}}\r\n").as_bytes());
+        }
+        out
+    };
+
+    let mut link = Link::new(ImapServerSessionOptions {
+        login_disabled: false,
+        max_line_len: 200,
+        ..Default::default()
+    });
+    let out = chained(&mut link, "A1");
+    assert_eq!("A1 BAD Literal too large\r\n", out);
+
+    link.send(b"A2 LOGIN alice pencil\r\n");
+    let out = chained(&mut link, "A3");
+    assert_eq!("+ Ready for literal data\r\n", out);
+}
+
 #[test]
 fn literals_before_authentication_are_held_to_the_line_limit() {
     let mut link = Link::plain();

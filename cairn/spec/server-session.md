@@ -119,12 +119,18 @@ Every request only the host decides SHALL route (io-free's `Route`) to `ImapServ
 
 ### Requirement: Literals and lines are bounded
 
-The session SHALL answer a synchronising literal with a `+` continuation when it fits the limits, and with a tagged BAD (skipping the command, the session going on) when it does not. It SHALL accept a non-synchronising literal only under LITERAL+, or under LITERAL- up to 4096 octets, within the limits; any other non-synchronising literal SHALL get a tagged BAD then a BYE, and the session closes. Before authentication the literal limit is the lower of `max_literal_len` and `max_line_len`. A line longer than `max_line_len`, terminated or not, SHALL get a BYE and close the session.
+The session SHALL answer a synchronising literal with a `+` continuation when it fits the limits, and with a tagged BAD (skipping the command, the session going on) when it does not. It SHALL accept a non-synchronising literal only under LITERAL+, or under LITERAL- up to 4096 octets, within the limits; any other non-synchronising literal SHALL get a tagged BAD then a BYE, and the session closes. Before authentication the literal limit is the lower of `max_literal_len` and `max_line_len`, and a command, its lines and literals together, holds the lower of `max_command_len` and four times `max_line_len`, a literal that would pass it being refused as an oversized one is. A line longer than `max_line_len`, terminated or not, SHALL get a BYE and close the session.
 
 #### Scenario: Oversized synchronising literal
 
 - **WHEN** an authenticated client announces `{1073741824}` in an APPEND
 - **THEN** the session writes `A2 BAD Literal too large` and answers the next command
+
+#### Scenario: Literals chained by a stranger
+
+- **GIVEN** a client that has not authenticated
+- **WHEN** it sends one command of literals each within the limit, past four lines together
+- **THEN** the session writes `A1 BAD Literal too large`, holding no more than those four lines
 
 #### Scenario: Non-synchronising literal without LITERAL+
 

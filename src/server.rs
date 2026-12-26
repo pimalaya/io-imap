@@ -194,7 +194,9 @@ pub struct ImapServerSessionOptions {
     /// authentication the bound is the lower of this and the line
     /// limit.
     pub max_literal_len: u32,
-    /// The largest command, lines and literals together.
+    /// The largest command, lines and literals together; before
+    /// authentication the bound is the lower of this and four times the
+    /// line limit.
     pub max_command_len: u32,
 }
 
@@ -770,15 +772,18 @@ impl ImapServerSession {
                     }
 
                     let length = announcement.length;
-                    let max_literal_len = match self.state {
+                    let (max_literal_len, max_command_len) = match self.state {
                         ImapServerState::NotAuthenticated => {
-                            self.opts.max_literal_len.min(self.opts.max_line_len)
+                            let lines = self.opts.max_line_len.saturating_mul(4);
+                            (
+                                self.opts.max_literal_len.min(self.opts.max_line_len),
+                                self.opts.max_command_len.min(lines),
+                            )
                         }
-                        _ => self.opts.max_literal_len,
+                        _ => (self.opts.max_literal_len, self.opts.max_command_len),
                     };
                     let total = self.fragmentizer.message_bytes().len() as u64 + length as u64;
-                    let too_large =
-                        length > max_literal_len || total > self.opts.max_command_len as u64;
+                    let too_large = length > max_literal_len || total > max_command_len as u64;
                     let tag = self.fragmentizer.decode_tag().map(IntoStatic::into_static);
 
                     match announcement.mode {

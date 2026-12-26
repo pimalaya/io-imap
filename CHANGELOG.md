@@ -105,6 +105,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed `ImapClientError::is_connection_lost` after an error leaving the stream inside a response: it is true for `MessageTooLong`, `ResponseTooLong`, the failures of a FETCH body stream other than NO and BAD, a streamed APPEND whose source ran short, any network failure of the host (a read deadline passed included) and `ConnectionLost`.
 - Fixed a LOGOUT reading a BYE past its completion: it takes the BYE, and completes when the stream fails after it.
 
+### Security
+
+- Fixed a client making the server session hold `max_command_len` octets (64 MiB by default) before it authenticates, by chaining literals each within the limit: until then a command, lines and literals together, holds four times `max_line_len` at most (256 KiB by default).
+
 ## [0.12.0] - 2026-11-19
 
 ### Changed
