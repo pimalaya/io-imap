@@ -40,8 +40,12 @@ use imap_codec::imap_types::{
     sequence::SequenceSet,
     status::{StatusDataItem, StatusDataItemName},
 };
-use io_free::{buffer::Handle, io::Io, vocab::Emits};
-use io_net::{NetAsk, NetError};
+use io_free::{
+    buffer::{Handle, ReadView},
+    io::Io,
+    vocab::Emits,
+};
+use io_net::{NetAsk, NetError, NetTimeoutRefused};
 use io_pim::{
     capability::{
         PimCapabilities, PimCapability as C, PimDomain, PimSearchOption as O,
@@ -307,7 +311,7 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
     }
 
     /// `LOGOUT` unless the session is lost, given up on a server silent for
-    /// [`LOGOUT_TIMEOUT`], then closes its stream in any case: the `LOGOUT`
+    /// a few seconds, then closes its stream in any case: the `LOGOUT`
     /// failure first, else the close's.
     async fn session_close(&self, io: Io<V>, session: ImapSession) -> Result<()> {
         let logout = match session.is_lost() {
@@ -322,7 +326,8 @@ impl<V: ImapRunIo> PimSessionOpen<V> for ImapPimConfig {
 }
 
 /// Writes `LOGOUT` and reads to its completion (RFC 3501 §3.4) or to the
-/// end of the stream, whatever the server says.
+/// end of the stream, whatever the server says. A host refusing a deadline
+/// waits as it does for any read.
 async fn logout<V: ImapRunIo>(io: Io<V>, handle: Handle) -> Result<()> {
     fn failed(err: impl Error) -> PimError {
         PimError::wrapped(PimErrorCode::Session, "IMAP LOGOUT failed", &err)
@@ -336,13 +341,20 @@ async fn logout<V: ImapRunIo>(io: Io<V>, handle: Handle) -> Result<()> {
         .await
         .map_err(failed)?;
 
-    loop {
-        let over = io.read_timeout(handle, LOGOUT_TIMEOUT, |view| {
-            let mut lines = view.data().split(|octet| *octet == b'\n');
-            view.eof() || lines.any(|line| line.starts_with(tag))
-        });
+    let over = |view: ReadView<'_>| {
+        let mut lines = view.data().split(|octet| *octet == b'\n');
+        view.eof() || lines.any(|line| line.starts_with(tag))
+    };
 
-        if over.await.map_err(failed)? {
+    loop {
+        let read = match io.read_timeout(handle, LOGOUT_TIMEOUT, over).await {
+            Err(NetError::Failed(err)) if err.is::<NetTimeoutRefused>() => {
+                io.read(handle, over).await
+            }
+            read => read,
+        };
+
+        if read.map_err(failed)? {
             return Ok(());
         }
     }
@@ -2051,7 +2063,7 @@ fn page_uids(uids: Vec<NonZeroU32>, page: u32, size: Option<u32>) -> (Vec<NonZer
 
 #[cfg(test)]
 mod tests {
-    use core::{future::Future, pin::pin, time::Duration};
+    use core::{fmt, future::Future, pin::pin, time::Duration};
 
     use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
 
@@ -2116,6 +2128,12 @@ mod tests {
 
     const IO: Io<Hand> = Io::new();
 
+    /// A read of [`hand`] refused for the deadline it asks.
+    const REFUSED: &[u8] = b"<refused>";
+
+    /// A read of [`hand`] failing with the stream.
+    const FAILED: &[u8] = b"<failed>";
+
     /// Runs `coroutine` over [`Hand`], each read answered with the next of
     /// `reads`, then the end of the stream, a read asking a timeout timing
     /// out, the tags drawn `A1`, `A2` and so on: its output and the lines it
@@ -2145,6 +2163,17 @@ mod tests {
                 }
                 HandYield::Net(NetYield::Read(params)) => {
                     let chunk = reads.pop_front();
+
+                    if chunk == Some(REFUSED) {
+                        assert!(params.timeout.is_some());
+                        answer.fail::<NetRead>(NetError::failed(NetTimeoutRefused));
+                        continue;
+                    }
+
+                    if chunk == Some(FAILED) {
+                        answer.fail::<NetRead>(NetError::failed(fmt::Error));
+                        continue;
+                    }
 
                     if chunk.is_none() && params.timeout.is_some() {
                         answer.fail::<NetRead>(NetError::TimedOut);
@@ -2863,6 +2892,28 @@ mod tests {
         let err = closed.unwrap_err();
         assert_eq!("IMAP LOGOUT failed", err.text);
         assert_eq!(vec!["Network request timed out"], err.sources);
+        assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
+    }
+
+    /// A host refusing a deadline reads the answer to `LOGOUT` under its
+    /// own.
+    #[test]
+    fn a_closing_reads_on_a_host_without_deadlines() {
+        let (config, session) = backend(&[]);
+        let bye = "* BYE logging out\r\n";
+        let reads = ["<refused>", bye, "<refused>", "A1 OK LOGOUT completed\r\n"];
+        let (closed, lines) = hand(&reads, config.session_close(IO, session));
+        closed.unwrap();
+        assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
+    }
+
+    /// A stream that failed is not read again: its next read could wait as
+    /// long as the host does.
+    #[test]
+    fn a_closing_reads_a_failed_stream_once() {
+        let (config, session) = backend(&[]);
+        let (closed, lines) = hand(&["<failed>"], config.session_close(IO, session));
+        assert_eq!("IMAP LOGOUT failed", closed.unwrap_err().text);
         assert_eq!(vec!["A1 LOGOUT", "<close>"], lines);
     }
 
