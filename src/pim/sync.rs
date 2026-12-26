@@ -55,7 +55,7 @@ use crate::{
         search::{ImapMessageSearchOptions, imap_message_search},
         select::{ImapMailboxSelectData, ImapMailboxSelectOptions, imap_mailbox_select},
     },
-    send::ImapCommandOutput,
+    send::{ImapCommandOutput, ImapFetchFailedItem, ImapFetchPartial},
 };
 
 /// The most UIDs one `FETCH` names, whatever the page asked: under half a
@@ -115,7 +115,8 @@ impl<V: ImapRunIo + PimSyncBodyIo> PimSync<V> for ImapPimConfig {
     ///
     /// A date filter reads `SENTSINCE` and `SENTBEFORE` with a day's margin,
     /// and searches the messages with no `Date` beside. A response holding a
-    /// line that does not decode fails the page.
+    /// line that does not decode fails the page, but for a delta: it leaves
+    /// the message out and gives no checkpoint, for the next one to list it.
     async fn enumerate(
         &self,
         io: Io<V>,
@@ -207,7 +208,11 @@ impl<V: ImapRunIo> Sync<'_, '_, V> {
         let parameters = qresync_parameters(validity, modseq, &self.session.capability);
         let parameters = parameters.map_err(failed)?;
         let opts = ImapMailboxSelectOptions { parameters };
-        let data = select(self.io, self.session, self.mailbox, opts).await?;
+        let selected = select_output(self.io, self.session, self.mailbox, opts).await?;
+        let unread = unread(&selected.partial);
+        let mut skipped = selected.skipped.iter();
+        let short = !unread.is_empty() || skipped.any(|line| tells_of_messages(line.declassify()));
+        let data = selected.into_data("SELECT");
 
         if data.uid_validity.is_some_and(|stated| stated != validity) {
             debug!("UIDVALIDITY of {} moved, renumbered", self.mailbox);
@@ -217,6 +222,7 @@ impl<V: ImapRunIo> Sync<'_, '_, V> {
         let validity = validity.get();
         let gone = vanished(&data.vanished_earlier, &self.params.held);
         let changed = data.changed.into_iter();
+        let changed = changed.filter(|fetch| !unread.contains(&fetch.seq));
         let changed = changed.filter_map(|fetch| row(fetch.items.into_inner()));
         let changed = Vec::from_iter(changed);
 
@@ -235,7 +241,7 @@ impl<V: ImapRunIo> Sync<'_, '_, V> {
         Ok(PimSyncListed::Page(PimSyncPage {
             items: items.collect(),
             gone,
-            checkpoint: Some(checkpoint_encode(validity, modseq)),
+            checkpoint: (!short).then(|| checkpoint_encode(validity, modseq)),
             ..Default::default()
         }))
     }
@@ -553,14 +559,25 @@ async fn select<V: ImapRunIo>(
     mailbox: &str,
     opts: ImapMailboxSelectOptions,
 ) -> Result<ImapMailboxSelectData> {
+    let selected = select_output(io, session, mailbox, opts).await?;
+    Ok(selected.into_data("SELECT"))
+}
+
+/// The same, with the lines of the response that did not decode.
+async fn select_output<V: ImapRunIo>(
+    io: Io<V>,
+    session: &mut ImapSession,
+    mailbox: &str,
+    opts: ImapMailboxSelectOptions,
+) -> Result<ImapCommandOutput<ImapMailboxSelectData>> {
     let name = parse_mailbox(mailbox)?;
     session.selected = None;
     let selected = session
         .run(imap_mailbox_select(io, session.handle, name, opts))
         .await;
-    let data = selected.map_err(failed)?.into_data("SELECT");
+    let selected = selected.map_err(failed)?;
     session.selected = Some(mailbox.to_string());
-    Ok(data)
+    Ok(selected)
 }
 
 /// `SELECT`s a mailbox unless it is selected already.
@@ -706,6 +723,25 @@ fn whole<T>(
     }
 
     Ok(output.into_data(command))
+}
+
+/// The messages whose `UID` or `FLAGS` did not decode, by sequence number.
+fn unread(partial: &[ImapFetchPartial]) -> BTreeSet<NonZeroU32> {
+    let lost = |item: &ImapFetchFailedItem| {
+        ["UID", "FLAGS"]
+            .iter()
+            .any(|name| item.name.eq_ignore_ascii_case(name))
+    };
+    let unread = partial.iter().filter(|row| row.failed.iter().any(lost));
+    unread.map(|row| row.seq).collect()
+}
+
+/// Whether a line skipped is a `FETCH` or a `VANISHED`. Another one, such as
+/// `FLAGS` naming a keyword that is no atom, states no change.
+fn tells_of_messages(line: &[u8]) -> bool {
+    let mut words = line.split(|byte| *byte == b' ').skip(1);
+    let is = |word: Option<&[u8]>, name| word.is_some_and(|word| word.eq_ignore_ascii_case(name));
+    is(words.next(), b"VANISHED") || is(words.next(), b"FETCH")
 }
 
 /// Whether the server refused a command, its response read whole.
@@ -1217,6 +1253,39 @@ mod tests {
         assert_eq!(["6", "9"], page.gone[..]);
         assert_eq!(Some(checkpoint_encode(1, 12)), page.checkpoint);
         assert_eq!("A1 SELECT INBOX (QRESYNC (1 5))", lines[0]);
+    }
+
+    /// A change that does not decode is left to the next delta.
+    ///
+    /// Taken in part, message 1 lost its flags, the checkpoint past them.
+    /// A line telling of no message holds nothing back.
+    #[test]
+    fn a_delta_read_in_part_gives_no_checkpoint() {
+        let moved = Some(checkpoint_encode(1, 12));
+        let lines: [(&str, &[&str], _); 6] = [
+            ("* 1 FETCH (UID 1 FLAGS (a]b) MODSEQ (11))", &["2"], None),
+            ("* 1 FETCH (UID x FLAGS () MODSEQ (11))", &["2"], None),
+            ("* 1 FETCH (UID 1 FLAGS ()", &["2"], None),
+            ("* VANISHED (EARLIER) 1:x", &["2"], None),
+            ("* FLAGS (a]b)", &["2"], moved.clone()),
+            ("* 1 FETCH (UID 1 FLAGS () MODSEQ (x))", &["1", "2"], moved),
+        ];
+
+        for (line, listed, checkpoint) in lines {
+            let select = format!(
+                "* 3 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n* OK [HIGHESTMODSEQ 12] m\r\n\
+                {line}\r\n* 2 FETCH (UID 2 FLAGS (\\Flagged) MODSEQ (12))\r\nA1 OK done\r\n"
+            );
+            let position = checkpoint_encode(1, 5);
+            let delta = PimSyncListing::Delta(&position);
+            let store = Store::new(1, &[1, 2]);
+            let (answer, _) = store.list(&mut session(), delta, &[&select]);
+
+            let page = page(answer);
+            assert_eq!(listed, &ids(&page)[..], "{line}");
+            assert!(page.gone.is_empty(), "{line}");
+            assert_eq!(checkpoint, page.checkpoint, "{line}");
+        }
     }
 
     /// Without QRESYNC a delta is a round, and a delta head is none.

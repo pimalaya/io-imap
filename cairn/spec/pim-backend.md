@@ -135,13 +135,19 @@ With `ImapSessionOpenOptions::qresync`, off by default, a session opening on a s
 - A round SHALL search the UIDs once, list them newest first, close on what arrived while it ran, and resume from its cursor on another session. A scope SHALL become `SINCE` and `BEFORE`, every UID of the mailbox then coming with the last page.
 - A message the caller holds SHALL be listed with its flags alone, any other with its header fields, its size and its attachment mark.
 - A UIDVALIDITY other than the checkpoint's SHALL answer `Renumbered`, whatever the listing.
-- A row that does not decode SHALL fail the page.
+- A row that does not decode SHALL fail the page, a delta's excepted: a message whose `UID` or `FLAGS` did not decode SHALL be left out of it, and such a row, or a `FETCH` or a `VANISHED` skipped whole, SHALL leave its page with no checkpoint, so that the next delta asks from the one the caller holds.
 
 #### Scenario: Nothing changed
 
 - **GIVEN** a checkpoint and a server with QRESYNC enabled
 - **WHEN** a delta is asked on a mailbox that did not move
 - **THEN** one `SELECT` is written, no `FETCH`, and the page is empty
+
+#### Scenario: A change that does not decode
+
+- **GIVEN** a message whose flags changed to one that is no atom
+- **WHEN** a delta is asked
+- **THEN** the page leaves the message out, holds the other changes and states no checkpoint
 
 #### Scenario: A round resumed
 
